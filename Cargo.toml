@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/reaper-core",
+    "crates/reaper-bridge",
+]
+exclude = [
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.0.1-alpha.1"
+edition = "2021"
+license = "MIT"

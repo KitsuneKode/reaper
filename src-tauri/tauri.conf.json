@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Reaper",
+  "version": "0.0.1-alpha.1",
+  "identifier": "dev.kuwai.reaper",
+  "build": {
+    "beforeDevCommand": "bun run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "bun run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "studio",
+        "title": "Reaper — Launch Video & Capture Studio",
+        "width": 1240,
+        "height": 800,
+        "minWidth": 940,
+        "minHeight": 640,
+        "decorations": true,
+        "resizable": true
+      },
+      {
+        "label": "pill",
+        "title": "Reaper Capture Pill",
+        "url": "index.html?view=pill",
+        "width": 440,
+        "height": 76,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}
