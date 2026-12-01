@@ -491,11 +491,12 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
       <div className="flex flex-1 gap-1.5 overflow-hidden">
         <div className="concentric-card flex flex-1 items-center justify-center overflow-hidden p-6">
           <div
-            className="relative flex max-h-full max-w-full items-center justify-center overflow-hidden transition-all"
+            className="relative flex max-h-full max-w-full items-center justify-center overflow-hidden"
             style={{
               background: backdropCss(project.backdrop),
               padding: project.frame.padding,
               borderRadius: Math.min(28, project.frame.radius + 8),
+              transition: "padding 180ms var(--ease-out-expo), border-radius 180ms var(--ease-out-expo)",
             }}
           >
             <div

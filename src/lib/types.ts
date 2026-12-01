@@ -6,6 +6,40 @@ export type EasingStyle = "quick" | "smooth" | "mellow";
 export type ExportPreset = "share" | "sharp" | "showcase" | "gif";
 export type AnnotationTool = "select" | "arrow" | "rect" | "highlight" | "blur" | "step" | "text";
 export type WebcamShape = "circle" | "squircle" | "rounded";
+export type TransitionStyle = "cut" | "fade" | "dissolve" | "zoom-punch";
+
+export interface ChapterMarker {
+  t_ms: number;
+  title: string;
+}
+
+export interface CutSuggestion {
+  start_ms: number;
+  end_ms: number;
+  reason: string;
+  label: string;
+}
+
+export interface AnalysisReport {
+  cuts: CutSuggestion[];
+  chapters: ChapterMarker[];
+  total_saved_ms: number;
+  applied: boolean;
+}
+
+export interface CameraDevice {
+  device: string;
+  name: string;
+  is_virtual: boolean;
+  is_iphone_candidate: boolean;
+}
+
+export interface CameraInventory {
+  devices: CameraDevice[];
+  has_v4l2loopback: boolean;
+  has_usbmuxd: boolean;
+  iphone_bridge_hint: string;
+}
 
 export interface BackdropConfig {
   kind: "gradient" | "solid" | "mesh" | "transparent";
@@ -122,6 +156,8 @@ export interface VideoProject {
   frame: FrameStyle;
   trim: VideoTrimRange;
   zooms: ZoomKeyframe[];
+  chapters?: ChapterMarker[];
+  transition?: TransitionStyle;
   smooth_cursor: boolean;
   click_ripples: boolean;
   show_keystrokes: boolean;
