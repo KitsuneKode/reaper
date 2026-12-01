@@ -13,6 +13,7 @@ import {
   Square,
   Pause,
   Play,
+  UserRound,
 } from "lucide-react";
 import type { CaptureMode, CaptureSource, RecordingStatus } from "../lib/types";
 import { formatPillTimer } from "../lib/spring";
@@ -21,11 +22,13 @@ interface FloatingPillProps {
   mode: CaptureMode;
   source: CaptureSource;
   micEnabled: boolean;
+  webcamEnabled: boolean;
   autoZoom: boolean;
   status: RecordingStatus;
   onModeChange: (m: CaptureMode) => void;
   onSourceChange: (s: CaptureSource) => void;
   onToggleMic: () => void;
+  onToggleWebcam: () => void;
   onToggleAutoZoom: () => void;
   onPrimaryAction: () => void;
   onTogglePause: () => void;
@@ -42,11 +45,13 @@ export function FloatingPill({
   mode,
   source,
   micEnabled,
+  webcamEnabled,
   autoZoom,
   status,
   onModeChange,
   onSourceChange,
   onToggleMic,
+  onToggleWebcam,
   onToggleAutoZoom,
   onPrimaryAction,
   onTogglePause,
@@ -175,6 +180,19 @@ export function FloatingPill({
         >
           {micEnabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
         </motion.span>
+      </button>
+
+      <button
+        type="button"
+        onClick={onToggleWebcam}
+        title={webcamEnabled ? "Webcam Face Bubble On" : "Webcam Face Bubble Off"}
+        className="flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer"
+        style={{
+          background: webcamEnabled ? "var(--accent-soft)" : "transparent",
+          color: webcamEnabled ? "var(--accent)" : "var(--text-muted)",
+        }}
+      >
+        <UserRound className="h-4 w-4" />
       </button>
 
       <button

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Play,
@@ -11,11 +11,28 @@ import {
   Keyboard,
   Crosshair,
   Check,
+  AlertCircle,
+  UserRound,
+  Camera,
+  FlipHorizontal2,
 } from "lucide-react";
-import type { EasingStyle, ExportPreset, VideoProject, ZoomKeyframe } from "../lib/types";
+import {
+  DEFAULT_WEBCAM,
+  type EasingStyle,
+  type ExportPreset,
+  type VideoProject,
+  type WebcamConfig,
+  type WebcamShape,
+  type ZoomKeyframe,
+} from "../lib/types";
 import { BACKDROP_PRESETS, backdropCss } from "../lib/presets";
-import { evaluateCamera, formatTimecode } from "../lib/spring";
-import { exportVideoRemote } from "../lib/bridge";
+import {
+  computeWebcamBubbleScale,
+  evaluateCamera,
+  formatTimecode,
+  gradientVector,
+} from "../lib/spring";
+import { exportVideoRemote, mediaUrl } from "../lib/bridge";
 
 interface VideoEditorProps {
   project: VideoProject;
@@ -74,94 +91,200 @@ function drawSyntheticAppFrame(ctx: CanvasRenderingContext2D, w: number, h: numb
   }
 }
 
+function drawWebcamBubble(
+  ctx: CanvasRenderingContext2D,
+  cw: number,
+  ch: number,
+  wc: WebcamConfig,
+  zoomScale: number,
+  tMs: number,
+  webcamVid: HTMLVideoElement | null
+) {
+  if (!wc.enabled) return;
+  const shrink = computeWebcamBubbleScale(zoomScale, wc.auto_shrink_on_zoom);
+  const diameter = Math.round(ch * wc.size * shrink);
+  const half = diameter * 0.5;
+  const cx = Math.max(half + 12, Math.min(cw - half - 12, wc.x * cw));
+  const cy = Math.max(half + 12, Math.min(ch - half - 12, wc.y * ch));
+  const bx = cx - half;
+  const by = cy - half;
+  const radius =
+    wc.shape === "circle" ? half : wc.shape === "squircle" ? diameter * 0.28 : diameter * 0.16;
+
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,0.52)";
+  ctx.shadowBlur = 28;
+  ctx.shadowOffsetY = 10;
+  ctx.beginPath();
+  ctx.roundRect(bx, by, diameter, diameter, radius);
+  ctx.fillStyle = "#0b0e17";
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(bx, by, diameter, diameter, radius);
+  ctx.clip();
+
+  if (webcamVid && webcamVid.readyState >= 2 && webcamVid.videoWidth > 0) {
+    const vw = webcamVid.videoWidth;
+    const vh = webcamVid.videoHeight;
+    const side = Math.min(vw, vh);
+    const sx = (vw - side) * 0.5;
+    const sy = (vh - side) * 0.5;
+    if (wc.mirror) {
+      ctx.translate(cx, cy);
+      ctx.scale(-1, 1);
+      ctx.drawImage(webcamVid, sx, sy, side, side, -half, -half, diameter, diameter);
+    } else {
+      ctx.drawImage(webcamVid, sx, sy, side, side, bx, by, diameter, diameter);
+    }
+  } else {
+    const g = ctx.createLinearGradient(bx, by, bx + diameter, by + diameter);
+    g.addColorStop(0, "#1e293b");
+    g.addColorStop(0.55, "#1d4ed8");
+    g.addColorStop(1, "#0f172a");
+    ctx.fillStyle = g;
+    ctx.fillRect(bx, by, diameter, diameter);
+
+    const breathe = Math.sin(tMs / 700) * 1.5;
+    ctx.fillStyle = "rgba(255,255,255,0.88)";
+    ctx.beginPath();
+    ctx.arc(cx, cy - diameter * 0.11 + breathe, diameter * 0.17, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + diameter * 0.28 + breathe, diameter * 0.30, diameter * 0.22, 0, Math.PI, 0);
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(16,185,129,0.92)";
+    ctx.beginPath();
+    ctx.arc(bx + diameter * 0.78, by + diameter * 0.22, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  if (wc.border) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(bx + 1, by + 1, diameter - 2, diameter - 2, radius);
+    ctx.strokeStyle = "rgba(255,255,255,0.42)";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
 export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
   const [playing, setPlaying] = useState(true);
-  const [playheadMs, setPlayheadMs] = useState(project.trim.start_ms);
+  const [uiPlayheadMs, setUiPlayheadMs] = useState(project.trim.start_ms);
   const [selectedZoomId, setSelectedZoomId] = useState<string | null>(project.zooms[0]?.id ?? null);
   const [exportPreset, setExportPreset] = useState<ExportPreset>("sharp");
   const [exporting, setExporting] = useState(false);
-  const [exportNote, setExportNote] = useState<string | null>(null);
+  const [exportNote, setExportNote] = useState<{ text: string; error?: boolean } | null>(null);
+  const [liveCamActive, setLiveCamActive] = useState(false);
+  const [draggingWebcam, setDraggingWebcam] = useState(false);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const webcamVideoRef = useRef<HTMLVideoElement>(null);
+  const liveStreamRef = useRef<MediaStream | null>(null);
+  const playheadRef = useRef<number>(project.trim.start_ms);
+  const projectRef = useRef<VideoProject>(project);
+  projectRef.current = project;
 
+  const webcam: WebcamConfig = project.webcam ?? DEFAULT_WEBCAM;
   const selectedZoom = project.zooms.find((z) => z.id === selectedZoomId) ?? null;
+  const videoSrc = mediaUrl(project.proxy_path || project.video_path);
+  const webcamFileSrc = mediaUrl(project.webcam_path);
+
+  const updateWebcam = (patch: Partial<WebcamConfig>) => {
+    onChange({ ...project, webcam: { ...webcam, ...patch } });
+  };
+
+  const toggleLiveCam = async () => {
+    if (liveCamActive) {
+      liveStreamRef.current?.getTracks().forEach((t) => t.stop());
+      liveStreamRef.current = null;
+      if (webcamVideoRef.current) {
+        webcamVideoRef.current.srcObject = null;
+      }
+      setLiveCamActive(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 640 }, facingMode: "user" },
+        audio: false,
+      });
+      liveStreamRef.current = stream;
+      if (webcamVideoRef.current) {
+        webcamVideoRef.current.srcObject = stream;
+        await webcamVideoRef.current.play().catch(() => {});
+      }
+      setLiveCamActive(true);
+      if (!webcam.enabled) updateWebcam({ enabled: true });
+    } catch (err) {
+      setExportNote({
+        text: err instanceof Error ? `Camera unavailable: ${err.message}` : "Camera unavailable",
+        error: true,
+      });
+    }
+  };
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.code === "Space" && (e.target as HTMLElement)?.tagName !== "INPUT") {
-        e.preventDefault();
-        setPlaying((p) => !p);
-      }
+    return () => {
+      liveStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  useEffect(() => {
-    let raf = 0;
-    let lastTs = performance.now();
-
-    const tick = (now: number) => {
-      const dt = Math.min(80, now - lastTs) * project.trim.speed;
-      lastTs = now;
-
-      setPlayheadMs((prev) => {
-        let next = playing ? prev + dt : prev;
-        if (next >= project.trim.end_ms) {
-          next = project.trim.start_ms;
-        }
-        return next;
-      });
-      raf = requestAnimationFrame(tick);
-    };
-
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [playing, project.trim.start_ms, project.trim.end_ms, project.trim.speed]);
-
-  useEffect(() => {
+  const drawFrame = useCallback((tMs: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const proj = projectRef.current;
+    const srcAspect = Math.max(0.5, Math.min(2.6, (proj.width || 16) / Math.max(1, proj.height || 9)));
     const cw = 960;
-    const ch = 540;
-    canvas.width = cw;
-    canvas.height = ch;
+    const ch = Math.round(cw / srcAspect);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
 
-    const pad = project.frame.padding * 0.72;
+    const pad = proj.frame.padding * 0.72;
     const fw = cw - pad * 2;
     const fh = ch - pad * 2;
-    const samples = project.telemetry?.samples ?? [];
-    const keys = project.telemetry?.keystrokes ?? [];
-    const cam = evaluateCamera(playheadMs, project.zooms, samples, keys, project.smooth_cursor);
+    const samples = proj.telemetry?.samples ?? [];
+    const keys = proj.telemetry?.keystrokes ?? [];
+    const cam = evaluateCamera(tMs, proj.zooms, samples, keys, proj.smooth_cursor);
 
-    if (project.backdrop.kind === "solid") {
-      ctx.fillStyle = project.backdrop.color_a;
+    if (proj.backdrop.kind === "solid") {
+      ctx.fillStyle = proj.backdrop.color_a;
       ctx.fillRect(0, 0, cw, ch);
     } else {
-      const grad = ctx.createLinearGradient(0, 0, cw, ch);
-      grad.addColorStop(0, project.backdrop.color_a);
-      grad.addColorStop(0.52, project.backdrop.color_b);
-      grad.addColorStop(1, project.backdrop.color_c);
+      const [gx0, gy0, gx1, gy1] = gradientVector(cw, ch, proj.backdrop.angle);
+      const grad = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
+      grad.addColorStop(0, proj.backdrop.color_a);
+      grad.addColorStop(0.52, proj.backdrop.color_b);
+      grad.addColorStop(1, proj.backdrop.color_c);
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, cw, ch);
     }
 
     ctx.save();
-    ctx.shadowColor = `rgba(0,0,0,${project.frame.shadow * 0.75})`;
-    ctx.shadowBlur = project.frame.shadow * 56;
-    ctx.shadowOffsetY = project.frame.shadow * 20;
+    ctx.shadowColor = `rgba(0,0,0,${proj.frame.shadow * 0.75})`;
+    ctx.shadowBlur = proj.frame.shadow * 56;
+    ctx.shadowOffsetY = proj.frame.shadow * 20;
     ctx.beginPath();
-    ctx.roundRect(pad, pad, fw, fh, project.frame.radius);
+    ctx.roundRect(pad, pad, fw, fh, proj.frame.radius);
     ctx.fillStyle = "#0b0d12";
     ctx.fill();
     ctx.restore();
 
     ctx.save();
     ctx.beginPath();
-    ctx.roundRect(pad, pad, fw, fh, project.frame.radius);
+    ctx.roundRect(pad, pad, fw, fh, proj.frame.radius);
     ctx.clip();
 
     const originX = pad + fw * cam.centerX;
@@ -172,15 +295,15 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
 
     ctx.translate(pad, pad);
     const vid = videoRef.current;
-    if (vid && !project.demo_mode && vid.readyState >= 2) {
+    if (vid && !proj.demo_mode && vid.readyState >= 2 && vid.videoWidth > 0) {
       ctx.drawImage(vid, 0, 0, fw, fh);
     } else {
-      drawSyntheticAppFrame(ctx, fw, fh, playheadMs);
+      drawSyntheticAppFrame(ctx, fw, fh, tMs);
     }
 
     const cx = cam.cursorX * fw;
     const cy = cam.cursorY * fh;
-    if (project.click_ripples && cam.rippleProgress !== null) {
+    if (proj.click_ripples && cam.rippleProgress !== null) {
       const r = 10 + cam.rippleProgress * 34;
       ctx.save();
       ctx.strokeStyle = `rgba(59, 130, 246, ${(1 - cam.rippleProgress) * 0.9})`;
@@ -191,7 +314,7 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
       ctx.restore();
     }
 
-    const cs = project.cursor_scale;
+    const cs = proj.cursor_scale;
     ctx.save();
     ctx.translate(cx, cy);
     ctx.scale(cs, cs);
@@ -215,7 +338,9 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
 
     ctx.restore();
 
-    if (project.show_keystrokes && cam.activeKeystroke) {
+    drawWebcamBubble(ctx, cw, ch, proj.webcam ?? DEFAULT_WEBCAM, cam.scale, tMs, webcamVideoRef.current);
+
+    if (proj.show_keystrokes && cam.activeKeystroke) {
       ctx.save();
       ctx.font = "600 14px Inter, sans-serif";
       const tw = ctx.measureText(cam.activeKeystroke).width + 28;
@@ -234,13 +359,113 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
       ctx.fillText(cam.activeKeystroke, cw / 2, ky + 16);
       ctx.restore();
     }
-  }, [playheadMs, project]);
+  }, []);
 
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!selectedZoom) return;
+  const seekTo = useCallback(
+    (ms: number) => {
+      const clamped = Math.max(0, Math.min(projectRef.current.duration_ms, ms));
+      playheadRef.current = clamped;
+      setUiPlayheadMs(clamped);
+      const vid = videoRef.current;
+      if (vid && !projectRef.current.demo_mode && vid.readyState >= 1) {
+        vid.currentTime = clamped / 1000;
+      }
+      drawFrame(clamped);
+    },
+    [drawFrame]
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code === "Space" && (e.target as HTMLElement)?.tagName !== "INPUT") {
+        e.preventDefault();
+        setPlaying((p) => !p);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (vid && videoSrc && !project.demo_mode) {
+      vid.playbackRate = project.trim.speed;
+      if (playing) {
+        if (Math.abs(vid.currentTime * 1000 - playheadRef.current) > 150) {
+          vid.currentTime = playheadRef.current / 1000;
+        }
+        void vid.play().catch(() => {});
+      } else {
+        vid.pause();
+      }
+    }
+  }, [playing, project.trim.speed, videoSrc, project.demo_mode]);
+
+  useEffect(() => {
+    drawFrame(playheadRef.current);
+  }, [project, drawFrame]);
+
+  useEffect(() => {
+    if (!playing) {
+      drawFrame(playheadRef.current);
+      return;
+    }
+    let raf = 0;
+    let lastTs = performance.now();
+    let lastUiSync = 0;
+
+    const tick = (now: number) => {
+      const proj = projectRef.current;
+      const vid = videoRef.current;
+      let next = playheadRef.current;
+
+      if (vid && !proj.demo_mode && !vid.paused && vid.readyState >= 2) {
+        next = vid.currentTime * 1000;
+        if (next >= proj.trim.end_ms || next < proj.trim.start_ms) {
+          next = proj.trim.start_ms;
+          vid.currentTime = next / 1000;
+        }
+      } else {
+        const dt = Math.min(80, now - lastTs) * proj.trim.speed;
+        next += dt;
+        if (next >= proj.trim.end_ms) {
+          next = proj.trim.start_ms;
+        }
+      }
+
+      lastTs = now;
+      playheadRef.current = next;
+      drawFrame(next);
+
+      if (now - lastUiSync > 66) {
+        lastUiSync = now;
+        setUiPlayheadMs(next);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, drawFrame]);
+
+  const hitTestWebcam = (nx: number, ny: number): boolean => {
+    if (!webcam.enabled) return false;
+    const halfY = webcam.size * 0.5;
+    const aspect = (project.width || 16) / Math.max(1, project.height || 9);
+    const halfX = halfY / aspect;
+    return Math.abs(nx - webcam.x) <= halfX && Math.abs(ny - webcam.y) <= halfY;
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const nx = Math.max(0.08, Math.min(0.92, (e.clientX - rect.left) / rect.width));
-    const ny = Math.max(0.08, Math.min(0.92, (e.clientY - rect.top) / rect.height));
+    const nx = Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / rect.height));
+    if (hitTestWebcam(nx, ny)) {
+      setDraggingWebcam(true);
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+    if (!selectedZoom) return;
     onChange({
       ...project,
       zooms: project.zooms.map((z) =>
@@ -249,8 +474,20 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
     });
   };
 
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!draggingWebcam) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = Math.max(0.08, Math.min(0.92, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0.10, Math.min(0.90, (e.clientY - rect.top) / rect.height));
+    updateWebcam({ x: nx, y: ny });
+  };
+
+  const handleCanvasPointerUp = () => {
+    if (draggingWebcam) setDraggingWebcam(false);
+  };
+
   const addZoomAtPlayhead = () => {
-    const start = Math.max(project.trim.start_ms, Math.round(playheadMs));
+    const start = Math.max(project.trim.start_ms, Math.round(playheadRef.current));
     const end = Math.min(project.duration_ms, start + 2200);
     const z: ZoomKeyframe = {
       id: `zoom-${Date.now()}`,
@@ -281,18 +518,24 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
   };
 
   const handleExportVideo = async () => {
+    if (project.demo_mode || !project.video_path) {
+      setExportNote({
+        text: "Sample project preview — record a real clip to export with NVENC",
+        error: false,
+      });
+      return;
+    }
     setExporting(true);
     setExportNote(null);
     try {
-      if (project.demo_mode || !project.video_path) {
-        await new Promise((r) => setTimeout(r, 450));
-        setExportNote(`Ready for NVENC ${exportPreset.toUpperCase()} export (record a live clip to encode)`);
-      } else {
-        const res = await exportVideoRemote(project.id, { preset: exportPreset, fps: project.fps });
-        setExportNote(`Exported ${res.output_path}`);
-      }
+      const res = await exportVideoRemote(project.id, { preset: exportPreset, fps: project.fps });
+      const mb = (res.size_bytes / (1024 * 1024)).toFixed(1);
+      setExportNote({ text: `Exported ${res.output_path} (${mb} MB)` });
     } catch (err) {
-      setExportNote(err instanceof Error ? err.message : "Export failed");
+      setExportNote({
+        text: err instanceof Error ? err.message : "Export failed",
+        error: true,
+      });
     } finally {
       setExporting(false);
     }
@@ -302,9 +545,26 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
 
   return (
     <div className="concentric-shell flex h-full w-full flex-col gap-1.5 overflow-hidden">
-      {project.video_path && (
-        <video ref={videoRef} src={project.video_path} className="hidden" muted playsInline />
+      {videoSrc && !project.demo_mode && (
+        <video
+          ref={videoRef}
+          src={videoSrc}
+          crossOrigin="anonymous"
+          className="hidden"
+          muted
+          playsInline
+          onLoadedData={() => drawFrame(playheadRef.current)}
+        />
       )}
+      <video
+        ref={webcamVideoRef}
+        src={!liveCamActive && webcamFileSrc ? webcamFileSrc : undefined}
+        crossOrigin="anonymous"
+        className="hidden"
+        muted
+        playsInline
+        loop
+      />
 
       <header className="concentric-card flex items-center justify-between gap-3 px-4 py-2.5">
         <div className="flex items-center gap-3">
@@ -325,6 +585,7 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
             />
             <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
               {project.width}×{project.height} · {project.fps} fps · {project.zooms.length} smart zoom blocks
+              {project.proxy_path ? " · Proxy 60fps" : ""}
             </div>
           </div>
         </div>
@@ -333,10 +594,13 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
           {exportNote && (
             <span
               className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-              style={{ background: "rgba(16,185,129,0.15)", color: "#10b981" }}
+              style={{
+                background: exportNote.error ? "rgba(244,63,94,0.16)" : "rgba(16,185,129,0.15)",
+                color: exportNote.error ? "#f43f5e" : "#10b981",
+              }}
             >
-              <Check className="h-3 w-3" />
-              {exportNote}
+              {exportNote.error ? <AlertCircle className="h-3 w-3" /> : <Check className="h-3 w-3" />}
+              {exportNote.text}
             </span>
           )}
           <div
@@ -380,15 +644,26 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
           <div className="concentric-card relative flex flex-1 items-center justify-center overflow-hidden p-4">
             <canvas
               ref={canvasRef}
-              onClick={handleCanvasClick}
-              title={selectedZoom ? "Click canvas to set zoom focal point" : undefined}
+              onPointerDown={handleCanvasPointerDown}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerUp={handleCanvasPointerUp}
+              title={
+                webcam.enabled
+                  ? "Drag face bubble to move · Click canvas to aim selected zoom"
+                  : selectedZoom
+                    ? "Click canvas to set zoom focal point"
+                    : undefined
+              }
               className="max-h-full max-w-full rounded-[14px] shadow-2xl"
-              style={{ cursor: selectedZoom ? "crosshair" : "default" }}
+              style={{ cursor: draggingWebcam ? "grabbing" : selectedZoom ? "crosshair" : "default" }}
             />
             {selectedZoom && (
               <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-md">
                 <Crosshair className="h-3 w-3 text-blue-400" />
-                <span>Click preview to aim zoom ({selectedZoom.scale.toFixed(2)}×)</span>
+                <span>
+                  Click to aim zoom ({selectedZoom.scale.toFixed(2)}×)
+                  {webcam.enabled ? " · Drag bubble to reposition" : ""}
+                </span>
               </div>
             )}
           </div>
@@ -405,7 +680,7 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
                   {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
                 </button>
                 <span className="text-xs font-semibold tabular-nums">
-                  {formatTimecode(playheadMs)}{" "}
+                  {formatTimecode(uiPlayheadMs)}{" "}
                   <span style={{ color: "var(--text-muted)" }}>/ {formatTimecode(project.duration_ms)}</span>
                 </span>
               </div>
@@ -429,7 +704,11 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
                   type="button"
                   onClick={addZoomAtPlayhead}
                   className="ml-2 flex items-center gap-1 rounded-[9px] px-2.5 py-1 text-xs font-semibold cursor-pointer"
-                  style={{ background: "var(--bg-well)", color: "var(--text-primary)", border: "1px solid var(--border-subtle)" }}
+                  style={{
+                    background: "var(--bg-well)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>Add Zoom</span>
@@ -444,7 +723,7 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
                 onClick={(e) => {
                   const r = e.currentTarget.getBoundingClientRect();
                   const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-                  setPlayheadMs(f * totalDur);
+                  seekTo(f * totalDur);
                 }}
               >
                 <div
@@ -460,7 +739,7 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
                 </div>
                 <div
                   className="absolute top-0 bottom-0 w-0.5"
-                  style={{ left: `${(playheadMs / totalDur) * 100}%`, background: "#ffffff" }}
+                  style={{ left: `${(uiPlayheadMs / totalDur) * 100}%`, background: "#ffffff" }}
                 />
               </div>
 
@@ -475,7 +754,7 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
                       type="button"
                       onClick={() => {
                         setSelectedZoomId(z.id);
-                        setPlayheadMs((z.start_ms + z.end_ms) / 2);
+                        seekTo((z.start_ms + z.end_ms) / 2);
                       }}
                       className="absolute top-1 bottom-1 flex items-center justify-center gap-1 rounded-[7px] px-1.5 text-[10px] font-semibold cursor-pointer truncate"
                       style={{
@@ -493,7 +772,7 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
                 })}
                 <div
                   className="pointer-events-none absolute top-0 bottom-0 w-0.5"
-                  style={{ left: `${(playheadMs / totalDur) * 100}%`, background: "#ffffff" }}
+                  style={{ left: `${(uiPlayheadMs / totalDur) * 100}%`, background: "#ffffff" }}
                 />
               </div>
             </div>
@@ -501,6 +780,99 @@ export function VideoEditor({ project, onChange, onBack }: VideoEditorProps) {
         </div>
 
         <aside className="concentric-card flex w-72 shrink-0 flex-col gap-3 overflow-y-auto p-3.5">
+          <div className="concentric-well p-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--accent)" }}>
+                <UserRound className="h-3.5 w-3.5" />
+                Webcam Bubble
+              </span>
+              <button
+                type="button"
+                onClick={() => updateWebcam({ enabled: !webcam.enabled })}
+                className="rounded-full px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                style={{
+                  background: webcam.enabled ? "rgba(16,185,129,0.18)" : "var(--bg-card)",
+                  color: webcam.enabled ? "#10b981" : "var(--text-muted)",
+                }}
+              >
+                {webcam.enabled ? "Visible" : "Off"}
+              </button>
+            </div>
+
+            {webcam.enabled && (
+              <>
+                <div className="flex gap-1">
+                  {(["circle", "squircle", "rounded"] as WebcamShape[]).map((sh) => (
+                    <button
+                      key={sh}
+                      type="button"
+                      onClick={() => updateWebcam({ shape: sh })}
+                      className="flex-1 rounded-[8px] py-1 text-[11px] font-medium capitalize cursor-pointer"
+                      style={{
+                        background: webcam.shape === sh ? "var(--accent)" : "var(--bg-card)",
+                        color: webcam.shape === sh ? "var(--accent-fg)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {sh}
+                    </button>
+                  ))}
+                </div>
+                <label className="block space-y-1 text-xs">
+                  <div className="flex justify-between" style={{ color: "var(--text-secondary)" }}>
+                    <span>Bubble Size</span>
+                    <span className="tabular-nums">{Math.round(webcam.size * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={12}
+                    max={34}
+                    value={Math.round(webcam.size * 100)}
+                    onChange={(e) => updateWebcam({ size: Number(e.target.value) / 100 })}
+                    className="w-full"
+                  />
+                </label>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => updateWebcam({ auto_shrink_on_zoom: !webcam.auto_shrink_on_zoom })}
+                    className="flex-1 rounded-[8px] px-2 py-1.5 text-[11px] font-medium cursor-pointer"
+                    style={{
+                      background: webcam.auto_shrink_on_zoom ? "var(--accent-soft)" : "var(--bg-card)",
+                      color: webcam.auto_shrink_on_zoom ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    Auto-Shrink
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateWebcam({ mirror: !webcam.mirror })}
+                    title="Mirror webcam"
+                    className="flex items-center justify-center rounded-[8px] px-2.5 py-1.5 text-[11px] cursor-pointer"
+                    style={{
+                      background: webcam.mirror ? "var(--accent-soft)" : "var(--bg-card)",
+                      color: webcam.mirror ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    <FlipHorizontal2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void toggleLiveCam()}
+                    title="Toggle live webcam stream"
+                    className="flex items-center gap-1 rounded-[8px] px-2.5 py-1.5 text-[11px] font-medium cursor-pointer"
+                    style={{
+                      background: liveCamActive ? "rgba(16,185,129,0.18)" : "var(--bg-card)",
+                      color: liveCamActive ? "#10b981" : "var(--text-secondary)",
+                    }}
+                  >
+                    <Camera className="h-3 w-3" />
+                    <span>{liveCamActive ? "Live" : "Cam"}</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
           {selectedZoom && (
             <div className="concentric-well p-3 space-y-2.5">
               <div className="flex items-center justify-between">

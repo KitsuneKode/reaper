@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Rect {
@@ -30,9 +34,32 @@ pub struct HyprMonitor {
     pub x: i32,
     pub y: i32,
     pub scale: f64,
+    #[serde(default)]
+    pub transform: i32,
     #[serde(rename = "refreshRate")]
     pub refresh_rate: f64,
     pub focused: bool,
+}
+
+impl HyprMonitor {
+    pub fn logical_rect(&self) -> Rect {
+        let scale = if self.scale.is_finite() && self.scale > 0.1 {
+            self.scale
+        } else {
+            1.0
+        };
+        let (pw, ph) = if self.transform % 2 != 0 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: ((pw as f64) / scale).round().max(1.0) as i32,
+            height: ((ph as f64) / scale).round().max(1.0) as i32,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +88,48 @@ impl HyprClient {
     }
 }
 
+pub fn hypr_request_socket() -> Option<PathBuf> {
+    let rt = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let p = PathBuf::from(&rt).join("hypr").join(sig).join(".socket.sock");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let hypr_dir = PathBuf::from(rt).join("hypr");
+    let entries = std::fs::read_dir(hypr_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let sock = entry.path().join(".socket.sock");
+        if sock.exists() {
+            let mtime = std::fs::metadata(&sock)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, sock));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub fn hypr_ipc_command(cmd: &str) -> Option<String> {
+    let sock = hypr_request_socket()?;
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
+    stream.write_all(cmd.as_bytes()).ok()?;
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
 pub fn list_monitors() -> Vec<HyprMonitor> {
+    if let Some(raw) = hypr_ipc_command("j/monitors") {
+        if let Ok(mons) = serde_json::from_str::<Vec<HyprMonitor>>(&raw) {
+            return mons;
+        }
+    }
     let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() else {
         return Vec::new();
     };
@@ -73,10 +141,18 @@ pub fn list_monitors() -> Vec<HyprMonitor> {
 
 pub fn focused_monitor() -> Option<HyprMonitor> {
     let mons = list_monitors();
-    mons.iter().find(|m| m.focused).cloned().or_else(|| mons.into_iter().next())
+    mons.iter()
+        .find(|m| m.focused)
+        .cloned()
+        .or_else(|| mons.into_iter().next())
 }
 
 pub fn list_clients() -> Vec<HyprClient> {
+    if let Some(raw) = hypr_ipc_command("j/clients") {
+        if let Ok(clients) = serde_json::from_str::<Vec<HyprClient>>(&raw) {
+            return clients;
+        }
+    }
     let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output() else {
         return Vec::new();
     };
@@ -86,7 +162,25 @@ pub fn list_clients() -> Vec<HyprClient> {
     serde_json::from_slice(&out.stdout).unwrap_or_default()
 }
 
+pub fn list_visible_windows() -> Vec<HyprClient> {
+    list_clients()
+        .into_iter()
+        .filter(|c| c.mapped && !c.hidden && c.size[0] > 40 && c.size[1] > 40 && !c.class.is_empty())
+        .collect()
+}
+
+pub fn find_window_by_address(address: &str) -> Option<HyprClient> {
+    list_clients().into_iter().find(|c| c.address == address)
+}
+
 pub fn active_window() -> Option<HyprClient> {
+    if let Some(raw) = hypr_ipc_command("j/activewindow") {
+        if let Ok(client) = serde_json::from_str::<HyprClient>(&raw) {
+            if !client.address.is_empty() && client.size[0] > 0 && client.size[1] > 0 {
+                return Some(client);
+            }
+        }
+    }
     let Ok(out) = Command::new("hyprctl").args(["activewindow", "-j"]).output() else {
         return None;
     };
@@ -101,6 +195,11 @@ pub fn active_window() -> Option<HyprClient> {
 }
 
 pub fn cursor_position() -> Option<(f64, f64)> {
+    if let Some(raw) = hypr_ipc_command("cursorpos") {
+        if let Some(pos) = parse_cursorpos(&raw) {
+            return Some(pos);
+        }
+    }
     let Ok(out) = Command::new("hyprctl").arg("cursorpos").output() else {
         return None;
     };
@@ -115,4 +214,40 @@ pub fn parse_cursorpos(raw: &str) -> Option<(f64, f64)> {
     let x = xs.trim().parse::<f64>().ok()?;
     let y = ys.trim().parse::<f64>().ok()?;
     Some((x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_logical_rect_accounts_for_fractional_scale_and_rotation() {
+        let edp = HyprMonitor {
+            name: "eDP-1".into(),
+            width: 2560,
+            height: 1600,
+            x: 0,
+            y: 0,
+            scale: 1.333333,
+            transform: 0,
+            refresh_rate: 165.0,
+            focused: true,
+        };
+        let r = edp.logical_rect();
+        assert_eq!(r, Rect { x: 0, y: 0, width: 1920, height: 1200 });
+
+        let portrait = HyprMonitor {
+            name: "DP-2".into(),
+            width: 2560,
+            height: 1440,
+            x: 1920,
+            y: 0,
+            scale: 1.0,
+            transform: 1,
+            refresh_rate: 60.0,
+            focused: false,
+        };
+        let pr = portrait.logical_rect();
+        assert_eq!(pr, Rect { x: 1920, y: 0, width: 1440, height: 2560 });
+    }
 }

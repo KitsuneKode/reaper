@@ -1,4 +1,4 @@
-import type { AccentId, BackdropConfig, ReaperProject, ScreenshotProject, VideoProject } from "./types";
+import { DEFAULT_WEBCAM, type AccentId, type BackdropConfig, type ReaperProject, type ScreenshotProject, type VideoProject } from "./types";
 
 export const ACCENTS: { id: AccentId; label: string; swatch: string }[] = [
   { id: "cobalt", label: "Cobalt", swatch: "#2563eb" },
@@ -129,6 +129,7 @@ export function createDemoVideoProject(): VideoProject {
     click_ripples: true,
     show_keystrokes: true,
     cursor_scale: 1.2,
+    webcam: { ...DEFAULT_WEBCAM, enabled: true, shape: "squircle", x: 0.87, y: 0.78, size: 0.21 },
     telemetry: {
       version: 1,
       width: 1920,
