@@ -397,7 +397,7 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
             <input
               value={project.title}
               onChange={(e) => onChange({ ...project, title: e.target.value })}
-              className="bg-transparent text-sm font-semibold outline-none"
+              className="bg-transparent text-sm font-semibold outline-none w-64 max-w-full truncate"
             />
             <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
               Non-destructive vector screenshot · {project.width}×{project.height} · {project.annotations.length} annotations

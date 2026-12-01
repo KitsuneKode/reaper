@@ -275,7 +275,7 @@ export function Dashboard({
             <button
               type="button"
               onClick={onQuickScreenshot}
-              className="flex items-center gap-1.5 rounded-[11px] px-3 py-1.5 text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+              className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[11px] px-3 py-1.5 text-xs font-medium cursor-pointer hover:opacity-90"
               style={{ background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}
             >
               <Plus className="h-3.5 w-3.5" />
@@ -284,7 +284,7 @@ export function Dashboard({
             <button
               type="button"
               onClick={onQuickRecord}
-              className="flex items-center gap-1.5 rounded-[11px] px-3 py-1.5 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-90"
+              className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[11px] px-3 py-1.5 text-xs font-semibold cursor-pointer hover:opacity-90"
               style={{
                 background: "var(--accent)",
                 color: "var(--accent-fg)",
@@ -454,7 +454,7 @@ export function Dashboard({
                           : `${proj.annotations.length} annotations`}
                       </span>
                       {(proj.kind === "video" ? proj.demo_mode : !proj.image_path) && (
-                        <span className="absolute top-2.5 right-2.5 rounded-full bg-blue-500/80 px-2 py-0.5 text-[10px] font-semibold text-white">
+                        <span className="absolute bottom-2.5 right-2.5 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-md">
                           Sample
                         </span>
                       )}
