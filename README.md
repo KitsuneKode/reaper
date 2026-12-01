@@ -1,22 +1,58 @@
-# Reaper (`v0.0.1-alpha.1`)
+# Reaper — Native Linux & Hyprland Launch-Video Studio
 
-All-in-one native **Hyprland Screen Studio**, **Non-Destructive Screenshot & Vector Annotator**, and **Lightweight Launch-Video Editor**.
+> **Screen Studio + Non-Destructive Screenshot Annotator + AI Auto-Cut + Agent-Scriptable NVENC Engine**, built natively for **Hyprland**, **Arch**, and **Omarchy**.
 
-## Highlights
-- **Always-available draggable Floating Capture Pill**: switch between Region, Window, and Screen + Photo/Video + Mic + Auto-Zoom + live Pause/Stop timer.
-- **Non-destructive Screenshot Studio**: instant `grim` + `hyprctl` capture, re-editable vector annotations (Arrow, Frame Box, Highlight, Blur/Redact, Step Counter, Text), concentric studio framing & backdrops, 1-click `wl-copy` PNG.
-- **Launch-Video Studio**: `gpu-screen-recorder` NVENC capture + 120Hz cursor/click telemetry sidecar (`.kcap.json`), spring-smoothed cursor, **Auto-Zoom on clicks**, interactive zoom keyframes timeline, speed & trim controls, and NVENC (`H.264 / HEVC 10-bit / AV1 10-bit / GIF`) export.
-- **Concentric Design System**: strict concentric corner nesting (`24px -> 18px -> 12px -> 10px`), Dark/Light studio modes, and 5 global accent themes (`Cobalt`, `Ultraviolet`, `Emerald`, `Amber`, `Rose`).
+## Why Reaper Exists
 
-## Quick Run
+Linux creators and engineers have had to glue together five disconnected tools (`grim`, `slurp`, `satty`, `gpu-screen-recorder`, `kdenlive`/`ffmpeg`) and still didn't get smooth cursor spring physics, automatic click-triggered zooms, concentric launch-video framing, AI silence removal, or a floating capture pill that never shows up in recordings.
+
+Reaper replaces the entire screenshot + screen recording + product-launch video toolkit with a **hybrid 3-layer architecture** engineered specifically for Wayland/Hyprland:
+
+1. **Native `gtk4-layer-shell` Floating Pill (`bin/reaper-pill`)**: `<20 MB` RAM, `0 MiB` NVIDIA VRAM idle (`GSK_RENDERER=cairo`), floats across all workspaces (`Layer.OVERLAY`, `KeyboardMode.NONE`), excluded from screen recordings (`no_screen_share = true`).
+2. **Rust Capture & WYSIWYG NVENC Compositor (`reaper-core` + `reaper-bridge`)**:
+   - Direct Hyprland `.socket.sock` IPC cursor tracking at 60 Hz (zero process forks) normalized to **logical** monitor geometry (fractional scaling & rotation safe).
+   - Hardware `gpu-screen-recorder` capture (HEVC/AV1 10-bit NVENC + merged `default_output|default_input` audio + RAM QP instant replay).
+   - Automatic 1080p 8-bit short-GOP H.264 preview proxy generation on stop so Studio scrubs at a locked 60fps even on NVIDIA Wayland.
+   - Pure-Rust angled gradient backdrop + soft SDF drop shadow + anti-aliased rounded corners (`alphamerge`) + per-frame animated zoom/pan + webcam PiP + cuts + transitions + `atempo` audio speed sync + 2-pass palette GIF export.
+3. **Minimal Craft Studio UI (`dist/` served directly by `reaper-bridge` or Tauri v2)**:
+   - Concentric geometry (`24px -> 18px -> 12px -> 10px`), Dark/Light studio modes, 5 accents.
+   - YouTube-grade playback ergonomics: hold Space or video for 2×, Up/Down volume OSD, Left/Right 5s→15s accumulated seek, timeline hover frame preview + chapter titles, localStorage resume, double-click fullscreen, `I` PiP, 300ms-delayed spinner.
+   - Movable/resizable **Webcam Face Bubble** (Circle / Squircle / Rounded) with **Auto-Shrink on Zoom** and **iPhone-as-Camera** support.
+   - **AI Remove Silences** (`silencedetect` with 180ms natural breath margin + click any red cut to keep the pause) and **Agent-First CLI/API** so Claude/Codex/Gemini can analyze, edit, and render videos autonomously.
+
+## Quick Start (Arch / Omarchy / Hyprland)
+
 ```sh
-# 1. Start the native Rust Hyprland/NVENC bridge (optional for live Wayland capture)
-bun run bridge
+# 1. Core runtime tools (Arch / Omarchy)
+sudo pacman -S --needed gpu-screen-recorder grim slurp wl-copy ffmpeg gtk4 gtk4-layer-shell python-gobject
 
-# 2. Start the Studio UI
-bun run dev
+# 2. Build Reaper bridge & Studio UI
+cd /home/kitsunekode/Projects/reaper
+cargo build --release -p reaper-bridge
+bun install && bun run build
 
-# 3. Native Tauri v2 desktop build (requires Arch extra/webkit2gtk-4.1)
-sudo pacman -S webkit2gtk-4.1
-bun run tauri:dev
+# 3. Launch
+./bin/reaper pill     # Toggle the native Wayland floating capture pill
+./bin/reaper studio   # Open Studio (served directly by reaper-bridge, zero dev server)
 ```
+
+### Hyprland Integration (kuwai / Omarchy)
+
+Add these rules and binds (already pre-wired in `kuwai`):
+
+```ini
+# Exclude the floating pill from all screen recordings
+layerrule = no_screen_share on, match:namespace ^reaper-pill$
+layerrule = animation slide bottom, match:namespace ^reaper-pill$
+windowrule = float on, center on, size (monitor_w*0.84) (monitor_h*0.84), match:class ^(dev\.kuwai\.reaper)$
+
+# Hotkeys
+bind = SUPER, R, exec, reaper pill
+bind = SUPER ALT, R, exec, reaper studio
+```
+
+## Guides
+
+- [AI Agent CLI & HTTP API](docs/AGENT-API.md) — Let AI agents analyze silences, patch edits, compose, and render NVENC launch videos.
+- [iPhone as Camera on Linux](docs/IPHONE-CAMERA.md) — Use your iPhone over USB (`iproxy`) or Wi-Fi (`v4l2loopback` / RTSP) as your Webcam Face Bubble.
+- [Real-World Linux Video Editor Edge Cases & Troubleshooting](docs/TROUBLESHOOTING.md) — Every Wayland, Hyprland, NVIDIA, PipeWire, and FFmpeg pitfall solved in Reaper.

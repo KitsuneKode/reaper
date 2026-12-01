@@ -125,6 +125,13 @@ export function createDemoVideoProject(): VideoProject {
       { id: "z-1", start_ms: 1700, end_ms: 4200, target_x: 0.34, target_y: 0.44, scale: 1.65, easing: "smooth", auto: true },
       { id: "z-2", start_ms: 6300, end_ms: 8900, target_x: 0.68, target_y: 0.56, scale: 1.85, easing: "quick", auto: true },
     ],
+    chapters: [
+      { t_ms: 0, title: "Intro · Overview" },
+      { t_ms: 1700, title: "Auto-Zoom Focus" },
+      { t_ms: 6300, title: "NVENC Pipeline" },
+      { t_ms: 9500, title: "Ship Launch Cut" },
+    ],
+    transition: "fade",
     smooth_cursor: true,
     click_ripples: true,
     show_keystrokes: true,

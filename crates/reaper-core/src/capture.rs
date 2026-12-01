@@ -125,6 +125,7 @@ struct ActiveRecording {
     video_path: PathBuf,
     telemetry_path: PathBuf,
     log_path: PathBuf,
+    marker_path: PathBuf,
     child: Child,
     started_at: Instant,
     paused_at: Option<Instant>,
@@ -140,6 +141,21 @@ struct ActiveRecording {
     webcam_enabled: bool,
     stop_telemetry: Arc<AtomicBool>,
     samples: Arc<Mutex<Vec<CursorSample>>>,
+}
+
+impl Drop for ActiveRecording {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.marker_path);
+    }
+}
+
+pub fn recording_marker_path() -> PathBuf {
+    let base = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| crate::project::data_dir());
+    let dir = base.join("reaper");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("recording.active")
 }
 
 impl ActiveRecording {
@@ -484,11 +500,14 @@ impl RecorderController {
             let _ = child.wait();
             return Err("recording already active".into());
         }
+        let marker_path = recording_marker_path();
+        let _ = fs::write(&marker_path, format!("{}\n", id));
         *guard = Some(ActiveRecording {
             project_id: id,
             video_path,
             telemetry_path,
             log_path,
+            marker_path,
             child,
             started_at,
             paused_at: None,
@@ -613,7 +632,7 @@ impl RecorderController {
         webcam.enabled = rec.webcam_enabled;
 
         let proj = VideoProject {
-            id: rec.project_id,
+            id: rec.project_id.clone(),
             title: format!("Launch Take {}", chrono::Local::now().format("%H:%M")),
             created_at: now_iso(),
             video_path: rec.video_path.to_string_lossy().into_owned(),
@@ -633,6 +652,8 @@ impl RecorderController {
                 speed: 1.0,
             },
             zooms,
+            chapters: Vec::new(),
+            transition: "cut".into(),
             smooth_cursor: true,
             click_ripples: true,
             show_keystrokes: false,

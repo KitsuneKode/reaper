@@ -155,6 +155,16 @@ fn default_speed() -> f64 {
     1.0
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChapterMarker {
+    pub t_ms: u64,
+    pub title: String,
+}
+
+fn default_transition() -> String {
+    "cut".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoProject {
     pub id: String,
@@ -174,6 +184,10 @@ pub struct VideoProject {
     pub frame: FrameStyle,
     pub trim: VideoTrimRange,
     pub zooms: Vec<ZoomKeyframe>,
+    #[serde(default)]
+    pub chapters: Vec<ChapterMarker>,
+    #[serde(default = "default_transition")]
+    pub transition: String,
     pub smooth_cursor: bool,
     pub click_ripples: bool,
     pub show_keystrokes: bool,

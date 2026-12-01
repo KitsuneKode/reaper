@@ -354,7 +354,14 @@ pub fn build_nvenc_export_args(
 ) -> Vec<String> {
     let start_s = project.trim.start_ms as f64 / 1000.0;
     let end_s = project.trim.end_ms.max(project.trim.start_ms + 250) as f64 / 1000.0;
-    let duration_s = (end_s - start_s).max(0.25);
+    let segments = kept_segments(project.trim.start_ms, project.trim.end_ms, &project.trim.cuts);
+    let has_cuts = !project.trim.cuts.is_empty() && segments.len() > 1;
+    let kept_dur_s: f64 = if segments.is_empty() {
+        (end_s - start_s).max(0.25)
+    } else {
+        segments.iter().map(|(a, b)| (b - a).max(0.05)).sum()
+    };
+    let duration_s = kept_dur_s.max(0.25);
     let speed = project.trim.speed.clamp(0.5, 4.0);
     let target_fps = match opts.preset {
         ExportPreset::Gif => opts.fps.clamp(10, 20),
@@ -372,15 +379,21 @@ pub fn build_nvenc_export_args(
         format!("{out_duration_s:.3}"),
         "-i".into(),
         assets.backdrop_ppm.to_string_lossy().into_owned(),
-        "-ss".into(),
-        format!("{start_s:.3}"),
-        "-t".into(),
-        format!("{duration_s:.3}"),
+    ];
+    if !has_cuts {
+        args.extend([
+            "-ss".into(),
+            format!("{start_s:.3}"),
+            "-t".into(),
+            format!("{duration_s:.3}"),
+        ]);
+    }
+    args.extend([
         "-i".into(),
         project.video_path.clone(),
         "-i".into(),
         assets.frame_mask_pgm.to_string_lossy().into_owned(),
-    ];
+    ]);
 
     let has_webcam = assets.webcam_mask_pgm.is_some() && project.webcam_path.is_some();
     if has_webcam {
@@ -397,6 +410,18 @@ pub fn build_nvenc_export_args(
     }
 
     let mut fc = Vec::new();
+    let v_src_label = if has_cuts {
+        let mut concat_in = String::new();
+        for (i, (a, b)) in segments.iter().enumerate() {
+            fc.push(format!("[1:v]trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS[vs{i}]"));
+            concat_in.push_str(&format!("[vs{i}]"));
+        }
+        fc.push(format!("{concat_in}concat=n={}:v=1:a=0[vcut]", segments.len()));
+        "vcut"
+    } else {
+        "1:v"
+    };
+
     let mut v_chain = vec![format!("scale={}:{}:flags=lanczos", assets.frame_w, assets.frame_h)];
     if (speed - 1.0).abs() > 0.01 {
         v_chain.push(format!("setpts=(PTS-STARTPTS)/{speed:.4}"));
@@ -417,8 +442,16 @@ pub fn build_nvenc_export_args(
         ));
     }
 
+    if project.transition == "fade" || project.transition == "dissolve" {
+        let fade_d = (out_duration_s * 0.18).min(0.35).max(0.08);
+        let fade_out_st = (out_duration_s - fade_d).max(0.0);
+        v_chain.push(format!(
+            "fade=t=in:st=0:d={fade_d:.3},fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}"
+        ));
+    }
+
     v_chain.push("format=rgba".into());
-    fc.push(format!("[1:v]{}[fg]", v_chain.join(",")));
+    fc.push(format!("[{v_src_label}]{}[fg]", v_chain.join(",")));
     fc.push("[2:v]format=gray[mask]".into());
     fc.push("[fg][mask]alphamerge[fg_round]".into());
     fc.push(format!(
@@ -463,10 +496,21 @@ pub fn build_nvenc_export_args(
 
     let map_audio = has_audio && opts.preset != ExportPreset::Gif;
     if map_audio {
-        if (speed - 1.0).abs() > 0.01 {
-            fc.push(format!("[1:a]{}[aout]", build_atempo_chain(speed)));
+        let a_src = if has_cuts {
+            let mut aconcat_in = String::new();
+            for (i, (a, b)) in segments.iter().enumerate() {
+                fc.push(format!("[1:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS[as{i}]"));
+                aconcat_in.push_str(&format!("[as{i}]"));
+            }
+            fc.push(format!("{aconcat_in}concat=n={}:v=0:a=1[acut]", segments.len()));
+            "acut"
         } else {
-            fc.push("[1:a]acopy[aout]".into());
+            "1:a"
+        };
+        if (speed - 1.0).abs() > 0.01 {
+            fc.push(format!("[{a_src}]{}[aout]", build_atempo_chain(speed)));
+        } else {
+            fc.push(format!("[{a_src}]acopy[aout]"));
         }
     }
 
@@ -606,6 +650,8 @@ mod tests {
                 easing: EasingStyle::Smooth,
                 auto: false,
             }],
+            chapters: vec![],
+            transition: "fade".into(),
             smooth_cursor: true,
             click_ripples: true,
             show_keystrokes: false,
@@ -683,6 +729,8 @@ mod tests {
                 easing: EasingStyle::Smooth,
                 auto: false,
             }],
+            chapters: vec![],
+            transition: "fade".into(),
             smooth_cursor: true,
             click_ripples: true,
             show_keystrokes: false,

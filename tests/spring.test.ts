@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chapterTitleAt,
   computeWebcamBubbleScale,
   evaluateCamera,
   evaluateZoomAt,
@@ -7,6 +8,8 @@ import {
   formatTimecode,
   gradientVector,
   sampleCursorAt,
+  skipCutAt,
+  transitionOpacityAt,
 } from "../src/lib/spring";
 import type { CursorSample, ZoomKeyframe } from "../src/lib/types";
 
@@ -45,6 +48,24 @@ describe("Reaper spring & camera motion", () => {
     expect(computeWebcamBubbleScale(1.85, false)).toBe(1);
     const shrunk = computeWebcamBubbleScale(1.85, true);
     expect(shrunk).toBeCloseTo(0.68, 2);
+  });
+
+  test("skipCutAt, chapterTitleAt, and transitionOpacityAt work deterministically", () => {
+    expect(skipCutAt(2500, [[2000, 3400]])).toBe(3400);
+    expect(skipCutAt(1200, [[2000, 3400]])).toBe(1200);
+    expect(
+      chapterTitleAt(
+        2100,
+        [
+          { t_ms: 0, title: "Intro" },
+          { t_ms: 1700, title: "Auto-Zoom" },
+        ],
+        []
+      )
+    ).toBe("Auto-Zoom");
+    expect(transitionOpacityAt(0, 0, 5000, "fade")).toBe(0);
+    expect(transitionOpacityAt(2500, 0, 5000, "fade")).toBe(1);
+    expect(transitionOpacityAt(0, 0, 5000, "cut")).toBe(1);
   });
 
   test("gradientVector and timecode formatters produce deterministic outputs", () => {

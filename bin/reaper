@@ -3,19 +3,29 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${REAPER_BRIDGE_PORT:-1421}"
-TOKEN_FILE="${XDG_RUNTIME_DIR:-$HOME/.local/share}/reaper/bridge.token"
+RT_DIR="${XDG_RUNTIME_DIR:-$HOME/.local/share}/reaper"
+TOKEN_FILE="$RT_DIR/bridge.token"
+PILL_PID="$RT_DIR/pill.pid"
+mkdir -p "$RT_DIR"
+chmod 700 "$RT_DIR" 2>/dev/null || true
 
-ensure_bridge() {
-    if curl -fsS "http://127.0.0.1:${PORT}/api/status" -H "X-Reaper-Token: $(cat "$TOKEN_FILE" 2>/dev/null || true)" >/dev/null 2>&1; then
-        return 0
-    fi
+bridge_bin() {
     local bin="$ROOT/target/release/reaper-bridge"
     [ -x "$bin" ] || bin="$ROOT/target/debug/reaper-bridge"
     if [ ! -x "$bin" ]; then
-        (cd "$ROOT" && cargo build -p reaper-bridge) >&2
-        bin="$ROOT/target/debug/reaper-bridge"
+        (cd "$ROOT" && cargo build --release -p reaper-bridge) >&2
+        bin="$ROOT/target/release/reaper-bridge"
     fi
-    "$bin" >/dev/null 2>&1 &
+    printf '%s\n' "$bin"
+}
+
+ensure_bridge() {
+    if [ -r "$TOKEN_FILE" ] && curl -fsS "http://127.0.0.1:${PORT}/api/status" -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1; then
+        return 0
+    fi
+    local bin
+    bin=$(bridge_bin)
+    REAPER_DIST_DIR="$ROOT/dist" "$bin" >/dev/null 2>&1 &
     for _ in $(seq 30); do
         if [ -r "$TOKEN_FILE" ] && curl -fsS "http://127.0.0.1:${PORT}/api/status" -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1; then
             return 0
@@ -26,6 +36,96 @@ ensure_bridge() {
     return 1
 }
 
+api_call() {
+    local method=$1 path=$2 body=${3:-}
+    ensure_bridge
+    local tok
+    tok="$(cat "$TOKEN_FILE")"
+    if [ "$method" = "GET" ]; then
+        curl -fsS "http://127.0.0.1:${PORT}${path}" -H "X-Reaper-Token: ${tok}"
+    else
+        curl -fsS -X "$method" "http://127.0.0.1:${PORT}${path}" \
+            -H "Content-Type: application/json" \
+            -H "X-Reaper-Token: ${tok}" \
+            -d "${body:-{}}"
+    fi
+}
+
+toggle_pill() {
+    if [ -r "$PILL_PID" ]; then
+        local pid
+        pid=$(cat "$PILL_PID" 2>/dev/null || true)
+        if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            rm -f "$PILL_PID"
+            return 0
+        fi
+        rm -f "$PILL_PID"
+    fi
+    ensure_bridge
+    exec "$ROOT/bin/reaper-pill" "$@"
+}
+
+open_studio() {
+    ensure_bridge
+    if [ "${1:-}" = "--dev" ]; then
+        local tok
+        tok="$(cat "$TOKEN_FILE")"
+        cd "$ROOT"
+        exec env VITE_REAPER_TOKEN="$tok" bun run dev
+    fi
+    if [ ! -f "$ROOT/dist/index.html" ]; then
+        (cd "$ROOT" && bun run build) >&2
+    fi
+    local tok url
+    tok="$(cat "$TOKEN_FILE")"
+    url="http://127.0.0.1:${PORT}/?token=${tok}"
+    if [ "${1:-}" = "--url" ]; then
+        printf '%s\n' "$url"
+        return 0
+    fi
+    for browser in google-chrome-stable google-chrome chromium chromium-browser brave; do
+        if command -v "$browser" >/dev/null 2>&1; then
+            exec "$browser" --app="$url" --class=dev.kuwai.reaper
+        fi
+    done
+    exec xdg-open "$url"
+}
+
+agent_cmd() {
+    local sub="${1:-help}"
+    shift || true
+    case "$sub" in
+        projects)
+            api_call GET "/api/projects"
+            ;;
+        cameras)
+            api_call GET "/api/cameras"
+            ;;
+        analyze)
+            local id="${1:?project id required}" apply="false"
+            [ "${2:-}" = "--apply" ] && apply="true"
+            api_call POST "/api/projects/${id}/analyze" "{\"apply\":${apply}}"
+            ;;
+        patch)
+            local id="${1:?project id required}" patch_json="${2:?patch json required}"
+            api_call POST "/api/projects/${id}/patch" "$patch_json"
+            ;;
+        render)
+            local id="${1:?project id required}" preset="${2:-sharp}" fps="${3:-60}"
+            api_call POST "/api/export/video" "{\"project_id\":\"${id}\",\"options\":{\"preset\":\"${preset}\",\"fps\":${fps}}}"
+            ;;
+        compose)
+            local spec_file="${1:?spec json file required}"
+            api_call POST "/api/agent/compose" "$(cat "$spec_file")"
+            ;;
+        *)
+            echo "Usage: reaper agent [projects|cameras|analyze <id> [--apply]|patch <id> '<json>'|render <id> [preset] [fps]|compose <spec.json>]" >&2
+            exit 2
+            ;;
+    esac
+}
+
 cmd="${1:-pill}"
 shift || true
 
@@ -34,16 +134,21 @@ case "$cmd" in
         ensure_bridge
         echo "reaper-bridge ready on http://127.0.0.1:${PORT} (token: ${TOKEN_FILE})"
         ;;
+    bridge-fg)
+        bin=$(bridge_bin)
+        exec env REAPER_DIST_DIR="$ROOT/dist" "$bin"
+        ;;
     pill)
-        ensure_bridge
-        exec "$ROOT/bin/reaper-pill" "$@"
+        toggle_pill "$@"
         ;;
     studio)
-        ensure_bridge
-        tok="$(cat "$TOKEN_FILE")"
-        echo "Starting Reaper Studio at http://127.0.0.1:1420/?token=${tok}"
-        cd "$ROOT"
-        exec env VITE_REAPER_TOKEN="$tok" bun run dev
+        open_studio "$@"
+        ;;
+    agent)
+        agent_cmd "$@"
+        ;;
+    iphone-cam)
+        exec "$ROOT/bin/reaper-iphone-cam" "$@"
         ;;
     click)
         tok="$(cat "$TOKEN_FILE" 2>/dev/null || true)"
@@ -54,7 +159,7 @@ case "$cmd" in
             -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper [pill|studio|bridge|click]" >&2
+        echo "Usage: reaper [pill|studio|bridge|bridge-fg|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac

@@ -115,7 +115,7 @@ export function Dashboard({
               <div>
                 <div className="text-sm font-semibold tracking-tight leading-none">Reaper</div>
                 <div className="text-[10px] font-medium mt-0.5" style={{ color: "var(--text-muted)" }}>
-                  v0.0.2-alpha
+                  v0.0.3-alpha
                 </div>
               </div>
             </div>

@@ -1,13 +1,19 @@
 use base64::Engine;
+use reaper_core::ai_cut::{
+    analyze_video_project, apply_agent_patch, AgentVideoPatch, AnalyzeOptions,
+};
+use reaper_core::cameras::list_cameras;
 use reaper_core::capture::{
     copy_png_bytes_to_clipboard, RecordStartOptions, RecorderController, ReplayOptions,
     ScreenshotOptions,
 };
-use reaper_core::export::{export_video, ExportOptions};
+use reaper_core::export::{export_video, ExportOptions, ExportPreset};
 use reaper_core::project::{
-    data_dir, delete_project, exports_dir, list_projects_full, load_project, media_dir,
-    projects_dir, sanitize_filename, save_project, validate_project_id, ReaperProject,
+    data_dir, delete_project, exports_dir, list_projects_full, load_project, media_dir, new_id,
+    now_iso, projects_dir, sanitize_filename, save_project, validate_project_id, BackdropConfig,
+    ChapterMarker, FrameStyle, ReaperProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
+use reaper_core::telemetry::ZoomKeyframe;
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -41,12 +47,116 @@ struct ClickPayload {
     button: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct AgentComposePayload {
+    title: String,
+    video_path: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps: Option<u32>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    auto_cut: bool,
+    #[serde(default)]
+    transition: Option<String>,
+    #[serde(default)]
+    speed: Option<f64>,
+    #[serde(default)]
+    backdrop: Option<BackdropConfig>,
+    #[serde(default)]
+    frame: Option<FrameStyle>,
+    #[serde(default)]
+    webcam: Option<WebcamConfig>,
+    #[serde(default)]
+    zooms: Vec<ZoomKeyframe>,
+    #[serde(default)]
+    chapters: Vec<ChapterMarker>,
+    #[serde(default)]
+    export_preset: Option<ExportPreset>,
+    #[serde(default)]
+    output_name: Option<String>,
+}
+
 const ALLOWED_ORIGINS: &[&str] = &[
     "http://127.0.0.1:1420",
     "http://localhost:1420",
+    "http://127.0.0.1:1421",
+    "http://localhost:1421",
     "tauri://localhost",
     "http://tauri.localhost",
 ];
+
+fn resolve_dist_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("REAPER_DIST_DIR") {
+        let p = PathBuf::from(custom);
+        if p.join("index.html").exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let cand = ancestor.join("dist");
+            if cand.join("index.html").exists() {
+                return Some(cand);
+            }
+        }
+    }
+    let cwd = std::env::current_dir().ok()?.join("dist");
+    if cwd.join("index.html").exists() {
+        Some(cwd)
+    } else {
+        None
+    }
+}
+
+fn serve_static(req: Request, path: &str, origin: Option<&str>) {
+    let Some(dist) = resolve_dist_dir() else {
+        let _ = req.respond(json_response(
+            404,
+            serde_json::json!({"error": "Studio UI dist/ not built (run bun run build)"}).to_string(),
+            origin,
+        ));
+        return;
+    };
+    let (file_path, mime) = if path == "/" || path == "/index.html" {
+        (dist.join("index.html"), "text/html; charset=utf-8")
+    } else if let Some(asset_name) = path.strip_prefix("/assets/") {
+        let Ok(clean) = sanitize_filename(asset_name) else {
+            let _ = req.respond(json_response(400, serde_json::json!({"error": "invalid asset"}).to_string(), origin));
+            return;
+        };
+        let m = if clean.ends_with(".js") {
+            "application/javascript; charset=utf-8"
+        } else if clean.ends_with(".css") {
+            "text/css; charset=utf-8"
+        } else if clean.ends_with(".svg") {
+            "image/svg+xml"
+        } else if clean.ends_with(".png") {
+            "image/png"
+        } else {
+            "application/octet-stream"
+        };
+        (dist.join("assets").join(clean), m)
+    } else {
+        let _ = req.respond(json_response(404, serde_json::json!({"error": "not found"}).to_string(), origin));
+        return;
+    };
+
+    let Ok(bytes) = fs::read(&file_path) else {
+        let _ = req.respond(json_response(404, serde_json::json!({"error": "asset not found"}).to_string(), origin));
+        return;
+    };
+    let mut resp = Response::from_data(bytes).with_status_code(200);
+    let _ = resp.add_header(Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap());
+    let _ = resp.add_header(
+        Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap(),
+    );
+    let _ = req.respond(resp);
+}
 
 fn allowed_origin(req: &Request) -> Option<String> {
     for h in req.headers() {
@@ -260,6 +370,11 @@ fn handle_request(mut req: Request, ctrl: Arc<RecorderController>, token: Arc<St
     let path = full_url.split('?').next().unwrap_or(full_url.as_str()).to_string();
     let method = req.method().clone();
 
+    if method == Method::Get && !path.starts_with("/api/") {
+        serve_static(req, &path, origin_ref);
+        return;
+    }
+
     let is_media_get = method == Method::Get && path.starts_with("/api/media/");
     if !is_authorized(&req, &token, is_media_get) {
         let _ = req.respond(json_response(
@@ -294,6 +409,9 @@ fn handle_request(mut req: Request, ctrl: Arc<RecorderController>, token: Arc<St
         }
         (Method::Get, "/api/windows") => {
             json_response(200, serde_json::to_string(&ctrl.windows()).unwrap(), origin_ref)
+        }
+        (Method::Get, "/api/cameras") => {
+            json_response(200, serde_json::to_string(&list_cameras()).unwrap(), origin_ref)
         }
         (Method::Get, "/api/status") => {
             json_response(200, serde_json::to_string(&ctrl.status()).unwrap(), origin_ref)
@@ -418,6 +536,123 @@ fn handle_request(mut req: Request, ctrl: Arc<RecorderController>, token: Arc<St
                         Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
                     },
                     Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+                }
+            }
+            Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+        },
+        (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/analyze") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/analyze");
+            let opts = serde_json::from_str::<AnalyzeOptions>(&body).unwrap_or_default();
+            match load_project(&projects_dir(), id) {
+                Ok(ReaperProject::Video(mut v)) => match analyze_video_project(&v, &opts) {
+                    Ok(report) => {
+                        if opts.apply {
+                            v.trim.cuts = report.cuts.iter().map(|c| [c.start_ms, c.end_ms]).collect();
+                            if v.chapters.is_empty() && !report.chapters.is_empty() {
+                                v.chapters = report.chapters.clone();
+                            }
+                            let _ = save_project(&projects_dir(), &ReaperProject::Video(v));
+                        }
+                        json_response(200, serde_json::to_string(&report).unwrap(), origin_ref)
+                    }
+                    Err(e) => json_response(500, serde_json::json!({"error": e}).to_string(), origin_ref),
+                },
+                _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
+            }
+        }
+        (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/patch") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/patch");
+            match serde_json::from_str::<AgentVideoPatch>(&body) {
+                Ok(patch) => match load_project(&projects_dir(), id) {
+                    Ok(ReaperProject::Video(mut v)) => {
+                        apply_agent_patch(&mut v, patch);
+                        match save_project(&projects_dir(), &ReaperProject::Video(v.clone())) {
+                            Ok(_) => json_response(200, serde_json::to_string(&v).unwrap(), origin_ref),
+                            Err(e) => json_response(500, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+                        }
+                    }
+                    _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
+                },
+                Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+            }
+        }
+        (Method::Post, "/api/agent/compose") => match serde_json::from_str::<AgentComposePayload>(&body) {
+            Ok(spec) => {
+                if !std::path::Path::new(&spec.video_path).exists() {
+                    json_response(400, serde_json::json!({"error": "video_path does not exist"}).to_string(), origin_ref)
+                } else {
+                    let dur = spec.duration_ms.unwrap_or(10_000).max(500);
+                    let mut proj = VideoProject {
+                        id: new_id("vid"),
+                        title: spec.title,
+                        created_at: now_iso(),
+                        video_path: spec.video_path,
+                        proxy_path: None,
+                        webcam_path: None,
+                        telemetry_path: None,
+                        width: spec.width.unwrap_or(1920),
+                        height: spec.height.unwrap_or(1080),
+                        fps: spec.fps.unwrap_or(60),
+                        duration_ms: dur,
+                        backdrop: spec.backdrop.unwrap_or_default(),
+                        frame: spec.frame.unwrap_or_default(),
+                        trim: VideoTrimRange {
+                            start_ms: 0,
+                            end_ms: dur,
+                            cuts: Vec::new(),
+                            speed: spec.speed.unwrap_or(1.0).clamp(0.5, 4.0),
+                        },
+                        zooms: spec.zooms,
+                        chapters: spec.chapters,
+                        transition: spec.transition.unwrap_or_else(|| "fade".into()),
+                        smooth_cursor: true,
+                        click_ripples: true,
+                        show_keystrokes: false,
+                        cursor_scale: 1.15,
+                        webcam: spec.webcam.unwrap_or_default(),
+                        telemetry: None,
+                    };
+                    if spec.auto_cut {
+                        if let Ok(rep) = analyze_video_project(&proj, &AnalyzeOptions::default()) {
+                            proj.trim.cuts = rep.cuts.iter().map(|c| [c.start_ms, c.end_ms]).collect();
+                            if proj.chapters.is_empty() {
+                                proj.chapters = rep.chapters;
+                            }
+                        }
+                    }
+                    let _ = save_project(&projects_dir(), &ReaperProject::Video(proj.clone()));
+                    let rendered = if let Some(preset) = spec.export_preset {
+                        match export_video(
+                            &proj,
+                            &ExportOptions {
+                                preset,
+                                fps: proj.fps,
+                                max_height: None,
+                                output_name: spec.output_name,
+                            },
+                        ) {
+                            Ok(r) => Some(r),
+                            Err(e) => {
+                                let _ = req.respond(json_response(
+                                    500,
+                                    serde_json::json!({"error": e, "project": proj}).to_string(),
+                                    origin_ref,
+                                ));
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    json_response(
+                        200,
+                        serde_json::json!({"project": proj, "export": rendered}).to_string(),
+                        origin_ref,
+                    )
                 }
             }
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),

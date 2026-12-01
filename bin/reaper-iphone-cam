@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Reaper iPhone-as-Camera Bridge for Linux / Hyprland / Omarchy
+Usage:
+  reaper-iphone-cam --status                     Show detected V4L2 cameras, v4l2loopback, and USB tools as JSON
+  reaper-iphone-cam --url <rtsp|http-url> [dev]  Pipe iPhone stream into v4l2loopback (/dev/video10 by default)
+  reaper-iphone-cam --usb [port]                 Forward iPhone TCP stream over USB Lightning/USB-C via iproxy
+EOF
+}
+
+status_json() {
+    python3 - <<'PY'
+import glob, json, os, shutil
+devs = []
+for p in sorted(glob.glob("/sys/class/video4linux/video*")):
+    node = os.path.basename(p)
+    try:
+        name = open(os.path.join(p, "name")).read().strip()
+    except OSError:
+        name = node
+    devs.append({"device": f"/dev/{node}", "name": name})
+print(json.dumps({
+    "v4l2loopback_loaded": os.path.exists("/sys/module/v4l2loopback"),
+    "has_ffmpeg": bool(shutil.which("ffmpeg")),
+    "has_iproxy": bool(shutil.which("iproxy")),
+    "devices": devs,
+}, indent=2))
+PY
+}
+
+case "${1:---status}" in
+    --status|-s)
+        status_json
+        ;;
+    --usb)
+        port="${2:-8554}"
+        command -v iproxy >/dev/null 2>&1 || {
+            echo "reaper-iphone-cam: iproxy not installed (sudo pacman -S libusbmuxd usbmuxd)" >&2
+            exit 1
+        }
+        echo "Forwarding iPhone USB port ${port} -> 127.0.0.1:${port} (Ctrl+C to stop)" >&2
+        exec iproxy "${port}:${port}"
+        ;;
+    --url)
+        url="${2:-}"
+        dev="${3:-/dev/video10}"
+        [ -n "$url" ] || { usage >&2; exit 2; }
+        [ -e "$dev" ] || {
+            echo "reaper-iphone-cam: $dev not found. Load virtual camera once:" >&2
+            echo "  sudo modprobe v4l2loopback video_nr=10 card_label='Reaper iPhone Cam' exclusive_caps=1" >&2
+            exit 1
+        }
+        exec ffmpeg -hide_banner -loglevel warning \
+            -fflags nobuffer -flags low_delay -analyzeduration 500000 -probesize 500000 \
+            -i "$url" \
+            -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
+            -f v4l2 "$dev"
+        ;;
+    -h|--help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

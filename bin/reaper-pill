@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import json
 import os
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -255,6 +257,11 @@ def run_pill(anchor_pos: str) -> int:
         primary_btn.add_css_class("pill-primary")
         shell.append(primary_btn)
 
+        studio_btn = Gtk.Button(label="Studio")
+        studio_btn.add_css_class("pill-btn")
+        studio_btn.set_tooltip_text("Open Reaper Studio")
+        shell.append(studio_btn)
+
         close_btn = Gtk.Button(label="×")
         close_btn.add_css_class("pill-btn")
         close_btn.set_tooltip_text("Hide Reaper Pill")
@@ -315,6 +322,11 @@ def run_pill(anchor_pos: str) -> int:
         mic_btn.connect("clicked", lambda *_: (state.__setitem__("mic", not state["mic"]), refresh_ui()))
         cam_btn.connect("clicked", lambda *_: (state.__setitem__("webcam", not state["webcam"]), refresh_ui()))
         zoom_btn.connect("clicked", lambda *_: (state.__setitem__("auto_zoom", not state["auto_zoom"]), refresh_ui()))
+        reaper_cli = str(Path(__file__).resolve().parent / "reaper")
+        studio_btn.connect(
+            "clicked",
+            lambda *_: subprocess.Popen([reaper_cli, "studio"], start_new_session=True),
+        )
         close_btn.connect("clicked", lambda *_: win.close())
 
         def on_pause(*_) -> None:
@@ -406,6 +418,11 @@ def main() -> int:
     if args.check:
         print(json.dumps(check_runtime(), indent=2))
         return 0
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or (Path.home() / ".local" / "share")) / "reaper"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = rt_dir / "pill.pid"
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    atexit.register(lambda: pid_file.unlink(missing_ok=True))
     return run_pill(args.anchor)
 
 

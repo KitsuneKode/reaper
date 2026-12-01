@@ -51,6 +51,50 @@ export function computeWebcamBubbleScale(zoomScale: number, autoShrink: boolean)
   return 1 - zoomIntensity * 0.32;
 }
 
+export function skipCutAt(tMs: number, cuts: [number, number][]): number {
+  for (const [start, end] of cuts) {
+    if (tMs >= start && tMs < end) {
+      return end;
+    }
+  }
+  return tMs;
+}
+
+export function chapterTitleAt(
+  tMs: number,
+  chapters: { t_ms: number; title: string }[] | undefined,
+  zooms: ZoomKeyframe[]
+): string | null {
+  if (chapters && chapters.length > 0) {
+    let active: string | null = chapters[0].title;
+    for (const ch of chapters) {
+      if (ch.t_ms <= tMs) active = ch.title;
+      else break;
+    }
+    return active;
+  }
+  const z = zooms.find((item) => tMs >= item.start_ms && tMs <= item.end_ms);
+  return z ? `Zoom ${z.scale.toFixed(1)}×` : null;
+}
+
+export function transitionOpacityAt(
+  tMs: number,
+  startMs: number,
+  endMs: number,
+  transition: string | undefined
+): number {
+  if (transition !== "fade" && transition !== "dissolve") return 1;
+  const fadeMs = Math.min(360, (endMs - startMs) * 0.18);
+  if (fadeMs <= 10) return 1;
+  if (tMs < startMs + fadeMs) {
+    return Math.max(0, Math.min(1, (tMs - startMs) / fadeMs));
+  }
+  if (tMs > endMs - fadeMs) {
+    return Math.max(0, Math.min(1, (endMs - tMs) / fadeMs));
+  }
+  return 1;
+}
+
 export function gradientVector(w: number, h: number, angleDeg: number): [number, number, number, number] {
   const rad = ((angleDeg - 90) * Math.PI) / 180;
   const dx = Math.cos(rad);

@@ -1,4 +1,6 @@
 import type {
+  AnalysisReport,
+  CameraInventory,
   CaptureCapabilities,
   CaptureSource,
   ExportPreset,
@@ -101,6 +103,39 @@ export async function fetchWindows(): Promise<HyprWindow[]> {
   } catch {
     return [];
   }
+}
+
+export async function fetchCameras(): Promise<CameraInventory> {
+  try {
+    return await httpJson<CameraInventory>("/api/cameras");
+  } catch {
+    return {
+      devices: [],
+      has_v4l2loopback: false,
+      has_usbmuxd: false,
+      iphone_bridge_hint: "Run `reaper iphone-cam --status` to inspect connected cameras.",
+    };
+  }
+}
+
+export async function analyzeVideoRemote(
+  projectId: string,
+  apply = true
+): Promise<AnalysisReport> {
+  return httpJson<AnalysisReport>(`/api/projects/${encodeURIComponent(projectId)}/analyze`, {
+    method: "POST",
+    body: JSON.stringify({ apply }),
+  });
+}
+
+export async function patchVideoRemote(
+  projectId: string,
+  patch: Record<string, unknown>
+): Promise<VideoProject> {
+  return httpJson<VideoProject>(`/api/projects/${encodeURIComponent(projectId)}/patch`, {
+    method: "POST",
+    body: JSON.stringify(patch),
+  });
 }
 
 export async function fetchStatus(): Promise<RecordingStatus> {
