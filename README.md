@@ -47,8 +47,8 @@ layerrule = animation slide bottom, match:namespace ^reaper-pill$
 windowrule = float on, center on, size (monitor_w*0.84) (monitor_h*0.84), match:class ^(dev\.kuwai\.reaper)$
 
 # Hotkeys
-bind = SUPER, R, exec, reaper pill
-bind = SUPER ALT, R, exec, reaper studio
+bind = SUPER SHIFT, K, exec, reaper pill
+bind = SUPER ALT, K, exec, reaper studio
 ```
 
 ## Guides

@@ -11,7 +11,12 @@ import type {
   VideoProject,
 } from "./types";
 
-const BRIDGE_BASE = "http://127.0.0.1:1421";
+function bridgeBase(): string {
+  if (typeof window !== "undefined" && window.location.protocol.startsWith("http") && window.location.port !== "1420") {
+    return window.location.origin;
+  }
+  return "http://127.0.0.1:1421";
+}
 
 function hasTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -51,7 +56,7 @@ export function mediaUrl(absPath?: string | null): string | null {
   if (!base) return null;
   const tok = getBridgeToken();
   const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
-  return `${BRIDGE_BASE}/api/media/${encodeURIComponent(base)}${q}`;
+  return `${bridgeBase()}/api/media/${encodeURIComponent(base)}${q}`;
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -66,7 +71,7 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
     ...(tok ? { "X-Reaper-Token": tok } : {}),
     ...((init?.headers as Record<string, string>) || {}),
   };
-  const res = await fetch(`${BRIDGE_BASE}${path}`, {
+  const res = await fetch(`${bridgeBase()}${path}`, {
     ...init,
     headers,
   });

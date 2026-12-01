@@ -68,7 +68,7 @@ function drawSyntheticAppFrame(ctx: CanvasRenderingContext2D, w: number, h: numb
   ctx.fillRect(w * 0.2, 0, 1, h);
 
   ctx.fillStyle = "#f8fafc";
-  ctx.font = `600 ${Math.max(12, Math.round(h * 0.046))}px Inter, sans-serif`;
+  ctx.font = `600 ${Math.max(6, Math.round(h * 0.044))}px Inter, sans-serif`;
   ctx.fillText("Reaper Launch Studio", w * 0.24, h * 0.115);
 
   const pulse = 0.5 + 0.5 * Math.sin(tMs / 450);
@@ -76,18 +76,18 @@ function drawSyntheticAppFrame(ctx: CanvasRenderingContext2D, w: number, h: numb
     const x = w * (0.24 + i * 0.245);
     ctx.fillStyle = "#171b27";
     ctx.beginPath();
-    ctx.roundRect(x, h * 0.18, w * 0.225, h * 0.24, Math.max(6, h * 0.032));
+    ctx.roundRect(x, h * 0.18, w * 0.225, h * 0.24, Math.max(4, h * 0.032));
     ctx.fill();
     ctx.strokeStyle = i === 1 ? `rgba(59,130,246,${0.35 + pulse * 0.45})` : "rgba(255,255,255,0.08)";
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = Math.max(0.8, h * 0.003);
     ctx.stroke();
 
     ctx.fillStyle = "#94a3b8";
-    ctx.font = `500 ${Math.max(9, Math.round(h * 0.028))}px Inter, sans-serif`;
+    ctx.font = `500 ${Math.max(4, Math.round(h * 0.025))}px Inter, sans-serif`;
     ctx.fillText(["FPS Locked", "NVENC 10-bit", "Auto-Zoom"][i], x + w * 0.02, h * 0.25);
 
     ctx.fillStyle = "#ffffff";
-    ctx.font = `700 ${Math.max(12, Math.round(h * 0.058))}px Inter, sans-serif`;
+    ctx.font = `700 ${Math.max(6, Math.round(h * 0.052))}px Inter, sans-serif`;
     ctx.fillText(["120 fps", "AV1 HQ", "Spring"][i], x + w * 0.02, h * 0.34);
   }
 
