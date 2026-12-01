@@ -1,0 +1,141 @@
+export type ThemeMode = "dark" | "light";
+export type AccentId = "cobalt" | "ultraviolet" | "emerald" | "amber" | "rose";
+export type CaptureMode = "screenshot" | "video";
+export type CaptureSource = "region" | "window" | "screen";
+export type EasingStyle = "quick" | "smooth" | "mellow";
+export type ExportPreset = "share" | "sharp" | "showcase" | "gif";
+export type AnnotationTool = "select" | "arrow" | "rect" | "highlight" | "blur" | "step" | "text";
+
+export interface BackdropConfig {
+  kind: "gradient" | "solid" | "mesh" | "transparent";
+  preset_id: string;
+  color_a: string;
+  color_b: string;
+  color_c: string;
+  angle: number;
+  noise?: number;
+}
+
+export interface FrameStyle {
+  padding: number;
+  radius: number;
+  shadow: number;
+  inset: number;
+  aspect: "auto" | "16:9" | "4:3" | "1:1" | "9:16";
+  browser_bar: boolean;
+}
+
+export interface AnnotationItem {
+  id: string;
+  kind: Exclude<AnnotationTool, "select">;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  color: string;
+  stroke_width: number;
+  text?: string;
+  step_number?: number;
+}
+
+export interface CursorSample {
+  t_ms: number;
+  x: number;
+  y: number;
+  clicked: boolean;
+  button?: string | null;
+}
+
+export interface KeystrokeEvent {
+  t_ms: number;
+  label: string;
+}
+
+export interface ZoomKeyframe {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  target_x: number;
+  target_y: number;
+  scale: number;
+  easing: EasingStyle;
+  auto?: boolean;
+}
+
+export interface TelemetrySidecar {
+  version: number;
+  width: number;
+  height: number;
+  fps: number;
+  duration_ms: number;
+  samples: CursorSample[];
+  keystrokes: KeystrokeEvent[];
+}
+
+export interface ScreenshotProject {
+  kind: "screenshot";
+  id: string;
+  title: string;
+  created_at: string;
+  image_path: string;
+  width: number;
+  height: number;
+  backdrop: BackdropConfig;
+  frame: FrameStyle;
+  annotations: AnnotationItem[];
+  demo_seed?: "dashboard" | "code";
+}
+
+export interface VideoTrimRange {
+  start_ms: number;
+  end_ms: number;
+  cuts: [number, number][];
+  speed: number;
+}
+
+export interface VideoProject {
+  kind: "video";
+  id: string;
+  title: string;
+  created_at: string;
+  video_path: string;
+  telemetry_path?: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  duration_ms: number;
+  backdrop: BackdropConfig;
+  frame: FrameStyle;
+  trim: VideoTrimRange;
+  zooms: ZoomKeyframe[];
+  smooth_cursor: boolean;
+  click_ripples: boolean;
+  show_keystrokes: boolean;
+  cursor_scale: number;
+  telemetry?: TelemetrySidecar | null;
+  demo_mode?: boolean;
+}
+
+export type ReaperProject = ScreenshotProject | VideoProject;
+
+export interface CaptureCapabilities {
+  has_grim: boolean;
+  has_slurp: boolean;
+  has_gsr: boolean;
+  has_ffmpeg: boolean;
+  has_wl_copy: boolean;
+  has_nvenc: boolean;
+  has_av1: boolean;
+  monitors: string[];
+}
+
+export interface RecordingStatus {
+  recording: boolean;
+  paused: boolean;
+  replay_active: boolean;
+  elapsed_ms: number;
+  active_project_id?: string | null;
+  source?: CaptureSource | null;
+  fps: number;
+  preset: string;
+}

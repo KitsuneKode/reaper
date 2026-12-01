@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+:root {
+  --r-shell: 24px;
+  --p-shell: 6px;
+  --r-card: 18px;
+  --r-well: 12px;
+  --r-btn: 10px;
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.14);
+  --accent-ring: rgba(37, 99, 235, 0.35);
+
+  --bg-canvas: #090a0e;
+  --bg-shell: #101218;
+  --bg-card: #161820;
+  --bg-well: #1d202b;
+  --bg-elevated: rgba(24, 27, 36, 0.92);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-primary: #f4f6fb;
+  --text-secondary: #a2aab9;
+  --text-muted: #6c7486;
+  --shadow-shell: 0 24px 64px -16px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-pill: 0 18px 44px -10px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+:root[data-theme="light"] {
+  --bg-canvas: #eef1f6;
+  --bg-shell: #f6f7fa;
+  --bg-card: #ffffff;
+  --bg-well: #f1f3f8;
+  --bg-elevated: rgba(255, 255, 255, 0.94);
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #8a94a6;
+  --shadow-shell: 0 24px 60px -16px rgba(15, 23, 42, 0.14), 0 4px 16px -4px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  --shadow-pill: 0 16px 38px -10px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+:root[data-accent="cobalt"] {
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.14);
+  --accent-ring: rgba(37, 99, 235, 0.36);
+}
+:root[data-accent="ultraviolet"] {
+  --accent: #7c3aed;
+  --accent-soft: rgba(124, 58, 237, 0.15);
+  --accent-ring: rgba(124, 58, 237, 0.38);
+}
+:root[data-accent="emerald"] {
+  --accent: #10b981;
+  --accent-soft: rgba(16, 185, 129, 0.15);
+  --accent-ring: rgba(16, 185, 129, 0.38);
+}
+:root[data-accent="amber"] {
+  --accent: #f59e0b;
+  --accent-fg: #111827;
+  --accent-soft: rgba(245, 158, 11, 0.16);
+  --accent-ring: rgba(245, 158, 11, 0.38);
+}
+:root[data-accent="rose"] {
+  --accent: #f43f5e;
+  --accent-soft: rgba(244, 63, 94, 0.15);
+  --accent-ring: rgba(244, 63, 94, 0.38);
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  font-family: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, sans-serif;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.concentric-shell {
+  border-radius: var(--r-shell);
+  padding: var(--p-shell);
+  background: var(--bg-shell);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-shell);
+}
+
+.concentric-card {
+  border-radius: var(--r-card);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.concentric-well {
+  border-radius: var(--r-well);
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+}
+
+.floating-pill {
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pill);
+  backdrop-filter: blur(22px) saturate(160%);
+}
+
+input[type="range"] {
+  accent-color: var(--accent);
+}
