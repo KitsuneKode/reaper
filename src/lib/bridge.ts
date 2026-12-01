@@ -2,6 +2,7 @@ import type {
   CaptureCapabilities,
   CaptureSource,
   ExportPreset,
+  HyprWindow,
   ReaperProject,
   RecordingStatus,
   ScreenshotProject,
@@ -14,15 +15,58 @@ function hasTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export function getBridgeToken(): string {
+  if (typeof window !== "undefined") {
+    const fromUrl = new URLSearchParams(window.location.search).get("token");
+    if (fromUrl) {
+      try {
+        window.sessionStorage.setItem("reaper_bridge_token", fromUrl);
+      } catch {
+        // ignore storage restrictions
+      }
+      return fromUrl;
+    }
+    try {
+      const cached = window.sessionStorage.getItem("reaper_bridge_token");
+      if (cached) return cached;
+    } catch {
+      // ignore
+    }
+  }
+  const envTok = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_REAPER_TOKEN;
+  return envTok || "";
+}
+
+export function mediaUrl(absPath?: string | null): string | null {
+  if (!absPath) return null;
+  if (absPath.startsWith("http://") || absPath.startsWith("https://") || absPath.startsWith("blob:") || absPath.startsWith("data:")) {
+    return absPath;
+  }
+  if (hasTauri()) {
+    return `asset://localhost/${encodeURIComponent(absPath)}`;
+  }
+  const base = absPath.split("/").pop();
+  if (!base) return null;
+  const tok = getBridgeToken();
+  const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
+  return `${BRIDGE_BASE}/api/media/${encodeURIComponent(base)}${q}`;
+}
+
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(cmd, args);
 }
 
 async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const tok = getBridgeToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(tok ? { "X-Reaper-Token": tok } : {}),
+    ...((init?.headers as Record<string, string>) || {}),
+  };
   const res = await fetch(`${BRIDGE_BASE}${path}`, {
     ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    headers,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
@@ -37,15 +81,25 @@ export async function fetchCapabilities(): Promise<CaptureCapabilities> {
     return await httpJson<CaptureCapabilities>("/api/capabilities");
   } catch {
     return {
-      has_grim: true,
-      has_slurp: true,
-      has_gsr: true,
-      has_ffmpeg: true,
-      has_wl_copy: true,
-      has_nvenc: true,
-      has_av1: true,
-      monitors: ["eDP-1", "DP-3"],
+      has_grim: false,
+      has_slurp: false,
+      has_gsr: false,
+      has_ffmpeg: false,
+      has_wl_copy: false,
+      has_nvenc: false,
+      has_av1: false,
+      monitors: [],
+      bridge_connected: false,
     };
+  }
+}
+
+export async function fetchWindows(): Promise<HyprWindow[]> {
+  try {
+    if (hasTauri()) return await tauriInvoke<HyprWindow[]>("list_windows_cmd");
+    return await httpJson<HyprWindow[]>("/api/windows");
+  } catch {
+    return [];
   }
 }
 
@@ -65,8 +119,30 @@ export async function fetchStatus(): Promise<RecordingStatus> {
   }
 }
 
-export async function takeScreenshot(source: CaptureSource, display?: string): Promise<ScreenshotProject> {
-  const opts = { source, display: display || null, copy_raw: false };
+export async function listProjectsRemote(): Promise<ReaperProject[]> {
+  if (hasTauri()) return tauriInvoke<ReaperProject[]>("list_projects_cmd");
+  return httpJson<ReaperProject[]>("/api/projects");
+}
+
+export async function deleteProjectRemote(id: string): Promise<void> {
+  if (hasTauri()) {
+    await tauriInvoke("delete_project_cmd", { id });
+    return;
+  }
+  await httpJson(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function takeScreenshot(
+  source: CaptureSource,
+  display?: string,
+  windowAddress?: string | null
+): Promise<ScreenshotProject> {
+  const opts = {
+    source,
+    display: display || null,
+    window_address: windowAddress || null,
+    copy_raw: false,
+  };
   if (hasTauri()) return tauriInvoke<ScreenshotProject>("take_screenshot", { opts });
   return httpJson<ScreenshotProject>("/api/screenshot", { method: "POST", body: JSON.stringify(opts) });
 }
@@ -77,8 +153,10 @@ export async function startRecording(opts: {
   audio: string;
   preset: string;
   display?: string;
+  window_address?: string | null;
   track_cursor: boolean;
   auto_zoom: boolean;
+  webcam_enabled?: boolean;
 }): Promise<RecordingStatus> {
   if (hasTauri()) return tauriInvoke<RecordingStatus>("start_recording", { opts });
   return httpJson<RecordingStatus>("/api/record/start", { method: "POST", body: JSON.stringify(opts) });
@@ -86,27 +164,64 @@ export async function startRecording(opts: {
 
 export async function stopRecording(): Promise<VideoProject> {
   if (hasTauri()) return tauriInvoke<VideoProject>("stop_recording");
-  return httpJson<VideoProject>("/api/record/stop", { method: "POST" });
+  return httpJson<VideoProject>("/api/record/stop", { method: "POST", body: "{}" });
 }
 
 export async function togglePauseRecording(): Promise<RecordingStatus> {
   if (hasTauri()) return tauriInvoke<RecordingStatus>("toggle_pause");
-  return httpJson<RecordingStatus>("/api/record/pause", { method: "POST" });
+  return httpJson<RecordingStatus>("/api/record/pause", { method: "POST", body: "{}" });
+}
+
+export async function startReplayBuffer(opts: {
+  seconds: number;
+  fps: number;
+  audio: string;
+  preset: string;
+  display?: string;
+}): Promise<RecordingStatus> {
+  if (hasTauri()) return tauriInvoke<RecordingStatus>("start_replay_cmd", { opts });
+  return httpJson<RecordingStatus>("/api/replay/start", { method: "POST", body: JSON.stringify(opts) });
+}
+
+export async function saveReplayBuffer(): Promise<{ ok: boolean; dir: string }> {
+  if (hasTauri()) {
+    const dir = await tauriInvoke<string>("save_replay_cmd");
+    return { ok: true, dir };
+  }
+  return httpJson<{ ok: boolean; dir: string }>("/api/replay/save", { method: "POST", body: "{}" });
+}
+
+export async function stopReplayBuffer(): Promise<RecordingStatus> {
+  if (hasTauri()) return tauriInvoke<RecordingStatus>("stop_replay_cmd");
+  return httpJson<RecordingStatus>("/api/replay/stop", { method: "POST", body: "{}" });
+}
+
+export async function saveWebcamRecording(
+  projectId: string,
+  dataUrl: string
+): Promise<{ webcam_path: string }> {
+  if (hasTauri()) {
+    return tauriInvoke<{ webcam_path: string }>("save_webcam_cmd", { projectId, dataUrl });
+  }
+  return httpJson<{ webcam_path: string }>("/api/media/webcam", {
+    method: "POST",
+    body: JSON.stringify({ project_id: projectId, data_url: dataUrl }),
+  });
 }
 
 export async function saveProjectRemote(project: ReaperProject): Promise<void> {
-  try {
-    if (hasTauri()) {
-      await tauriInvoke("save_project_cmd", { project });
-      return;
-    }
-    await httpJson("/api/projects", { method: "POST", body: JSON.stringify(project) });
-  } catch {
-    // Local in-memory session continues seamlessly when bridge is offline.
+  if (hasTauri()) {
+    await tauriInvoke("save_project_cmd", { project });
+    return;
   }
+  await httpJson("/api/projects", { method: "POST", body: JSON.stringify(project) });
 }
 
-export async function exportPng(dataUrl: string, filename: string, copy: boolean): Promise<{ path?: string; copied: boolean }> {
+export async function exportPng(
+  dataUrl: string,
+  filename: string,
+  copy: boolean
+): Promise<{ path?: string; copied: boolean }> {
   try {
     if (hasTauri()) {
       return await tauriInvoke("export_png_cmd", { dataUrl, filename, copy });
@@ -115,17 +230,14 @@ export async function exportPng(dataUrl: string, filename: string, copy: boolean
       method: "POST",
       body: JSON.stringify({ data_url: dataUrl, filename, copy }),
     });
-  } catch {
+  } catch (err) {
     if (copy && navigator.clipboard && "ClipboardItem" in window) {
       const blob = await (await fetch(dataUrl)).blob();
       await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
       return { copied: true };
     }
-    const a = document.createElement("a");
-    a.href = dataUrl;
-    a.download = filename;
-    a.click();
-    return { path: filename, copied: false };
+    if (err instanceof Error) throw err;
+    throw new Error("PNG export failed");
   }
 }
 

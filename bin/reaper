@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PORT="${REAPER_BRIDGE_PORT:-1421}"
+TOKEN_FILE="${XDG_RUNTIME_DIR:-$HOME/.local/share}/reaper/bridge.token"
+
+ensure_bridge() {
+    if curl -fsS "http://127.0.0.1:${PORT}/api/status" -H "X-Reaper-Token: $(cat "$TOKEN_FILE" 2>/dev/null || true)" >/dev/null 2>&1; then
+        return 0
+    fi
+    local bin="$ROOT/target/release/reaper-bridge"
+    [ -x "$bin" ] || bin="$ROOT/target/debug/reaper-bridge"
+    if [ ! -x "$bin" ]; then
+        (cd "$ROOT" && cargo build -p reaper-bridge) >&2
+        bin="$ROOT/target/debug/reaper-bridge"
+    fi
+    "$bin" >/dev/null 2>&1 &
+    for _ in $(seq 30); do
+        if [ -r "$TOKEN_FILE" ] && curl -fsS "http://127.0.0.1:${PORT}/api/status" -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "reaper: bridge failed to start" >&2
+    return 1
+}
+
+cmd="${1:-pill}"
+shift || true
+
+case "$cmd" in
+    bridge)
+        ensure_bridge
+        echo "reaper-bridge ready on http://127.0.0.1:${PORT} (token: ${TOKEN_FILE})"
+        ;;
+    pill)
+        ensure_bridge
+        exec "$ROOT/bin/reaper-pill" "$@"
+        ;;
+    studio)
+        ensure_bridge
+        tok="$(cat "$TOKEN_FILE")"
+        echo "Starting Reaper Studio at http://127.0.0.1:1420/?token=${tok}"
+        cd "$ROOT"
+        exec env VITE_REAPER_TOKEN="$tok" bun run dev
+        ;;
+    click)
+        tok="$(cat "$TOKEN_FILE" 2>/dev/null || true)"
+        [ -n "$tok" ] || exit 0
+        curl -fsS -X POST "http://127.0.0.1:${PORT}/api/record/click" \
+            -H "Content-Type: application/json" \
+            -H "X-Reaper-Token: ${tok}" \
+            -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
+        ;;
+    *)
+        echo "Usage: reaper [pill|studio|bridge|click]" >&2
+        exit 2
+        ;;
+esac

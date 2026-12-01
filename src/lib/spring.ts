@@ -45,19 +45,40 @@ export function evaluateZoomAt(tMs: number, zooms: ZoomKeyframe[]): { scale: num
   return { scale, cx, cy };
 }
 
+export function computeWebcamBubbleScale(zoomScale: number, autoShrink: boolean): number {
+  if (!autoShrink || zoomScale <= 1.02) return 1;
+  const zoomIntensity = Math.min(1, (zoomScale - 1) / 0.85);
+  return 1 - zoomIntensity * 0.32;
+}
+
+export function gradientVector(w: number, h: number, angleDeg: number): [number, number, number, number] {
+  const rad = ((angleDeg - 90) * Math.PI) / 180;
+  const dx = Math.cos(rad);
+  const dy = Math.sin(rad);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const half = Math.abs(dx * w) * 0.5 + Math.abs(dy * h) * 0.5;
+  return [cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half];
+}
+
 export function sampleCursorAt(
   tMs: number,
   samples: CursorSample[],
   smooth: boolean
 ): { x: number; y: number; ripple: number | null } {
-  if (!samples.length) return { x: 0.5, y: 0.5, ripple: null };
-  let idx = 0;
-  for (let i = 0; i < samples.length; i++) {
-    if (samples[i].t_ms <= tMs) idx = i;
-    else break;
+  const n = samples.length;
+  if (!n) return { x: 0.5, y: 0.5, ripple: null };
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (samples[mid].t_ms <= tMs) lo = mid;
+    else hi = mid - 1;
   }
+  const idx = lo;
   const cur = samples[idx];
-  const next = samples[Math.min(samples.length - 1, idx + 1)];
+  const next = samples[Math.min(n - 1, idx + 1)];
   let x = cur.x;
   let y = cur.y;
   if (next.t_ms > cur.t_ms) {

@@ -260,7 +260,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "reaper-bridge"
-version = "0.0.1-alpha.1"
+version = "0.0.2-alpha.1"
 dependencies = [
  "base64",
  "reaper-core",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "reaper-core"
-version = "0.0.1-alpha.1"
+version = "0.0.2-alpha.1"
 dependencies = [
  "base64",
  "chrono",

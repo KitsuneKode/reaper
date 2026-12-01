@@ -14,10 +14,12 @@ import {
   Copy,
   Download,
   Check,
+  AlertCircle,
 } from "lucide-react";
 import type { AnnotationItem, AnnotationTool, FrameStyle, ScreenshotProject } from "../lib/types";
 import { BACKDROP_PRESETS, backdropCss } from "../lib/presets";
-import { exportPng } from "../lib/bridge";
+import { exportPng, mediaUrl } from "../lib/bridge";
+import { gradientVector } from "../lib/spring";
 
 interface ScreenshotEditorProps {
   project: ScreenshotProject;
@@ -112,18 +114,21 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<AnnotationItem | null>(null);
   const [dragOffset, setDragOffset] = useState<{ dx: number; dy: number } | null>(null);
-  const [copiedBanner, setCopiedBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ text: string; error?: boolean } | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const artCanvasRef = useRef<HTMLCanvasElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+
+  const resolvedImgSrc = mediaUrl(project.image_path);
 
   useEffect(() => {
     const canvas = artCanvasRef.current;
-    if (!canvas || project.image_path) return;
+    if (!canvas || resolvedImgSrc) return;
     canvas.width = project.width;
     canvas.height = project.height;
     const ctx = canvas.getContext("2d");
     if (ctx) drawDemoArtwork(ctx, project.width, project.height);
-  }, [project.image_path, project.width, project.height]);
+  }, [resolvedImgSrc, project.width, project.height]);
 
   const toNorm = useCallback((clientX: number, clientY: number) => {
     const el = stageRef.current;
@@ -243,11 +248,16 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
     const ctx = c.getContext("2d")!;
 
     if (project.backdrop.kind !== "transparent") {
-      const grad = ctx.createLinearGradient(0, 0, outW, outH);
-      grad.addColorStop(0, project.backdrop.color_a);
-      grad.addColorStop(0.55, project.backdrop.color_b);
-      grad.addColorStop(1, project.backdrop.color_c);
-      ctx.fillStyle = project.backdrop.kind === "solid" ? project.backdrop.color_a : grad;
+      if (project.backdrop.kind === "solid") {
+        ctx.fillStyle = project.backdrop.color_a;
+      } else {
+        const [gx0, gy0, gx1, gy1] = gradientVector(outW, outH, project.backdrop.angle);
+        const grad = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
+        grad.addColorStop(0, project.backdrop.color_a);
+        grad.addColorStop(0.52, project.backdrop.color_b);
+        grad.addColorStop(1, project.backdrop.color_c);
+        ctx.fillStyle = grad;
+      }
       ctx.fillRect(0, 0, outW, outH);
     }
 
@@ -265,9 +275,16 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
     ctx.beginPath();
     ctx.roundRect(pad, pad, project.width, project.height, project.frame.radius);
     ctx.clip();
-    if (artCanvasRef.current) {
-      ctx.drawImage(artCanvasRef.current, pad, pad, project.width, project.height);
+
+    const sourceDrawable: CanvasImageSource | null =
+      resolvedImgSrc && imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0
+        ? imgRef.current
+        : artCanvasRef.current;
+
+    if (sourceDrawable) {
+      ctx.drawImage(sourceDrawable, pad, pad, project.width, project.height);
     }
+
     for (const a of project.annotations) {
       const x1 = pad + a.x1 * project.width;
       const y1 = pad + a.y1 * project.height;
@@ -300,10 +317,25 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
         ctx.fillRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
         ctx.restore();
       } else if (a.kind === "blur") {
-        ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+        const rx = Math.min(x1, x2);
+        const ry = Math.min(y1, y2);
+        const rw = Math.abs(x2 - x1);
+        const rh = Math.abs(y2 - y1);
+        ctx.save();
         ctx.beginPath();
-        ctx.roundRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1), 8);
-        ctx.fill();
+        ctx.roundRect(rx, ry, rw, rh, 8);
+        ctx.clip();
+        if (sourceDrawable) {
+          ctx.filter = "blur(16px)";
+          ctx.drawImage(sourceDrawable, pad, pad, project.width, project.height);
+          ctx.filter = "none";
+          ctx.fillStyle = "rgba(15, 23, 42, 0.22)";
+          ctx.fillRect(rx, ry, rw, rh);
+        } else {
+          ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+        ctx.restore();
       } else if (a.kind === "step") {
         ctx.beginPath();
         ctx.arc(x1, y1, 20, 0, Math.PI * 2);
@@ -329,10 +361,17 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
   };
 
   const handleExport = async (copy: boolean) => {
-    const dataUrl = renderCompositeDataUrl();
-    const res = await exportPng(dataUrl, `${project.id}.png`, copy);
-    setCopiedBanner(res.copied ? "Copied PNG to clipboard" : `Saved ${res.path || "PNG"}`);
-    window.setTimeout(() => setCopiedBanner(null), 2400);
+    try {
+      const dataUrl = renderCompositeDataUrl();
+      const res = await exportPng(dataUrl, `${project.id}.png`, copy);
+      setBanner({ text: res.copied ? "Copied PNG to clipboard" : `Saved ${res.path || "PNG"}` });
+    } catch (err) {
+      setBanner({
+        text: err instanceof Error ? err.message : "Export failed",
+        error: true,
+      });
+    }
+    window.setTimeout(() => setBanner(null), 3000);
   };
 
   const updateFrame = (patch: Partial<FrameStyle>) => {
@@ -361,7 +400,7 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
               className="bg-transparent text-sm font-semibold outline-none"
             />
             <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-              Non-destructive vector screenshot · {project.annotations.length} annotations
+              Non-destructive vector screenshot · {project.width}×{project.height} · {project.annotations.length} annotations
             </div>
           </div>
         </div>
@@ -416,13 +455,16 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
         </div>
 
         <div className="flex items-center gap-2">
-          {copiedBanner && (
+          {banner && (
             <span
               className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-              style={{ background: "rgba(16,185,129,0.16)", color: "#10b981" }}
+              style={{
+                background: banner.error ? "rgba(244,63,94,0.16)" : "rgba(16,185,129,0.16)",
+                color: banner.error ? "#f43f5e" : "#10b981",
+              }}
             >
-              <Check className="h-3 w-3" />
-              {copiedBanner}
+              {banner.error ? <AlertCircle className="h-3 w-3" /> : <Check className="h-3 w-3" />}
+              {banner.text}
             </span>
           )}
           <button
@@ -472,8 +514,14 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
                 cursor: tool === "select" ? "default" : "crosshair",
               }}
             >
-              {project.image_path ? (
-                <img src={project.image_path} alt={project.title} className="h-full w-full object-cover pointer-events-none" />
+              {resolvedImgSrc ? (
+                <img
+                  ref={imgRef}
+                  src={resolvedImgSrc}
+                  crossOrigin="anonymous"
+                  alt={project.title}
+                  className="h-full w-full object-cover pointer-events-none"
+                />
               ) : (
                 <canvas ref={artCanvasRef} className="h-full w-full block pointer-events-none" />
               )}
@@ -524,7 +572,10 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
                         strokeLinecap="round"
                         markerEnd={`url(#arrow-${a.color.slice(1)})`}
                         onPointerDown={onItemDown}
-                        style={{ cursor: tool === "select" ? "move" : "crosshair", filter: selected ? "drop-shadow(0 0 8px rgba(255,255,255,0.8))" : undefined }}
+                        style={{
+                          cursor: tool === "select" ? "move" : "crosshair",
+                          filter: selected ? "drop-shadow(0 0 8px rgba(255,255,255,0.8))" : undefined,
+                        }}
                       />
                     );
                   }
@@ -541,13 +592,16 @@ export function ScreenshotEditor({ project, onChange, onBack }: ScreenshotEditor
                           a.kind === "highlight"
                             ? `${a.color}44`
                             : a.kind === "blur"
-                              ? "rgba(15,23,42,0.92)"
+                              ? "rgba(15,23,42,0.86)"
                               : "transparent"
                         }
                         stroke={a.kind === "rect" ? a.color : selected ? "#ffffff" : "transparent"}
                         strokeWidth={a.stroke_width}
                         onPointerDown={onItemDown}
-                        style={{ cursor: tool === "select" ? "move" : "crosshair" }}
+                        style={{
+                          cursor: tool === "select" ? "move" : "crosshair",
+                          backdropFilter: a.kind === "blur" ? "blur(10px)" : undefined,
+                        }}
                       />
                     );
                   }

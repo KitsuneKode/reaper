@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
+BRIDGE_URL = os.environ.get("REAPER_BRIDGE_URL", "http://127.0.0.1:1421")
+
+
+def read_bridge_token() -> str:
+    env_tok = os.environ.get("REAPER_BRIDGE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    candidates = []
+    if rt:
+        candidates.append(Path(rt) / "reaper" / "bridge.token")
+    candidates.append(Path.home() / ".local" / "share" / "reaper" / "bridge.token")
+    for p in candidates:
+        try:
+            tok = p.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
+        except OSError:
+            continue
+    return ""
+
+
+def bridge_request(method: str, path: str, payload: dict | None = None) -> dict:
+    tok = read_bridge_token()
+    data = json.dumps(payload).encode("utf-8") if payload is not None else (b"{}" if method == "POST" else None)
+    headers = {"Content-Type": "application/json"}
+    if tok:
+        headers["X-Reaper-Token"] = tok
+    req = urllib.request.Request(f"{BRIDGE_URL}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+def format_timer(ms: int) -> str:
+    sec = max(0, int(ms // 1000))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def check_runtime() -> dict:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so")
+        layer_lib = True
+    except OSError:
+        layer_lib = False
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk, Gtk4LayerShell  # noqa: F401
+    return {
+        "ok": True,
+        "gtk_version": f"{Gtk.get_major_version()}.{Gtk.get_minor_version()}.{Gtk.get_micro_version()}",
+        "layer_shell_preloaded": layer_lib,
+        "bridge_url": BRIDGE_URL,
+        "has_token": bool(read_bridge_token()),
+    }
+
+
+CSS = """
+window, .pill-window {
+  background: transparent;
+}
+.pill-shell {
+  background: rgba(16, 18, 25, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  padding: 6px 8px;
+  box-shadow: 0 18px 40px -10px rgba(0, 0, 0, 0.65);
+}
+.pill-group {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 2px;
+}
+button.pill-btn {
+  min-height: 30px;
+  min-width: 34px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: rgba(241, 245, 249, 0.78);
+  font-size: 12px;
+  font-weight: 600;
+}
+button.pill-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+button.pill-btn.active {
+  background: #2563eb;
+  color: #ffffff;
+}
+button.pill-toggle.on {
+  background: rgba(37, 99, 235, 0.24);
+  color: #60a5fa;
+}
+button.pill-primary {
+  min-height: 30px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: none;
+  background: #f8fafc;
+  color: #0b0d12;
+  font-size: 12px;
+  font-weight: 700;
+}
+button.pill-primary.recording {
+  background: #ef4444;
+  color: #ffffff;
+}
+button.pill-primary.photo {
+  background: #2563eb;
+  color: #ffffff;
+}
+.pill-sep {
+  background: rgba(255, 255, 255, 0.12);
+  min-width: 1px;
+  margin: 4px 2px;
+}
+"""
+
+
+def run_pill(anchor_pos: str) -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so")
+    except OSError:
+        pass
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell
+
+    app = Gtk.Application(application_id="dev.kuwai.reaper.pill")
+
+    state = {
+        "source": "screen",
+        "mode": "video",
+        "mic": True,
+        "webcam": False,
+        "auto_zoom": True,
+        "recording": False,
+        "paused": False,
+        "elapsed_ms": 0,
+        "anchor_idx": ["bottom", "top", "bottom-right", "bottom-left"].index(anchor_pos)
+        if anchor_pos in ("bottom", "top", "bottom-right", "bottom-left")
+        else 0,
+    }
+    anchors = ["bottom", "top", "bottom-right", "bottom-left"]
+
+    def apply_anchor(win: Gtk.Window, pos: str) -> None:
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(win, edge, False)
+            Gtk4LayerShell.set_margin(win, edge, 0)
+        if pos == "top":
+            Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.TOP, True)
+            Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.TOP, 18)
+        elif pos == "bottom-right":
+            Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.BOTTOM, True)
+            Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.RIGHT, True)
+            Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.BOTTOM, 22)
+            Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.RIGHT, 22)
+        elif pos == "bottom-left":
+            Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.BOTTOM, True)
+            Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.LEFT, True)
+            Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.BOTTOM, 22)
+            Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.LEFT, 22)
+        else:
+            Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.BOTTOM, True)
+            Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.BOTTOM, 22)
+
+    def on_activate(application: Gtk.Application) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=application)
+        win.add_css_class("pill-window")
+        win.set_decorated(False)
+        win.set_resizable(False)
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_namespace(win, "reaper-pill")
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+        apply_anchor(win, anchors[state["anchor_idx"]])
+
+        shell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        shell.add_css_class("pill-shell")
+
+        grip = Gtk.Button(label="⋮⋮")
+        grip.add_css_class("pill-btn")
+        grip.set_tooltip_text("Move pill position (Bottom / Top / Corners)")
+        shell.append(grip)
+
+        src_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        src_group.add_css_class("pill-group")
+        src_buttons: dict[str, Gtk.Button] = {}
+        for sid, label in (("region", "Region"), ("window", "Window"), ("screen", "Screen")):
+            btn = Gtk.Button(label=label)
+            btn.add_css_class("pill-btn")
+            src_buttons[sid] = btn
+            src_group.append(btn)
+        shell.append(src_group)
+
+        mode_btn = Gtk.Button(label="Video")
+        mode_btn.add_css_class("pill-btn")
+        shell.append(mode_btn)
+
+        mic_btn = Gtk.Button(label="Mic")
+        mic_btn.add_css_class("pill-btn")
+        mic_btn.add_css_class("pill-toggle")
+        shell.append(mic_btn)
+
+        cam_btn = Gtk.Button(label="Cam")
+        cam_btn.add_css_class("pill-btn")
+        cam_btn.add_css_class("pill-toggle")
+        shell.append(cam_btn)
+
+        zoom_btn = Gtk.Button(label="Zoom")
+        zoom_btn.add_css_class("pill-btn")
+        zoom_btn.add_css_class("pill-toggle")
+        shell.append(zoom_btn)
+
+        pause_btn = Gtk.Button(label="Pause")
+        pause_btn.add_css_class("pill-btn")
+        pause_btn.set_visible(False)
+        shell.append(pause_btn)
+
+        primary_btn = Gtk.Button(label="● Record")
+        primary_btn.add_css_class("pill-primary")
+        shell.append(primary_btn)
+
+        close_btn = Gtk.Button(label="×")
+        close_btn.add_css_class("pill-btn")
+        close_btn.set_tooltip_text("Hide Reaper Pill")
+        shell.append(close_btn)
+
+        def refresh_ui() -> None:
+            for sid, btn in src_buttons.items():
+                if state["source"] == sid:
+                    btn.add_css_class("active")
+                else:
+                    btn.remove_css_class("active")
+            mode_btn.set_label("Photo" if state["mode"] == "screenshot" else "Video")
+            for btn, on in ((mic_btn, state["mic"]), (cam_btn, state["webcam"]), (zoom_btn, state["auto_zoom"])):
+                if on:
+                    btn.add_css_class("on")
+                else:
+                    btn.remove_css_class("on")
+            pause_btn.set_visible(bool(state["recording"]))
+            pause_btn.set_label("Resume" if state["paused"] else "Pause")
+            primary_btn.remove_css_class("recording")
+            primary_btn.remove_css_class("photo")
+            if state["recording"]:
+                primary_btn.add_css_class("recording")
+                primary_btn.set_label(f"■ {format_timer(state['elapsed_ms'])}")
+            elif state["mode"] == "screenshot":
+                primary_btn.add_css_class("photo")
+                primary_btn.set_label("Snap")
+            else:
+                primary_btn.set_label("● Record")
+
+        def run_async(fn) -> None:
+            def worker() -> None:
+                try:
+                    res = fn()
+                except Exception as exc:
+                    print(f"reaper-pill: {exc}", file=sys.stderr)
+                    return
+                GLib.idle_add(lambda: (res(), False)[1])
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        grip.connect(
+            "clicked",
+            lambda *_: (
+                state.__setitem__("anchor_idx", (state["anchor_idx"] + 1) % len(anchors)),
+                apply_anchor(win, anchors[state["anchor_idx"]]),
+            ),
+        )
+        for sid, btn in src_buttons.items():
+            btn.connect("clicked", lambda *_, s=sid: (state.__setitem__("source", s), refresh_ui()))
+        mode_btn.connect(
+            "clicked",
+            lambda *_: (
+                state.__setitem__("mode", "screenshot" if state["mode"] == "video" else "video"),
+                refresh_ui(),
+            ),
+        )
+        mic_btn.connect("clicked", lambda *_: (state.__setitem__("mic", not state["mic"]), refresh_ui()))
+        cam_btn.connect("clicked", lambda *_: (state.__setitem__("webcam", not state["webcam"]), refresh_ui()))
+        zoom_btn.connect("clicked", lambda *_: (state.__setitem__("auto_zoom", not state["auto_zoom"]), refresh_ui()))
+        close_btn.connect("clicked", lambda *_: win.close())
+
+        def on_pause(*_) -> None:
+            def task():
+                st = bridge_request("POST", "/api/record/pause", {})
+                return lambda: (
+                    state.update(
+                        recording=bool(st.get("recording")),
+                        paused=bool(st.get("paused")),
+                        elapsed_ms=int(st.get("elapsed_ms", 0)),
+                    ),
+                    refresh_ui(),
+                )
+            run_async(task)
+
+        def on_primary(*_) -> None:
+            if state["recording"]:
+                def stop_task():
+                    bridge_request("POST", "/api/record/stop", {})
+                    return lambda: (
+                        state.update(recording=False, paused=False, elapsed_ms=0),
+                        refresh_ui(),
+                    )
+                run_async(stop_task)
+                return
+
+            if state["mode"] == "screenshot":
+                def snap_task():
+                    bridge_request("POST", "/api/screenshot", {"source": state["source"], "copy_raw": True})
+                    return lambda: refresh_ui()
+                run_async(snap_task)
+                return
+
+            def start_task():
+                st = bridge_request(
+                    "POST",
+                    "/api/record/start",
+                    {
+                        "source": state["source"],
+                        "fps": 60,
+                        "audio": "both" if state["mic"] else "system",
+                        "preset": "sharp",
+                        "track_cursor": True,
+                        "auto_zoom": state["auto_zoom"],
+                        "webcam_enabled": state["webcam"],
+                    },
+                )
+                return lambda: (
+                    state.update(
+                        recording=bool(st.get("recording")),
+                        paused=bool(st.get("paused")),
+                        elapsed_ms=int(st.get("elapsed_ms", 0)),
+                    ),
+                    refresh_ui(),
+                )
+            run_async(start_task)
+
+        pause_btn.connect("clicked", on_pause)
+        primary_btn.connect("clicked", on_primary)
+
+        def poll_status() -> bool:
+            def task():
+                st = bridge_request("GET", "/api/status")
+                return lambda: (
+                    state.update(
+                        recording=bool(st.get("recording")),
+                        paused=bool(st.get("paused")),
+                        elapsed_ms=int(st.get("elapsed_ms", 0)),
+                    ),
+                    refresh_ui(),
+                )
+            run_async(task)
+            return True
+
+        GLib.timeout_add(750, poll_status)
+        refresh_ui()
+        win.set_child(shell)
+        win.present()
+
+    app.connect("activate", on_activate)
+    return app.run(None)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Reaper native gtk4-layer-shell floating capture pill")
+    parser.add_argument("--check", action="store_true", help="Verify GTK4 + gtk4-layer-shell bindings without mapping a window")
+    parser.add_argument("--anchor", default="bottom", choices=["bottom", "top", "bottom-right", "bottom-left"])
+    args = parser.parse_args()
+    if args.check:
+        print(json.dumps(check_runtime(), indent=2))
+        return 0
+    return run_pill(args.anchor)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

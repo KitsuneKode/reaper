@@ -5,6 +5,7 @@ export type CaptureSource = "region" | "window" | "screen";
 export type EasingStyle = "quick" | "smooth" | "mellow";
 export type ExportPreset = "share" | "sharp" | "showcase" | "gif";
 export type AnnotationTool = "select" | "arrow" | "rect" | "highlight" | "blur" | "step" | "text";
+export type WebcamShape = "circle" | "squircle" | "rounded";
 
 export interface BackdropConfig {
   kind: "gradient" | "solid" | "mesh" | "transparent";
@@ -23,6 +24,17 @@ export interface FrameStyle {
   inset: number;
   aspect: "auto" | "16:9" | "4:3" | "1:1" | "9:16";
   browser_bar: boolean;
+}
+
+export interface WebcamConfig {
+  enabled: boolean;
+  shape: WebcamShape;
+  x: number;
+  y: number;
+  size: number;
+  mirror: boolean;
+  auto_shrink_on_zoom: boolean;
+  border: boolean;
 }
 
 export interface AnnotationItem {
@@ -99,6 +111,8 @@ export interface VideoProject {
   title: string;
   created_at: string;
   video_path: string;
+  proxy_path?: string | null;
+  webcam_path?: string | null;
   telemetry_path?: string | null;
   width: number;
   height: number;
@@ -112,11 +126,23 @@ export interface VideoProject {
   click_ripples: boolean;
   show_keystrokes: boolean;
   cursor_scale: number;
+  webcam?: WebcamConfig;
   telemetry?: TelemetrySidecar | null;
   demo_mode?: boolean;
 }
 
 export type ReaperProject = ScreenshotProject | VideoProject;
+
+export interface HyprWindow {
+  address: string;
+  class: string;
+  title: string;
+  at: [number, number];
+  size: [number, number];
+  mapped?: boolean;
+  hidden?: boolean;
+  floating?: boolean;
+}
 
 export interface CaptureCapabilities {
   has_grim: boolean;
@@ -127,6 +153,7 @@ export interface CaptureCapabilities {
   has_nvenc: boolean;
   has_av1: boolean;
   monitors: string[];
+  bridge_connected: boolean;
 }
 
 export interface RecordingStatus {
@@ -139,3 +166,14 @@ export interface RecordingStatus {
   fps: number;
   preset: string;
 }
+
+export const DEFAULT_WEBCAM: WebcamConfig = {
+  enabled: false,
+  shape: "circle",
+  x: 0.86,
+  y: 0.79,
+  size: 0.21,
+  mirror: true,
+  auto_shrink_on_zoom: true,
+  border: true,
+};

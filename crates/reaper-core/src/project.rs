@@ -62,6 +62,57 @@ impl Default for FrameStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebcamConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_webcam_shape")]
+    pub shape: String,
+    #[serde(default = "default_webcam_x")]
+    pub x: f64,
+    #[serde(default = "default_webcam_y")]
+    pub y: f64,
+    #[serde(default = "default_webcam_size")]
+    pub size: f64,
+    #[serde(default = "default_true")]
+    pub mirror: bool,
+    #[serde(default = "default_true")]
+    pub auto_shrink_on_zoom: bool,
+    #[serde(default = "default_true")]
+    pub border: bool,
+}
+
+fn default_webcam_shape() -> String {
+    "circle".into()
+}
+fn default_webcam_x() -> f64 {
+    0.86
+}
+fn default_webcam_y() -> f64 {
+    0.80
+}
+fn default_webcam_size() -> f64 {
+    0.20
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for WebcamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shape: default_webcam_shape(),
+            x: default_webcam_x(),
+            y: default_webcam_y(),
+            size: default_webcam_size(),
+            mirror: true,
+            auto_shrink_on_zoom: true,
+            border: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnnotationItem {
     pub id: String,
     pub kind: String,
@@ -110,6 +161,10 @@ pub struct VideoProject {
     pub title: String,
     pub created_at: String,
     pub video_path: String,
+    #[serde(default)]
+    pub proxy_path: Option<String>,
+    #[serde(default)]
+    pub webcam_path: Option<String>,
     pub telemetry_path: Option<String>,
     pub width: u32,
     pub height: u32,
@@ -123,6 +178,8 @@ pub struct VideoProject {
     pub click_ripples: bool,
     pub show_keystrokes: bool,
     pub cursor_scale: f64,
+    #[serde(default)]
+    pub webcam: WebcamConfig,
     #[serde(default)]
     pub telemetry: Option<TelemetrySidecar>,
 }
@@ -148,12 +205,43 @@ pub struct ProjectSummary {
     pub zoom_count: usize,
 }
 
+pub fn sanitize_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("filename must be 1..128 characters".into());
+    }
+    if trimmed.starts_with('.') || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err("invalid filename".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("filename contains disallowed characters".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_project_id(raw: &str) -> Result<String, String> {
+    let clean = sanitize_filename(raw)?;
+    if clean.contains('.') {
+        return Err("project id cannot contain dots".into());
+    }
+    Ok(clean)
+}
+
 pub fn data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("REAPER_DATA_DIR") {
         return PathBuf::from(custom);
     }
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("reaper")
+}
+
+pub fn media_dir() -> PathBuf {
+    let dir = data_dir().join("media");
+    let _ = fs::create_dir_all(&dir);
+    dir
 }
 
 pub fn projects_dir() -> PathBuf {
@@ -178,8 +266,10 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
-pub fn project_file(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.reaper.json"))
+pub fn project_file(dir: &Path, id: &str) -> Result<PathBuf, std::io::Error> {
+    let safe = validate_project_id(id)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    Ok(dir.join(format!("{safe}.reaper.json")))
 }
 
 pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std::io::Error> {
@@ -188,8 +278,10 @@ pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std:
         ReaperProject::Screenshot(s) => &s.id,
         ReaperProject::Video(v) => &v.id,
     };
-    let path = project_file(dir, id);
-    let tmp = dir.join(format!(".{id}.tmp"));
+    let safe = validate_project_id(id)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let path = dir.join(format!("{safe}.reaper.json"));
+    let tmp = dir.join(format!(".{safe}.tmp"));
     let body = serde_json::to_string_pretty(project)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     fs::write(&tmp, body)?;
@@ -198,36 +290,58 @@ pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std:
 }
 
 pub fn load_project(dir: &Path, id: &str) -> Result<ReaperProject, std::io::Error> {
-    let path = project_file(dir, id);
+    let path = project_file(dir, id)?;
     let raw = fs::read_to_string(&path)?;
     serde_json::from_str(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
-    let path = project_file(dir, id);
+    let path = project_file(dir, id)?;
     if path.exists() {
         fs::remove_file(path)?;
     }
     Ok(())
 }
 
-pub fn list_projects(dir: &Path) -> Vec<ProjectSummary> {
+pub fn list_projects_full(dir: &Path) -> Vec<ReaperProject> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut items = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".reaper.json")) {
+        if !p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".reaper.json"))
+        {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&p) else {
             continue;
         };
-        let Ok(proj) = serde_json::from_str::<ReaperProject>(&raw) else {
-            continue;
+        if let Ok(proj) = serde_json::from_str::<ReaperProject>(&raw) {
+            items.push(proj);
+        }
+    }
+    items.sort_by(|a, b| {
+        let ca = match a {
+            ReaperProject::Screenshot(s) => &s.created_at,
+            ReaperProject::Video(v) => &v.created_at,
         };
-        let summary = match proj {
+        let cb = match b {
+            ReaperProject::Screenshot(s) => &s.created_at,
+            ReaperProject::Video(v) => &v.created_at,
+        };
+        cb.cmp(ca)
+    });
+    items
+}
+
+pub fn list_projects(dir: &Path) -> Vec<ProjectSummary> {
+    list_projects_full(dir)
+        .into_iter()
+        .map(|proj| match proj {
             ReaperProject::Screenshot(s) => ProjectSummary {
                 id: s.id,
                 kind: ProjectKind::Screenshot,
@@ -252,11 +366,8 @@ pub fn list_projects(dir: &Path) -> Vec<ProjectSummary> {
                 annotation_count: 0,
                 zoom_count: v.zooms.len(),
             },
-        };
-        items.push(summary);
-    }
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    items
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -298,5 +409,19 @@ mod tests {
             _ => panic!("expected screenshot"),
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_filename_blocks_path_traversal_and_special_chars() {
+        assert_eq!(sanitize_filename("shot-abc123.png").unwrap(), "shot-abc123.png");
+        assert!(sanitize_filename("../.bashrc").is_err());
+        assert!(sanitize_filename("/etc/passwd").is_err());
+        assert!(sanitize_filename("sub/file.png").is_err());
+        assert!(sanitize_filename("..").is_err());
+        assert!(sanitize_filename(".hidden").is_err());
+        assert!(sanitize_filename("bad file.png").is_err());
+        assert!(validate_project_id("vid-12345").is_ok());
+        assert!(validate_project_id("../escape").is_err());
+        assert!(validate_project_id("vid.evil").is_err());
     }
 }
