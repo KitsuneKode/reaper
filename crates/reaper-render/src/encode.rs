@@ -293,7 +293,13 @@ fn pick_encoder(
 }
 
 fn ffmpeg() -> Command {
-    let mut command = Command::new("ffmpeg");
+    let mut command = if Path::new("/usr/bin/setpriv").is_file() {
+        let mut c = Command::new("/usr/bin/setpriv");
+        c.args(["--pdeathsig=TERM", "--", "ffmpeg"]);
+        c
+    } else {
+        Command::new("ffmpeg")
+    };
     command.args(["-y", "-loglevel", "error"]);
     command
 }

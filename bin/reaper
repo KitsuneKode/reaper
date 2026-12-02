@@ -75,9 +75,11 @@ ensure_bridge() {
         return 0
     fi
     reap_stale_bridge
-    if [ ! -x "$ROOT/target/release/reaper-bridge" ] && [ ! -x "$ROOT/target/debug/reaper-bridge" ] \
+    local sd_state
+    sd_state=$(systemctl --user is-system-running 2>/dev/null || true)
+    if { [ "$sd_state" = "running" ] || [ "$sd_state" = "degraded" ]; } \
         && systemctl --user cat reaper-bridge.service >/dev/null 2>&1; then
-        systemctl --user restart reaper-bridge.service >/dev/null 2>&1 || true
+        systemctl --user start reaper-bridge.service >/dev/null 2>&1 || true
         for _ in $(seq 30); do
             if bridge_healthy; then
                 return 0
@@ -771,7 +773,7 @@ case "$cmd" in
         ;;
     stop)
         if [ -S "$RT_DIR/overlay.sock" ] && obin=$(overlay_bin); then
-            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" --stop
+            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --stop
         fi
         ensure_bridge
         stop_json=$(api_call POST "/api/record/stop" "{}")

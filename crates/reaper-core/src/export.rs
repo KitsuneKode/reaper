@@ -738,7 +738,7 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
                     ExportPreset::Sharp => "sharp",
                     ExportPreset::Gif => "gif",
                 };
-                let mut cmd = Command::new(&worker);
+                let mut cmd = crate::capture::pdeathsig_command(&worker.to_string_lossy());
                 cmd.arg(&proj_tmp)
                     .arg(&tmp_path)
                     .arg(preset_name)

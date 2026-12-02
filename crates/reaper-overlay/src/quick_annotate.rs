@@ -2621,6 +2621,9 @@ impl Editor {
         self.base.borrow_mut().take();
         self.image.borrow_mut().take();
         self.draft.borrow_mut().take();
+        self.grab.borrow_mut().take();
+        self.preview.borrow_mut().take();
+        *self.history.borrow_mut() = History::default();
         discard_draft(&self.source, &runtime_dir());
     }
 

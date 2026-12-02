@@ -167,7 +167,14 @@ impl SegmentDecoder {
         if let Some((w, h)) = size {
             filter.push_str(&format!(",scale={w}:{h}"));
         }
-        let mut process = Command::new("ffmpeg")
+        let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
+            let mut c = Command::new("/usr/bin/setpriv");
+            c.args(["--pdeathsig=TERM", "--", "ffmpeg"]);
+            c
+        } else {
+            Command::new("ffmpeg")
+        };
+        let mut process = cmd
             .args([
                 "-loglevel",
                 "error",
