@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef } from "react";
 import { renderShotComposite } from "../editor/annotations";
-import { drawVideoComposite, outputGeometry } from "../editor/composite";
+import { drawVideoComposite, onBackdropImageReady, outputGeometry } from "../editor/composite";
 import { mediaUrl } from "../lib/bridge";
 import { backdropCss } from "../lib/presets";
 import type { ReaperProject } from "../lib/types";
@@ -26,6 +26,9 @@ function CanvasThumb({ project, scrub }: { project: ReaperProject; scrub: number
     };
     draw();
     if ("fonts" in document) void document.fonts.ready.then(draw);
+    return project.kind === "video" && project.backdrop.kind === "image"
+      ? onBackdropImageReady(draw)
+      : undefined;
   }, [project, at]);
   return <canvas ref={ref} className="block h-full w-full object-cover" />;
 }

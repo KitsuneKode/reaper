@@ -356,6 +356,7 @@ export async function revealInFiles(path: string): Promise<void> {
 export interface PickedFile {
   supported: boolean;
   path: string | null;
+  error?: string;
 }
 
 export async function pickAudioFile(): Promise<PickedFile> {
@@ -413,18 +414,15 @@ export async function fetchCurrentWallpaper(): Promise<{ path: string; source?: 
 }
 
 export async function pickImageFile(): Promise<PickedFile> {
-  try {
-    const res = await httpJson<Partial<PickedFile>>("/api/dialog/pick-image", {
-      method: "POST",
-      body: "{}",
-    });
-    return {
-      supported: res.supported !== false,
-      path: typeof res.path === "string" && res.path ? res.path : null,
-    };
-  } catch {
-    return { supported: false, path: null };
-  }
+  const res = await httpJson<Partial<PickedFile>>("/api/dialog/pick-image", {
+    method: "POST",
+    body: "{}",
+  });
+  return {
+    supported: res.supported !== false,
+    path: typeof res.path === "string" && res.path ? res.path : null,
+    ...(typeof res.error === "string" && res.error ? { error: res.error } : {}),
+  };
 }
 
 export async function transcribeVideoRemote(
@@ -434,6 +432,13 @@ export async function transcribeVideoRemote(
     method: "POST",
     body: "{}",
   });
+}
+
+export interface ExportEvent {
+  job?: number;
+  active?: boolean;
+  project_id?: string | null;
+  progress?: ExportProgress | null;
 }
 
 export function subscribeExportProgress(
@@ -446,17 +451,15 @@ export function subscribeExportProgress(
   const es = new EventSource(`${bridgeBase()}/api/events${q}`, { withCredentials: true });
   const onExport = (ev: Event) => {
     const msg = ev as MessageEvent<string>;
+    let parsed: ExportEvent;
     try {
-      const parsed = JSON.parse(msg.data) as {
-        active?: boolean;
-        project_id?: string | null;
-        progress?: ExportProgress | null;
-      };
-      if (parsed.project_id === projectId && parsed.progress) {
-        onProgress(parsed.progress);
-      }
+      parsed = JSON.parse(msg.data) as ExportEvent;
     } catch {
       // ignore malformed SSE payloads
+      return;
+    }
+    if (parsed.active && parsed.project_id === projectId && parsed.progress) {
+      onProgress(parsed.progress);
     }
   };
   es.addEventListener("export", onExport);

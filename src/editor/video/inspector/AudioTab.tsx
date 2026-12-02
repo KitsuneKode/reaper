@@ -1,5 +1,5 @@
-import { Captions, FolderOpen, Music, Trash2, Wand2, X } from "lucide-react";
-import { type FormEvent, useId, useState } from "react";
+import { Captions, FolderOpen, Music, Plus, Trash2, Wand2, X } from "lucide-react";
+import { type FormEvent, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SliderField, SwitchRow } from "../../../components/fields";
@@ -10,6 +10,8 @@ import { formatTimecode } from "../../../lib/spring";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 const percent = (v: number) => `${Math.round(v * 100)}%`;
+const CAPTION_PREVIEW = 12;
+const NEW_CAPTION_MS = 2000;
 
 function CleanupGroup({ view, edits }: InspectorContext) {
   const mix = view.audioMix;
@@ -244,25 +246,47 @@ function PreviewGroup({ player }: InspectorContext) {
   );
 }
 
+function retimeWords(start: number, end: number, text: string) {
+  const parts = text.split(/\s+/).filter(Boolean);
+  const dur = Math.max(120, end - start);
+  return parts.map((word, idx) => ({
+    word,
+    start_ms: Math.round(start + (idx / parts.length) * dur),
+    end_ms: Math.round(start + ((idx + 1) / parts.length) * dur),
+  }));
+}
+
 function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   const cues = project.captions ?? [];
+  const [showAll, setShowAll] = useState(false);
+  const pendingFocus = useRef<string | null>(null);
+  const visible = showAll ? cues : cues.slice(0, CAPTION_PREVIEW);
+  const hidden = cues.length - visible.length;
   const updateCueText = (id: string, text: string) => {
     edits.updateProject({
-      captions: cues.map((c) => {
-        if (c.id !== id) return c;
-        const parts = text.split(/\s+/).filter(Boolean);
-        const dur = Math.max(120, c.end_ms - c.start_ms);
-        const words = parts.map((word, idx) => ({
-          word,
-          start_ms: Math.round(c.start_ms + (idx / Math.max(1, parts.length)) * dur),
-          end_ms: Math.round(c.start_ms + ((idx + 1) / Math.max(1, parts.length)) * dur),
-        }));
-        return { ...c, text, words };
-      }),
+      captions: cues.map((c) =>
+        c.id === id ? { ...c, text, words: retimeWords(c.start_ms, c.end_ms, text) } : c,
+      ),
     });
   };
   const removeCue = (id: string) => {
     edits.updateProject({ captions: cues.filter((c) => c.id !== id) });
+  };
+  const addCue = () => {
+    const { trim } = project;
+    const start = Math.max(trim.start_ms, Math.round(player.playheadRef.current));
+    const next = cues.find((c) => c.start_ms > start)?.start_ms ?? trim.end_ms;
+    const end = Math.min(trim.end_ms, next, start + NEW_CAPTION_MS);
+    if (end <= start + 120) return;
+    const id = `cap-${Date.now().toString(36)}`;
+    edits.updateProject({
+      show_captions: true,
+      captions: [...cues, { id, start_ms: start, end_ms: end, text: "", words: [] }].toSorted(
+        (a, b) => a.start_ms - b.start_ms,
+      ),
+    });
+    setShowAll(true);
+    pendingFocus.current = id;
   };
   return (
     <InspectorGroup
@@ -292,13 +316,14 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
             ? "Regenerate captions"
             : "Generate local captions"}
       </Button>
-      {cues.length > 0 && (
+      {visible.length > 0 && (
         <ul className="insp-list">
-          {cues.slice(0, 12).map((cue) => (
+          {visible.map((cue) => (
             <li key={cue.id} className="flex items-center gap-1">
               <button
                 type="button"
                 className="shrink-0 text-xs ink-3 mono tnum"
+                aria-label={`Go to caption at ${formatTimecode(cue.start_ms)}`}
                 onClick={() => player.seekTo(cue.start_ms)}
               >
                 {formatTimecode(cue.start_ms)}
@@ -306,13 +331,20 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
               <input
                 aria-label={`Caption at ${formatTimecode(cue.start_ms)}`}
                 value={cue.text}
+                placeholder="Type a caption"
+                ref={(el) => {
+                  if (el && cue.id === pendingFocus.current) {
+                    pendingFocus.current = null;
+                    el.focus();
+                  }
+                }}
                 onChange={(e) => updateCueText(cue.id, e.target.value)}
-                className="h-7 min-w-0 flex-1 rounded-md bg-well px-2 text-xs text-ink-1 inset-ring inset-ring-line outline-none focus-visible:inset-ring-line-strong"
+                className="h-7 min-w-0 flex-1 rounded-md bg-well px-2 text-xs text-ink-1 inset-ring inset-ring-line outline-none placeholder:text-ink-4 focus-visible:inset-ring-line-strong"
               />
               <Button
                 variant="ghost"
                 size="icon-sm"
-                aria-label="Remove caption"
+                aria-label={`Remove caption at ${formatTimecode(cue.start_ms)}`}
                 onClick={() => removeCue(cue.id)}
               >
                 <Trash2 strokeWidth={1.75} />
@@ -321,6 +353,28 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
           ))}
         </ul>
       )}
+      {(hidden > 0 || (showAll && cues.length > CAPTION_PREVIEW)) && (
+        <Button variant="ghost" size="sm" className="w-full" onClick={() => setShowAll(!showAll)}>
+          {showAll ? "Show fewer" : `Show all ${cues.length} captions`}
+        </Button>
+      )}
+      <div className="flex gap-1.5">
+        <Button variant="secondary" size="sm" className="flex-1" onClick={addCue}>
+          <Plus data-icon="inline-start" strokeWidth={2} />
+          Add at playhead
+        </Button>
+        {cues.length > 0 && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="flex-1"
+            onClick={() => edits.updateProject({ captions: [], show_captions: false })}
+          >
+            <Trash2 data-icon="inline-start" strokeWidth={1.75} />
+            Clear all
+          </Button>
+        )}
+      </div>
     </InspectorGroup>
   );
 }

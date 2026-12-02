@@ -447,6 +447,35 @@ pub fn screenshots_dir() -> PathBuf {
     dir
 }
 
+pub fn confine_user_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return Err("path must be absolute".into());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| "file does not exist".to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("path is not a regular file".into());
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() {
+        return Err("file is not owned by the current user".into());
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|_| "file does not exist".to_string())?;
+    let confined = roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| canon.starts_with(&root));
+    if !confined {
+        return Err("path is outside allowed Reaper folders".into());
+    }
+    let canon_meta = fs::metadata(&canon).map_err(|_| "file does not exist".to_string())?;
+    if !canon_meta.is_file() || canon_meta.ino() != meta.ino() || canon_meta.dev() != meta.dev() {
+        return Err("path changed while it was being checked".into());
+    }
+    Ok(canon)
+}
+
 pub fn new_id(prefix: &str) -> String {
     let short = &Uuid::new_v4().simple().to_string()[..10];
     format!("{prefix}-{short}")
@@ -835,6 +864,48 @@ pub fn list_projects(dir: &Path) -> Vec<ProjectSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confine_user_file_rejects_traversal_symlinks_and_non_regular_files() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = Scratch(std::env::temp_dir().join(new_id("reaper-confine-test")));
+        let root = base.0.join("root");
+        let outside = base.0.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside = root.join("frame.png");
+        let secret = outside.join("secret.png");
+        fs::write(&inside, b"png").unwrap();
+        fs::write(&secret, b"png").unwrap();
+        let roots = vec![root.clone()];
+
+        assert_eq!(
+            confine_user_file(&inside, &roots).unwrap(),
+            inside.canonicalize().unwrap()
+        );
+        assert!(confine_user_file(Path::new("frame.png"), &roots).is_err());
+        assert!(confine_user_file(&root.join("../outside/secret.png"), &roots).is_err());
+        assert!(confine_user_file(&secret, &roots).is_err());
+        assert!(confine_user_file(&root.join("missing.png"), &roots).is_err());
+        assert!(confine_user_file(&root, &roots).is_err());
+
+        let link = root.join("link.png");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(confine_user_file(&link, &roots).is_err());
+        let inner_link = root.join("inner-link.png");
+        std::os::unix::fs::symlink(&inside, &inner_link).unwrap();
+        assert!(confine_user_file(&inner_link, &roots).is_err());
+
+        let dir_link = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+        assert!(confine_user_file(&dir_link.join("secret.png"), &roots).is_err());
+        assert!(confine_user_file(Path::new("/dev/null"), &[PathBuf::from("/dev")]).is_err());
+    }
 
     #[test]
     fn monitor_track_offset_round_trips_and_defaults_for_legacy_projects() -> serde_json::Result<()>

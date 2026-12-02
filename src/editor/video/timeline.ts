@@ -1,3 +1,4 @@
+import { editSegments } from "../../lib/spring";
 import type { VideoTrimRange, ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
 import { FILM_FRAMES, FILM_TRACK_H, SPEEDS, TL_ZOOM_MAX, TL_ZOOM_MIN, WAVE_H } from "./constants";
@@ -94,7 +95,7 @@ export function cutsTotalMs(cuts: [number, number][]): number {
 }
 
 export function trimmedDurationMs(trim: VideoTrimRange): number {
-  return Math.max(0, trim.end_ms - trim.start_ms - cutsTotalMs(trim.cuts));
+  return editSegments(trim).reduce((acc, [a, b]) => acc + (b - a), 0);
 }
 
 export function silenceSummary(trim: VideoTrimRange, demo = false): string | null {

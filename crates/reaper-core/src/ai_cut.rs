@@ -475,22 +475,35 @@ fn transcribe_wav_slice(engine: &str, bin: &Path, wav_path: &Path) -> Result<Str
         }
         _ => {
             cmd.arg(wav_path).args(["--output_format", "txt"]);
+            if let Some(dir) = wav_path.parent() {
+                cmd.arg("--output_dir").arg(dir).current_dir(dir);
+            }
         }
     }
     let out = cmd
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("failed running {engine}: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("{engine} failed: {}", stderr.trim()));
     }
-    let text = String::from_utf8_lossy(&out.stdout)
+    Ok(transcript_text(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn transcript_text(stdout: &str) -> String {
+    stdout
         .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('['))
+        .map(|line| {
+            let mut rest = line.trim();
+            while let Some(after) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+                rest = after.1.trim_start();
+            }
+            rest.trim()
+        })
+        .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    Ok(text)
+        .join(" ")
 }
 
 /// Runs local speech-to-text (`voxtype` / `whisper-cli`) across voiced spans to produce
@@ -530,6 +543,7 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
     let _cleanup = TmpCleanup(tmp_dir.clone());
 
     let mut cues = Vec::new();
+    let mut last_err = None;
     for (idx, (start_ms, end_ms)) in spans.into_iter().enumerate() {
         let wav = tmp_dir.join(format!("seg-{idx}.wav"));
         let dur_s = (end_ms - start_ms) as f64 / 1000.0;
@@ -558,12 +572,18 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
         if !status.success() || !wav.exists() {
             continue;
         }
-        if let Ok(text) = transcribe_wav_slice(engine, &bin, &wav) {
-            let span_cues = build_caption_cues_for_span(start_ms, end_ms, &text, 7, cues.len());
-            cues.extend(span_cues);
+        match transcribe_wav_slice(engine, &bin, &wav) {
+            Ok(text) => {
+                let span_cues = build_caption_cues_for_span(start_ms, end_ms, &text, 7, cues.len());
+                cues.extend(span_cues);
+            }
+            Err(e) => last_err = Some(e),
         }
     }
-    Ok(cues)
+    match last_err {
+        Some(e) if cues.is_empty() => Err(e),
+        _ => Ok(cues),
+    }
 }
 
 #[cfg(test)]
@@ -699,5 +719,13 @@ mod tests {
         ];
         let spans = voiced_spans_from_silences(&silences, 6_500);
         assert_eq!(spans, vec![(800, 3_000), (4_000, 6_500)]);
+
+        assert_eq!(
+            transcript_text(
+                "[00:00.000 --> 00:02.000]  Hello there\n[BLANK_AUDIO]\n\n  general Kenobi \n[Music] [laughs] ok\n"
+            ),
+            "Hello there general Kenobi ok"
+        );
+        assert_eq!(transcript_text("[BLANK_AUDIO]\n"), "");
     }
 }

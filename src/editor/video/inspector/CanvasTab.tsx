@@ -1,13 +1,11 @@
 import { Image, Monitor, Plus, RotateCcw, Sparkles, Trash2, Wand2 } from "lucide-react";
-import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
 import { Hint } from "../../../components/hint";
-import { fetchCurrentWallpaper, pickImageFile } from "../../../lib/bridge";
 import { fileName } from "../../../lib/files";
 import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../../lib/presets";
-import { formatDuration, formatTimecode } from "../../../lib/spring";
+import { formatDuration, formatTimecode, outputDurationMs } from "../../../lib/spring";
 import type { SpeedRamp } from "../../../lib/types";
 import {
   BYTES_PER_MB,
@@ -18,7 +16,7 @@ import {
   SPEEDS,
 } from "../constants";
 import { resetTrim } from "../projectEdits";
-import { isTrimDirty, rulerLabel, silenceSummary, trimmedDurationMs } from "../timeline";
+import { isTrimDirty, rulerLabel, silenceSummary } from "../timeline";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 function ClipGroup({ project, frames }: InspectorContext) {
@@ -27,7 +25,7 @@ function ClipGroup({ project, frames }: InspectorContext) {
   return (
     <InspectorGroup
       title="Clip"
-      aside={<InspNum>{formatDuration(trimmedDurationMs(project.trim))} out</InspNum>}
+      aside={<InspNum>{formatDuration(outputDurationMs(project.trim))} out</InspNum>}
     >
       <div className="insp-clip">
         <span className="insp-clip-thumb">
@@ -47,54 +45,14 @@ function ClipGroup({ project, frames }: InspectorContext) {
   );
 }
 
-function BackdropGroup({ project, edits }: InspectorContext) {
+function BackdropGroup({ project, edits, tasks }: InspectorContext) {
   const { backdrop } = project;
-  const [loadingWp, setLoadingWp] = useState(false);
-  const [pickingImg, setPickingImg] = useState(false);
+  const loadingWp = tasks.backdropBusy === "wallpaper";
+  const pickingImg = tasks.backdropBusy === "image";
   const label =
     backdrop.kind === "image"
       ? fileName(backdrop.image_path) || "Image"
       : (BACKDROP_PRESETS.find((b) => b.preset_id === backdrop.preset_id)?.label ?? "Custom");
-
-  const applyWallpaper = async () => {
-    setLoadingWp(true);
-    try {
-      const wp = await fetchCurrentWallpaper();
-      edits.updateProject({
-        backdrop: {
-          ...backdrop,
-          kind: "image",
-          preset_id: "wallpaper",
-          image_path: wp.path,
-          image_blur: backdrop.image_blur ?? 0.35,
-        },
-      });
-    } catch {
-      // ignore if awww/swww not active
-    } finally {
-      setLoadingWp(false);
-    }
-  };
-
-  const browseImage = async () => {
-    setPickingImg(true);
-    try {
-      const picked = await pickImageFile();
-      if (picked.path) {
-        edits.updateProject({
-          backdrop: {
-            ...backdrop,
-            kind: "image",
-            preset_id: "custom-image",
-            image_path: picked.path,
-            image_blur: backdrop.image_blur ?? 0.25,
-          },
-        });
-      }
-    } finally {
-      setPickingImg(false);
-    }
-  };
 
   return (
     <InspectorGroup title="Backdrop" aside={<span className="insp-meta">{label}</span>}>
@@ -122,8 +80,9 @@ function BackdropGroup({ project, edits }: InspectorContext) {
           variant="secondary"
           size="sm"
           className="flex-1"
-          disabled={loadingWp}
-          onClick={() => void applyWallpaper()}
+          disabled={tasks.backdropBusy !== null}
+          aria-busy={loadingWp}
+          onClick={() => void tasks.applyWallpaper()}
         >
           {loadingWp ? (
             <Spinner data-icon="inline-start" />
@@ -136,8 +95,9 @@ function BackdropGroup({ project, edits }: InspectorContext) {
           variant="secondary"
           size="sm"
           className="flex-1"
-          disabled={pickingImg}
-          onClick={() => void browseImage()}
+          disabled={tasks.backdropBusy !== null}
+          aria-busy={pickingImg}
+          onClick={() => void tasks.pickBackdropImage()}
         >
           {pickingImg ? (
             <Spinner data-icon="inline-start" />
@@ -226,6 +186,9 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
         onChange={(v) => edits.updateFrame({ tilt: v })}
         format={(v) => `${Math.round(v * 100)}%`}
       />
+      {(project.frame.tilt ?? 0) > 0 && (
+        <p className="insp-note">The preview stays flat; the tilt is rendered in the export.</p>
+      )}
     </InspectorGroup>
   );
 }
@@ -239,7 +202,7 @@ function socialFitNote(durationMs: number, maxBytes: number, height: number, fps
 }
 
 function SocialGroup({ project, social, onSocialPreset }: InspectorContext) {
-  const out = trimmedDurationMs(project.trim) / Math.max(0.25, project.trim.speed);
+  const out = outputDurationMs(project.trim);
   return (
     <InspectorGroup title="Share to" aside={social ? <InspNum>{social.label}</InspNum> : undefined}>
       <SegmentedControl<SocialPresetId>

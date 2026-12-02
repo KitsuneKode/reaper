@@ -2,14 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDelayedFlag, useFlash } from "../../hooks/useFlash";
 import {
   chapterTitleAt,
-  editSegments,
   formatTimecode,
   skipCutAt,
-  sourceToMixMs,
+  sourceToOutputMs,
   speedAtSourceMs,
 } from "../../lib/spring";
 import type { VideoProject } from "../../lib/types";
-import { drawVideoComposite } from "../composite";
+import { drawVideoComposite, onBackdropImageReady } from "../composite";
 import { SHUTTLE_MAX } from "./constants";
 import { shouldForgetPlayhead } from "./projectEdits";
 import { frameStepTarget, nextShuttle, reverseTarget } from "./timeline";
@@ -229,8 +228,7 @@ export function useVideoPlayer({
   const syncMixAudio = useCallback((sourceMs: number, force = false) => {
     const a = mixAudioRef.current;
     if (!a || !mixActiveRef.current || a.readyState < 1) return;
-    const trim = projectRef.current.trim;
-    const target = sourceToMixMs(sourceMs, editSegments(trim)) / Math.max(0.25, trim.speed) / 1000;
+    const target = sourceToOutputMs(sourceMs, projectRef.current.trim) / 1000;
     if (force || Math.abs(a.currentTime - target) > 0.12) a.currentTime = target;
   }, []);
 
@@ -296,7 +294,7 @@ export function useVideoPlayer({
   }, [seekTo, setPlayingBoth, setShuttleBoth, stopReverse]);
 
   const applyMediaRate = useCallback(
-    (speed = projectRef.current.trim.speed) => {
+    (speed = speedAtSourceMs(playheadRef.current, projectRef.current.trim)) => {
       const rate = playbackRate(speed);
       const vid = videoRef.current;
       if (vid) {
@@ -576,9 +574,7 @@ export function useVideoPlayer({
       const segSpeed = speedAtSourceMs(playheadRef.current, p.trim);
       const rate = playbackRate(segSpeed);
       const vidEl = videoRef.current;
-      if (vidEl && Math.abs(vidEl.playbackRate - rate) > 0.01) {
-        vidEl.playbackRate = rate;
-      }
+      if (vidEl && Math.abs(vidEl.playbackRate - rate) > 0.01) applyMediaRate(segSpeed);
       const next = nextFrameMs(p, vidEl, playheadRef.current, now - last, rate, presentedMs);
       last = now;
       if (next >= p.trim.end_ms) {
@@ -612,7 +608,7 @@ export function useVideoPlayer({
       vid?.removeEventListener("ended", wake);
       vid?.removeEventListener("seeking", wake);
     };
-  }, [playing, renderAt, syncUi, syncMixAudio, stopAtEnd, playbackRate]);
+  }, [playing, renderAt, syncUi, syncMixAudio, stopAtEnd, playbackRate, applyMediaRate]);
 
   useEffect(() => {
     const wv = webcamVideoRef.current;
@@ -643,10 +639,18 @@ export function useVideoPlayer({
 
   useEffect(() => stopReverse, [stopReverse]);
 
-  const speed = project.trim.speed;
+  const projectTrim = project.trim;
   useEffect(() => {
-    applyMediaRate(speed);
-  }, [speed, applyMediaRate]);
+    applyMediaRate(speedAtSourceMs(playheadRef.current, projectTrim));
+  }, [projectTrim, applyMediaRate]);
+
+  useEffect(
+    () =>
+      onBackdropImageReady(() => {
+        if (!playingRef.current) renderAt(playheadRef.current);
+      }),
+    [renderAt],
+  );
 
   useEffect(() => {
     const pv = pipVideoRef.current;

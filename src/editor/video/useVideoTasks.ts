@@ -1,5 +1,11 @@
 import { type RefObject, useCallback, useMemo, useState } from "react";
-import { analyzeVideoRemote, renderAudioMixRemote, transcribeVideoRemote } from "../../lib/bridge";
+import {
+  analyzeVideoRemote,
+  fetchCurrentWallpaper,
+  pickImageFile,
+  renderAudioMixRemote,
+  transcribeVideoRemote,
+} from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { DEMO_SILENCES } from "../../lib/presets";
 import { DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
@@ -19,6 +25,61 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
   const [analyzing, setAnalyzing] = useState(false);
   const [mixing, setMixing] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [backdropBusy, setBackdropBusy] = useState<"wallpaper" | "image" | null>(null);
+
+  const applyWallpaper = useCallback(async () => {
+    setBackdropBusy("wallpaper");
+    try {
+      const wp = await fetchCurrentWallpaper();
+      const backdrop = projectRef.current.backdrop;
+      updateProject({
+        backdrop: {
+          ...backdrop,
+          kind: "image",
+          preset_id: "wallpaper",
+          image_path: wp.path,
+          image_blur: backdrop.image_blur ?? 0.35,
+        },
+      });
+    } catch (err) {
+      showNote({ text: errorText(err, "Couldn’t read your wallpaper"), error: true });
+    } finally {
+      setBackdropBusy(null);
+    }
+  }, [projectRef, showNote, updateProject]);
+
+  const pickBackdropImage = useCallback(async () => {
+    setBackdropBusy("image");
+    try {
+      const picked = await pickImageFile();
+      if (picked.error) {
+        showNote({ text: picked.error, error: true });
+        return;
+      }
+      if (!picked.supported) {
+        showNote({
+          text: "No file picker is available. Install zenity or kdialog to choose an image.",
+          error: true,
+        });
+        return;
+      }
+      if (!picked.path) return;
+      const backdrop = projectRef.current.backdrop;
+      updateProject({
+        backdrop: {
+          ...backdrop,
+          kind: "image",
+          preset_id: "custom-image",
+          image_path: picked.path,
+          image_blur: backdrop.image_blur ?? 0.25,
+        },
+      });
+    } catch (err) {
+      showNote({ text: errorText(err, "Couldn’t open that image"), error: true });
+    } finally {
+      setBackdropBusy(null);
+    }
+  }, [projectRef, showNote, updateProject]);
 
   const detectSilences = useCallback(async () => {
     const p = projectRef.current;
@@ -129,8 +190,28 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
   }, [projectRef, showNote, updateProject]);
 
   return useMemo(
-    () => ({ analyzing, mixing, transcribing, detectSilences, masterMix, generateCaptions }),
-    [analyzing, mixing, transcribing, detectSilences, masterMix, generateCaptions],
+    () => ({
+      analyzing,
+      mixing,
+      transcribing,
+      backdropBusy,
+      detectSilences,
+      masterMix,
+      generateCaptions,
+      applyWallpaper,
+      pickBackdropImage,
+    }),
+    [
+      analyzing,
+      mixing,
+      transcribing,
+      backdropBusy,
+      detectSilences,
+      masterMix,
+      generateCaptions,
+      applyWallpaper,
+      pickBackdropImage,
+    ],
   );
 }
 

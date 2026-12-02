@@ -10,6 +10,7 @@ use reaper_core::capture::{
 };
 use reaper_core::export::{
     export_video, export_video_with_progress, ExportOptions, ExportPreset, ExportProgress,
+    EXPORT_CANCELLED,
 };
 use reaper_core::project::{
     data_dir, delete_project, exports_dir, list_projects_full, load_project,
@@ -365,6 +366,8 @@ fn run_audio_dialog(mut command: Command, timeout: Duration) -> io::Result<Optio
 struct AudioSelection {
     supported: bool,
     path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 fn pick_audio() -> AudioSelection {
@@ -393,6 +396,7 @@ fn pick_audio_with(commands: [Command; 2]) -> AudioSelection {
                 return AudioSelection {
                     supported: true,
                     path: result.ok().flatten(),
+                    error: None,
                 }
             }
         }
@@ -400,24 +404,51 @@ fn pick_audio_with(commands: [Command; 2]) -> AudioSelection {
     AudioSelection {
         supported: false,
         path: None,
+        error: None,
     }
 }
 
-fn import_backdrop_image_to_media(src: &Path) -> Result<String, String> {
-    if !src.is_file() {
-        return Err("image file does not exist".into());
-    }
-    let ext = src
-        .extension()
+const MAX_BACKDROP_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const BACKDROP_IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+fn image_ext(path: &Path) -> Option<String> {
+    path.extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
-        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
-        .unwrap_or_else(|| "png".into());
-    let dest_name = format!("{}.{ext}", new_id("backdrop"));
-    let dest = media_dir().join(&dest_name);
-    fs::copy(src, &dest).map_err(|e| format!("failed to copy backdrop image: {e}"))?;
-    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
-    Ok(dest.to_string_lossy().into_owned())
+        .filter(|e| BACKDROP_IMAGE_EXTS.contains(&e.as_str()))
+}
+
+fn import_backdrop_image_to(media: &Path, src: &Path) -> Result<PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    let meta = fs::metadata(src).map_err(|_| "image file does not exist".to_string())?;
+    if !meta.is_file() {
+        return Err("image file does not exist".into());
+    }
+    if meta.len() > MAX_BACKDROP_IMAGE_BYTES {
+        return Err("image is larger than 64 MB".into());
+    }
+    let ext = image_ext(src).ok_or_else(|| "choose a PNG, JPEG or WebP image".to_string())?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    meta.modified().ok().hash(&mut hasher);
+    let dest = media.join(format!("backdrop-{:016x}.{ext}", hasher.finish()));
+    if fs::metadata(&dest).is_ok_and(|d| d.is_file() && d.len() == meta.len()) {
+        return Ok(dest);
+    }
+    let tmp = media.join(format!(".{}.{ext}.part", new_id("backdrop")));
+    let copied = fs::copy(src, &tmp)
+        .and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)))
+        .and_then(|()| fs::rename(&tmp, &dest));
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to copy backdrop image: {e}"));
+    }
+    Ok(dest)
+}
+
+fn import_backdrop_image_to_media(src: &Path) -> Result<String, String> {
+    import_backdrop_image_to(&media_dir(), src).map(|p| p.to_string_lossy().into_owned())
 }
 
 fn pick_image() -> AudioSelection {
@@ -437,9 +468,19 @@ fn pick_image() -> AudioSelection {
     ]);
     let mut sel = pick_audio_with([zenity, kdialog]);
     if let Some(raw) = sel.path.take() {
-        sel.path = import_backdrop_image_to_media(Path::new(&raw)).ok();
+        match import_backdrop_image_to_media(Path::new(&raw)) {
+            Ok(path) => sel.path = Some(path),
+            Err(e) => sel.error = Some(e),
+        }
     }
     sel
+}
+
+fn wallpaper_from_query(text: &str) -> Option<PathBuf> {
+    text.lines()
+        .filter_map(|line| line.split_once("image:"))
+        .map(|(_, rhs)| PathBuf::from(rhs.trim()))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
 }
 
 fn detect_current_wallpaper() -> Option<PathBuf> {
@@ -447,6 +488,7 @@ fn detect_current_wallpaper() -> Option<PathBuf> {
         let Ok(out) = reaper_core::capture::pdeathsig_command(bin)
             .arg("query")
             .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
         else {
             continue;
@@ -454,32 +496,73 @@ fn detect_current_wallpaper() -> Option<PathBuf> {
         if !out.status.success() {
             continue;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some((_, rhs)) = line.split_once("image:") {
-                let candidate = PathBuf::from(rhs.trim());
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
+        if let Some(found) = wallpaper_from_query(&String::from_utf8_lossy(&out.stdout)) {
+            return Some(found);
         }
     }
     None
 }
 
-fn copy_file_uri_to_clipboard(path: &Path) -> Result<(), String> {
-    let canon = path
-        .canonicalize()
-        .map_err(|_| "file does not exist".to_string())?;
-    let allowed = [exports_dir(), screenshots_dir(), media_dir()];
-    let confined = allowed
-        .iter()
-        .filter_map(|r| r.canonicalize().ok())
-        .any(|root| canon.starts_with(&root));
-    if !confined || !canon.is_file() {
-        return Err("path is outside allowed Reaper folders".into());
+fn clipboard_roots() -> Vec<PathBuf> {
+    vec![exports_dir(), screenshots_dir(), media_dir()]
+}
+
+fn scroll_frame_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
+    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(run));
     }
-    let uri = format!("file://{}\r\n", canon.to_string_lossy());
+    roots.extend([media_dir(), screenshots_dir()]);
+    roots
+}
+
+fn parse_scroll_frames(body: &str, roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let frames = value
+        .get("frames")
+        .and_then(|f| f.as_array())
+        .ok_or_else(|| "frames must be an array of image paths".to_string())?;
+    if frames.len() < 2 {
+        return Err("a scroll capture needs at least two frames".into());
+    }
+    if frames.len() > reaper_core::scroll::MAX_SCROLL_FRAMES {
+        return Err(format!(
+            "at most {} scroll frames can be stitched",
+            reaper_core::scroll::MAX_SCROLL_FRAMES
+        ));
+    }
+    frames
+        .iter()
+        .map(|item| {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| "frames must be an array of image paths".to_string())?;
+            let path = Path::new(raw);
+            if image_ext(path).is_none() {
+                return Err("scroll frames must be PNG, JPEG or WebP images".to_string());
+            }
+            reaper_core::project::confine_user_file(path, roots)
+        })
+        .collect()
+}
+
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+fn copy_file_uri_to_clipboard(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
+    let canon = reaper_core::project::confine_user_file(path, roots)?;
+    let uri = format!("{}\r\n", file_uri(&canon));
     let mut child = reaper_core::capture::pdeathsig_command("wl-copy")
         .args(["--type", "text/uri-list"])
         .stdin(Stdio::piped())
@@ -487,13 +570,14 @@ fn copy_file_uri_to_clipboard(path: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("wl-copy failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(uri.as_bytes());
-    }
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(uri.as_bytes()));
     let st = child
         .wait()
         .map_err(|e| format!("wl-copy wait failed: {e}"))?;
-    if !st.success() {
+    if !st.success() || !matches!(written, Some(Ok(()))) {
         return Err("wl-copy exited with an error".into());
     }
     Ok(())
@@ -634,10 +718,87 @@ impl StatusEvents {
 #[derive(Default)]
 struct ExportTracker {
     seq: u64,
+    job: u64,
     active: bool,
     project_id: Option<String>,
     progress: Option<ExportProgress>,
+    outcome: Option<&'static str>,
+    error: Option<String>,
+    output_path: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
+}
+
+impl ExportTracker {
+    fn begin(&mut self, project_id: &str) -> Option<(u64, Arc<AtomicBool>)> {
+        if self.active {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = self.job.wrapping_add(1);
+        self.seq = self.seq.saturating_add(1);
+        self.active = true;
+        self.project_id = Some(project_id.to_string());
+        self.progress = Some(ExportProgress {
+            frame: 0,
+            total_frames: 0,
+            percent: 0.0,
+            elapsed_ms: 0,
+            eta_ms: None,
+            stage: "starting".into(),
+            bytes: 0,
+        });
+        self.outcome = None;
+        self.error = None;
+        self.output_path = None;
+        self.cancel = Some(Arc::clone(&cancel));
+        Some((self.job, cancel))
+    }
+
+    fn update(&mut self, job: u64, progress: ExportProgress) {
+        if self.active && self.job == job {
+            self.seq = self.seq.saturating_add(1);
+            self.progress = Some(progress);
+        }
+    }
+
+    fn finish(&mut self, job: u64, result: &Result<reaper_core::ExportResult, String>) {
+        if !self.active || self.job != job {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.active = false;
+        self.cancel = None;
+        match result {
+            Ok(res) => {
+                self.outcome = Some("done");
+                self.output_path = Some(res.output_path.clone());
+            }
+            Err(e) if e == EXPORT_CANCELLED => self.outcome = Some("cancelled"),
+            Err(e) => {
+                self.outcome = Some("failed");
+                self.error = Some(e.clone());
+            }
+        }
+    }
+
+    fn request_cancel(&self) -> Option<u64> {
+        let flag = self.cancel.as_ref().filter(|_| self.active)?;
+        flag.store(true, Ordering::Relaxed);
+        Some(self.job)
+    }
+
+    fn event(&self) -> serde_json::Value {
+        serde_json::json!({
+            "seq": self.seq,
+            "job": self.job,
+            "active": self.active,
+            "project_id": self.project_id,
+            "progress": self.progress,
+            "outcome": self.outcome,
+            "error": self.error,
+            "output_path": self.output_path,
+        })
+    }
 }
 
 struct BridgeState {
@@ -1242,12 +1403,7 @@ fn stream_events(req: Request, state: &BridgeState, origin: Option<&str>) -> io:
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if last_export != Some(tracker.seq) && tracker.seq > 0 {
-                let data = serde_json::json!({
-                    "seq": tracker.seq,
-                    "active": tracker.active,
-                    "project_id": tracker.project_id,
-                    "progress": tracker.progress,
-                });
+                let data = tracker.event();
                 let _ = write!(events, "event: export\ndata: {data}\n\n");
                 last_export = Some(tracker.seq);
             }
@@ -1278,6 +1434,7 @@ fn publish_preview_mix(
             && current.trim.end_ms == rendered.trim.end_ms
             && current.trim.cuts == rendered.trim.cuts
             && current.trim.speed == rendered.trim.speed
+            && current.trim.speed_ramps == rendered.trim.speed_ramps
             && serde_json::to_value(&current.audio_mix)
                 .is_ok_and(|mix| mix == previous_mix || mix == rendered_mix)
             && current.preview_audio_path == rendered.preview_audio_path
@@ -1295,6 +1452,34 @@ fn publish_preview_mix(
         }
         current.audio_mix = cfg.clone();
         current.preview_audio_path = Some(preview.to_string_lossy().into_owned());
+        result = save_project_cas(projects, &ReaperProject::Video(current), Some(rev));
+        if !matches!(result, Err(SaveError::Conflict { .. })) {
+            break;
+        }
+    }
+    result.map(|saved| saved.revision())
+}
+
+fn publish_captions(
+    projects: &Path,
+    transcribed: &VideoProject,
+    cues: &[reaper_core::CaptionCue],
+) -> Result<u64, SaveError> {
+    let mut result = Err(SaveError::Conflict {
+        current: transcribed.revision,
+    });
+    for _ in 0..MIX_SAVE_ATTEMPTS {
+        let ReaperProject::Video(mut current) = load_project(projects, &transcribed.id)? else {
+            return Err(SaveError::Conflict { current: 0 });
+        };
+        let rev = current.revision;
+        if current.created_at != transcribed.created_at
+            || current.video_path != transcribed.video_path
+        {
+            return Err(SaveError::Conflict { current: rev });
+        }
+        current.captions = cues.to_vec();
+        current.show_captions = true;
         result = save_project_cas(projects, &ReaperProject::Video(current), Some(rev));
         if !matches!(result, Err(SaveError::Conflict { .. })) {
             break;
@@ -1561,7 +1746,8 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     }
 
     let is_media_get = method == Method::Get && path_str.starts_with("/api/media/");
-    if !is_authorized(&req, &state, is_media_get) {
+    let is_events_get = method == Method::Get && path_str == "/api/events";
+    if !is_authorized(&req, &state, is_media_get || is_events_get) {
         let _ = req.respond(json_response(
             401,
             serde_json::json!({"error": "missing or invalid authentication"}).to_string(),
@@ -1644,7 +1830,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             },
             None => json_response(
                 404,
-                serde_json::json!({"error": "No active wallpaper detected (awww/swww)"}).to_string(),
+                serde_json::json!({"error": "No wallpaper found. Reaper reads the current one from awww or swww."}).to_string(),
                 origin_ref,
             ),
         },
@@ -1654,8 +1840,9 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             match serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_owned))
+                .filter(|p| !p.is_empty())
             {
-                Some(path) => match copy_file_uri_to_clipboard(Path::new(&path)) {
+                Some(path) => match copy_file_uri_to_clipboard(Path::new(&path), &clipboard_roots()) {
                     Ok(()) => json_ok(&serde_json::json!({"ok": true}), origin_ref),
                     Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
                 },
@@ -1667,21 +1854,12 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             }
         }
         (Method::Post, "/api/screenshot/scroll-stitch") => {
-            match serde_json::from_str::<serde_json::Value>(&body) {
-                Ok(v) => {
-                    let paths: Vec<PathBuf> = v
-                        .get("frames")
-                        .and_then(|f| f.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|item| item.as_str().map(PathBuf::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+            match parse_scroll_frames(&body, &scroll_frame_roots()) {
+                Ok(paths) => {
                     let id = new_id("shot");
                     let dest = media_dir().join(format!("{id}.png"));
-                    match stitch_png_files(&paths, &dest) {
-                        Ok((w, h)) => {
+                    let saved = stitch_png_files(&paths, &dest).map_err(|e| (400, e)).and_then(
+                        |(w, h)| {
                             let proj = ScreenshotProject {
                                 id: id.clone(),
                                 revision: 1,
@@ -1697,55 +1875,47 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                 annotations: Vec::new(),
                                 crop: None,
                             };
-                            match save_project_cas(
-                                &projects_dir(),
-                                &ReaperProject::Screenshot(proj),
-                                None,
-                            ) {
-                                Ok(saved) => {
-                                    state.bump_catalog();
-                                    json_ok(&saved, origin_ref)
-                                }
-                                Err(e) => project_save_error(e, origin_ref),
-                            }
+                            save_project_cas(&projects_dir(), &ReaperProject::Screenshot(proj), None)
+                                .map_err(|e| (500, e.to_string()))
+                        },
+                    );
+                    match saved {
+                        Ok(saved) => {
+                            state.bump_catalog();
+                            json_ok(&saved, origin_ref)
                         }
-                        Err(e) => {
+                        Err((status, e)) => {
                             let _ = fs::remove_file(&dest);
-                            json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref)
+                            json_response(status, serde_json::json!({"error": e}).to_string(), origin_ref)
                         }
                     }
                 }
-                Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
             }
         }
         (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/transcribe") => {
             let id = p
                 .trim_start_matches("/api/projects/")
                 .trim_end_matches("/transcribe");
-            match load_project(&projects_dir(), id) {
-                Ok(ReaperProject::Video(mut v)) => match transcribe_video_project(&v) {
-                    Ok(cues) => {
-                        let expected = v.revision;
-                        v.captions = cues.clone();
-                        v.show_captions = !cues.is_empty();
-                        match save_project_cas(
-                            &projects_dir(),
-                            &ReaperProject::Video(v),
-                            Some(expected),
-                        ) {
-                            Ok(saved) => {
-                                state.bump_catalog();
-                                json_ok(
-                                    &serde_json::json!({
-                                        "captions": cues,
-                                        "revision": saved.revision(),
-                                    }),
-                                    origin_ref,
-                                )
-                            }
-                            Err(e) => project_save_error(e, origin_ref),
+            let projects = projects_dir();
+            match load_project(&projects, id) {
+                Ok(ReaperProject::Video(v)) => match transcribe_video_project(&v) {
+                    Ok(cues) if cues.is_empty() => json_response(
+                        422,
+                        serde_json::json!({"error": "No speech was recognized; your captions were left unchanged"})
+                            .to_string(),
+                        origin_ref,
+                    ),
+                    Ok(cues) => match publish_captions(&projects, &v, &cues) {
+                        Ok(revision) => {
+                            state.bump_catalog();
+                            json_ok(
+                                &serde_json::json!({"captions": cues, "revision": revision}),
+                                origin_ref,
+                            )
                         }
-                    }
+                        Err(e) => project_save_error(e, origin_ref),
+                    },
                     Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
                 },
                 Ok(_) => json_response(
@@ -1757,19 +1927,12 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             }
         }
         (Method::Post, "/api/export/cancel") => {
-            let cancelled = {
-                let tracker = state
-                    .export_tracker
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(flag) = &tracker.cancel {
-                    flag.store(true, Ordering::Relaxed);
-                    true
-                } else {
-                    false
-                }
-            };
-            json_ok(&serde_json::json!({"cancelled": cancelled}), origin_ref)
+            let job = state
+                .export_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request_cancel();
+            json_ok(&serde_json::json!({"cancelled": job.is_some(), "job": job}), origin_ref)
         }
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
         (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
@@ -2341,47 +2504,36 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         ));
                         return;
                     }
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    {
-                        let mut tracker = state
-                            .export_tracker
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        tracker.seq = tracker.seq.saturating_add(1);
-                        tracker.active = true;
-                        tracker.project_id = Some(v.id.clone());
-                        tracker.progress = Some(ExportProgress {
-                            frame: 0,
-                            total_frames: 0,
-                            percent: 0.0,
-                            elapsed_ms: 0,
-                            eta_ms: None,
-                            stage: "starting".into(),
-                            bytes: 0,
-                        });
-                        tracker.cancel = Some(Arc::clone(&cancel));
-                    }
+                    let Some((job, cancel)) = state
+                        .export_tracker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .begin(&v.id)
+                    else {
+                        let _ = req.respond(json_response(
+                            409,
+                            serde_json::json!({"error": "Another export is still running; wait for it or cancel it first"})
+                                .to_string(),
+                            origin_ref,
+                        ));
+                        return;
+                    };
                     let export_res =
                         export_video_with_progress(&v, &payload.options, &cancel, |progress| {
-                            let mut tracker = state
+                            state
                                 .export_tracker
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            tracker.seq = tracker.seq.saturating_add(1);
-                            tracker.progress = Some(progress);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .update(job, progress);
                         });
-                    {
-                        let mut tracker = state
-                            .export_tracker
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        tracker.seq = tracker.seq.saturating_add(1);
-                        tracker.active = false;
-                        tracker.cancel = None;
-                    }
+                    state
+                        .export_tracker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .finish(job, &export_res);
                     match export_res {
                         Ok(res) => json_ok(&res, origin_ref),
-                        Err(e) if e == "Export cancelled" => {
+                        Err(e) if e == EXPORT_CANCELLED => {
                             json_response(499, serde_json::json!({"error": e, "cancelled": true}).to_string(), origin_ref)
                         }
                         Err(e) => json_response(500, serde_json::json!({"error": e}).to_string(), origin_ref),
@@ -2938,5 +3090,253 @@ mod tests {
             .is_some_and(|p| p.file_name().is_some_and(|n| n == "shot-2.png")));
         assert!(write_unique_png(&dir, "evil.desktop", b"not-png").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(tag: &str) -> Scratch {
+        let dir = Scratch(std::env::temp_dir().join(new_id(tag)));
+        fs::create_dir_all(&dir.0).unwrap();
+        dir
+    }
+
+    fn progress(frame: u64) -> ExportProgress {
+        ExportProgress {
+            frame,
+            total_frames: 100,
+            percent: frame as f64,
+            elapsed_ms: 10,
+            eta_ms: Some(10),
+            stage: "rendering".into(),
+            bytes: 0,
+        }
+    }
+
+    #[test]
+    fn export_tracker_serializes_jobs_and_ignores_stale_updates() {
+        let mut t = ExportTracker::default();
+        assert_eq!(t.request_cancel(), None);
+        let (job, cancel) = t.begin("a").unwrap();
+        assert!(
+            t.begin("b").is_none(),
+            "a second export must not overlap the first"
+        );
+        assert_eq!(t.event()["active"], true);
+        assert_eq!(t.event()["project_id"], "a");
+
+        t.update(job + 1, progress(90));
+        assert_eq!(t.event()["progress"]["frame"], 0);
+        t.update(job, progress(40));
+        assert_eq!(t.event()["progress"]["frame"], 40);
+
+        assert_eq!(t.request_cancel(), Some(job));
+        assert!(cancel.load(Ordering::Relaxed));
+        let seq = t.seq;
+        t.finish(job, &Err(EXPORT_CANCELLED.into()));
+        assert!(t.seq > seq);
+        let ev = t.event();
+        assert_eq!(ev["active"], false);
+        assert_eq!(ev["outcome"], "cancelled");
+        assert_eq!(t.request_cancel(), None, "cancel after finish is a no-op");
+        t.update(job, progress(99));
+        assert_eq!(t.event()["progress"]["frame"], 40);
+
+        let (next, next_cancel) = t.begin("b").unwrap();
+        assert_ne!(next, job);
+        assert!(!next_cancel.load(Ordering::Relaxed));
+        assert_eq!(t.event()["outcome"], serde_json::Value::Null);
+        t.finish(job, &Err("late failure from the old job".into()));
+        assert_eq!(t.event()["active"], true);
+        t.finish(
+            next,
+            &Ok(reaper_core::ExportResult {
+                output_path: "/out.mp4".into(),
+                size_bytes: 1,
+                preset: ExportPreset::Share,
+            }),
+        );
+        let ev = t.event();
+        assert_eq!(ev["outcome"], "done");
+        assert_eq!(ev["output_path"], "/out.mp4");
+        let (failed, _) = t.begin("c").unwrap();
+        t.finish(failed, &Err("encoder exploded".into()));
+        assert_eq!(t.event()["outcome"], "failed");
+        assert_eq!(t.event()["error"], "encoder exploded");
+        assert_eq!(t.event()["output_path"], serde_json::Value::Null);
+    }
+
+    fn serve_one(state: &Arc<BridgeState>, server: &Server, raw: &str) -> String {
+        use std::net::TcpStream;
+        let addr = server.server_addr().to_ip().unwrap();
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(tcp, "{}", raw.replace("{addr}", &addr.to_string())).unwrap();
+        let req = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        handle_request(req, Arc::clone(state));
+        let mut reply = String::new();
+        let _ = tcp.read_to_string(&mut reply);
+        reply
+    }
+
+    #[test]
+    fn export_cancel_endpoint_signals_only_a_running_export() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let state = Arc::new(test_state(server.server_addr().to_ip().unwrap().port()));
+        let cancel = "POST /api/export/cancel HTTP/1.1\r\nHost: {addr}\r\nX-Reaper-Token: test-token\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let idle = serve_one(&state, &server, cancel);
+        assert!(idle.starts_with("HTTP/1.1 200"), "{idle}");
+        assert!(idle.contains(r#""cancelled":false"#));
+
+        let (job, flag) = state
+            .export_tracker
+            .lock()
+            .unwrap()
+            .begin("fixture")
+            .unwrap();
+        let running = serve_one(&state, &server, cancel);
+        assert!(running.contains(r#""cancelled":true"#), "{running}");
+        assert!(running.contains(&format!(r#""job":{job}"#)));
+        assert!(flag.load(Ordering::Relaxed));
+
+        let unauthenticated = serve_one(
+            &state,
+            &server,
+            "POST /api/export/cancel HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(unauthenticated.starts_with("HTTP/1.1 401"));
+        assert_eq!(
+            request_lane(&Method::Post, "/api/export/cancel"),
+            RequestLane::Control,
+            "cancel must never queue behind the export it stops"
+        );
+        assert_eq!(
+            request_lane(&Method::Post, "/api/screenshot/scroll-stitch"),
+            RequestLane::Heavy
+        );
+    }
+
+    #[test]
+    fn clipboard_copy_file_is_confined_to_reaper_folders() {
+        let base = scratch("reaper-clip-test");
+        let exports = base.0.join("exports");
+        let outside = base.0.join("outside");
+        fs::create_dir_all(&exports).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.mp4");
+        fs::write(&secret, b"x").unwrap();
+        let link = exports.join("link.mp4");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let roots = vec![exports.clone()];
+        for bad in [
+            secret.clone(),
+            link,
+            exports.join("../outside/secret.mp4"),
+            exports.clone(),
+            PathBuf::from("relative.mp4"),
+            PathBuf::from("/etc/passwd"),
+        ] {
+            assert!(
+                copy_file_uri_to_clipboard(&bad, &roots).is_err(),
+                "{} must be refused before wl-copy runs",
+                bad.display()
+            );
+        }
+        assert_eq!(
+            file_uri(Path::new("/home/me/My Clip #1 (ü).mp4")),
+            "file:///home/me/My%20Clip%20%231%20%28%C3%BC%29.mp4"
+        );
+    }
+
+    #[test]
+    fn scroll_stitch_frames_are_confined_capped_and_typed() {
+        let base = scratch("reaper-scroll-test");
+        let root = base.0.join("frames");
+        let outside = base.0.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let a = root.join("frame-01.png");
+        let b = root.join("frame-02.png");
+        fs::write(&a, b"png").unwrap();
+        fs::write(&b, b"png").unwrap();
+        let secret = outside.join("secret.png");
+        fs::write(&secret, b"png").unwrap();
+        let link = root.join("frame-03.png");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let fifo_like = root.join("notes.txt");
+        fs::write(&fifo_like, b"text").unwrap();
+        let roots = vec![root.clone()];
+        let body = |paths: &[&Path]| {
+            serde_json::json!({ "frames": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>() })
+                .to_string()
+        };
+
+        assert_eq!(
+            parse_scroll_frames(&body(&[&a, &b]), &roots).unwrap(),
+            vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()]
+        );
+        for bad in [
+            body(&[&a, &secret]),
+            body(&[&a, &link]),
+            body(&[&a, &root.join("../outside/secret.png")]),
+            body(&[&a, &fifo_like]),
+            body(&[&a, Path::new("/etc/passwd")]),
+            body(&[&a]),
+            r#"{"frames": "frame-01.png"}"#.to_string(),
+            r#"{"frames": ["/tmp/a.png", 7]}"#.to_string(),
+            r#"{}"#.to_string(),
+            "not json".to_string(),
+        ] {
+            assert!(
+                parse_scroll_frames(&bad, &roots).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        let many: Vec<&Path> =
+            std::iter::repeat_n(a.as_path(), reaper_core::scroll::MAX_SCROLL_FRAMES + 1).collect();
+        assert!(parse_scroll_frames(&body(&many), &roots).is_err_and(|e| e.contains("at most")));
+    }
+
+    #[test]
+    fn backdrop_import_reuses_one_copy_and_refuses_non_images() {
+        let base = scratch("reaper-backdrop-test");
+        let media = base.0.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let wall = base.0.join("wall.JPG");
+        fs::write(&wall, b"jpeg-bytes").unwrap();
+        let first = import_backdrop_image_to(&media, &wall).unwrap();
+        let second = import_backdrop_image_to(&media, &wall).unwrap();
+        assert_eq!(first, second);
+        assert!(first.extension().is_some_and(|e| e == "jpg"));
+        assert_eq!(fs::read(&first).unwrap(), b"jpeg-bytes");
+        assert_eq!(
+            fs::read_dir(&media).unwrap().count(),
+            1,
+            "no .part files left behind"
+        );
+        let script = base.0.join("evil.sh");
+        fs::write(&script, b"#!/bin/sh").unwrap();
+        assert!(import_backdrop_image_to(&media, &script).is_err());
+        assert!(import_backdrop_image_to(&media, &base.0.join("missing.png")).is_err());
+
+        assert_eq!(
+            wallpaper_from_query(&format!(
+                "eDP-1: 1920x1080, scale: 1, currently displaying: image: {}\n",
+                wall.display()
+            )),
+            Some(wall.clone())
+        );
+        assert_eq!(
+            wallpaper_from_query("DP-1: currently displaying: color: 000000"),
+            None
+        );
+        assert_eq!(wallpaper_from_query("DP-1: image: relative.png"), None);
     }
 }

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 
+pub const EXPORT_CANCELLED: &str = "Export cancelled";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportPreset {
@@ -787,7 +789,7 @@ where
         return Err("source video file does not exist on disk".into());
     }
     if cancel.load(Ordering::Relaxed) {
-        return Err("Export cancelled".into());
+        return Err(EXPORT_CANCELLED.into());
     }
     let size_limit = opts.max_size_mb.map(export_size_limit_bytes).transpose()?;
     let dir = exports_dir();
@@ -815,7 +817,7 @@ where
         let proj_tmp =
             std::env::temp_dir().join(format!("reaper-job-{}.json", Uuid::new_v4().simple()));
         if let Ok(json) = serde_json::to_string(project) {
-            if fs::write(&proj_tmp, json).is_ok() {
+            if write_private_file(&proj_tmp, json.as_bytes()).is_ok() {
                 let preset_name = match opts.preset {
                     ExportPreset::Share => "share",
                     ExportPreset::Showcase => "showcase",
@@ -883,7 +885,7 @@ where
                 let _ = fs::remove_file(&proj_tmp);
                 if cancel.load(Ordering::Relaxed) {
                     let _ = fs::remove_file(&tmp_path);
-                    return Err("Export cancelled".into());
+                    return Err(EXPORT_CANCELLED.into());
                 }
                 match status {
                     Ok(st) if st.success() && tmp_path.exists() => {
@@ -960,10 +962,11 @@ where
         false,
     )?;
 
-    let mut out = Command::new("ffmpeg")
-        .args(&args)
-        .output()
-        .map_err(|e| format!("ffmpeg failed: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EXPORT_CANCELLED.into());
+    }
+    let mut out = run_cancellable(Command::new("ffmpeg").args(&args), cancel)
+        .map_err(|e| cancelled_or(e, &tmp_path, "ffmpeg failed"))?;
 
     if !out.status.success() && opts.preset != ExportPreset::Gif {
         let _ = fs::remove_file(&tmp_path);
@@ -976,10 +979,8 @@ where
             mixed_audio.as_deref(),
             true,
         )?;
-        out = Command::new("ffmpeg")
-            .args(&sw_args)
-            .output()
-            .map_err(|e| format!("ffmpeg fallback failed: {e}"))?;
+        out = run_cancellable(Command::new("ffmpeg").args(&sw_args), cancel)
+            .map_err(|e| cancelled_or(e, &tmp_path, "ffmpeg fallback failed"))?;
     }
 
     if !out.status.success() {
@@ -999,6 +1000,74 @@ where
         size_bytes: size,
         preset: opts.preset,
     })
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(bytes)
+}
+
+fn run_cancellable(
+    cmd: &mut Command,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = reader.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr,
+                });
+            }
+            Ok(None) if cancel.load(Ordering::Relaxed) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(EXPORT_CANCELLED.into());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
+fn cancelled_or(err: String, tmp_path: &Path, context: &str) -> String {
+    let _ = fs::remove_file(tmp_path);
+    if err == EXPORT_CANCELLED {
+        err
+    } else {
+        format!("{context}: {err}")
+    }
 }
 
 fn publish_video_export(

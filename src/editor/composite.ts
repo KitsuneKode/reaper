@@ -6,6 +6,7 @@ import {
   anchoredBubbleRect,
   type BubbleRect,
   computeWebcamBubbleScale,
+  cursorStyleAt,
   evaluateCamera,
   gradientVector,
   transitionOpacityAt,
@@ -199,6 +200,14 @@ function getHalftoneTile(): HTMLCanvasElement | null {
 }
 
 const backdropImages = new Map<string, { img: HTMLImageElement; ready: boolean }>();
+const backdropListeners = new Set<() => void>();
+
+export function onBackdropImageReady(listener: () => void): () => void {
+  backdropListeners.add(listener);
+  return () => {
+    backdropListeners.delete(listener);
+  };
+}
 
 function getBackdropImage(path: string | null | undefined): HTMLImageElement | null {
   if (!path || typeof Image === "undefined") return null;
@@ -208,11 +217,13 @@ function getBackdropImage(path: string | null | undefined): HTMLImageElement | n
   if (!entry) {
     const img = new Image();
     img.crossOrigin = "anonymous";
-    entry = { img, ready: false };
+    const created = { img, ready: false };
+    entry = created;
     img.addEventListener(
       "load",
       () => {
-        if (entry) entry.ready = true;
+        created.ready = true;
+        for (const listener of backdropListeners) listener();
       },
       { once: true },
     );
@@ -589,7 +600,7 @@ export function drawVideoComposite(
         cx,
         cy,
         unit * 1.45 * project.cursor_scale * cam.cursorClickScale,
-        project.cursor_style ?? "default",
+        cursorStyleAt(tMs, samples, project.cursor_style),
       );
       ctx.restore();
     }
@@ -671,7 +682,7 @@ export function drawVideoComposite(
     const th = fs * 2;
     const kx = fx + (W - tw) / 2;
     const ky = fy + H - th - 36 * unit;
-    hudBottomPad = th + 14 * unit;
+    hudBottomPad = th + 10 * unit;
     ctx.fillStyle = "rgba(12,12,14,0.88)";
     ctx.beginPath();
     ctx.roundRect(kx, ky, tw, th, th / 2);
@@ -690,46 +701,85 @@ export function drawVideoComposite(
     const cap = activeCaptionAt(tMs, project.captions);
     if (cap && cap.alpha > 0.005) {
       const unit = H / 1080;
-      const fs = Math.round(28 * unit);
+      const fs = Math.max(1, Math.round(28 * unit));
       ctx.save();
       ctx.globalAlpha = alpha * cap.alpha;
-      ctx.font = `600 ${fs}px "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif`;
+      ctx.font = `650 ${fs}px "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif`;
       const words = cap.cue.words?.length
         ? cap.cue.words.map((w) => w.word)
         : cap.cue.text.split(/\s+/).filter(Boolean);
-      const spaceW = ctx.measureText(" ").width;
-      const widths = words.map((w) => ctx.measureText(w).width);
-      const textW = widths.reduce((acc, w) => acc + w, 0) + Math.max(0, words.length - 1) * spaceW;
       const padX = fs * 1.1;
-      const boxW = Math.min(W * 0.9, textW + padX * 2);
-      const boxH = fs * 2.15;
+      const maxBoxW = Math.max(64, Math.min(outW, Math.round(W * 0.88)));
+      const limit = Math.max(fs, maxBoxW - padX * 2);
+      const laid = layCaptionWords(ctx, words, limit);
+      const textW = laid.at(-1)?.x1 ?? 0;
+      const boxW = Math.min(maxBoxW, Math.ceil(textW + padX * 2));
+      const boxH = Math.ceil(fs * 2.15);
       const bx = fx + (W - boxW) / 2;
       const by = fy + H - boxH - 40 * unit - hudBottomPad;
       ctx.fillStyle = "rgba(10,11,15,0.86)";
       ctx.beginPath();
-      ctx.roundRect(bx, by, boxW, boxH, fs * 0.62);
+      ctx.roundRect(bx, by, boxW, boxH, Math.min(fs * 0.62, boxH / 2));
       ctx.fill();
       ctx.strokeStyle = "rgba(255,255,255,0.16)";
       ctx.lineWidth = Math.max(1, unit);
       ctx.stroke();
-      let wx = bx + (boxW - textW) / 2;
+      const left = bx + (boxW - textW) / 2;
       const midY = by + boxH / 2 + 1;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      for (let i = 0; i < words.length; i++) {
-        const w = words[i] ?? "";
-        const ww = widths[i] ?? 0;
-        if (i === cap.activeWord) {
+      for (const word of laid) {
+        const active = word.index === cap.activeWord;
+        if (active) {
           ctx.fillStyle = "rgba(10,132,255,0.92)";
           ctx.beginPath();
-          ctx.roundRect(wx - fs * 0.24, by + boxH * 0.16, ww + fs * 0.48, boxH * 0.68, fs * 0.32);
+          ctx.roundRect(
+            left + word.x0 - fs * 0.26,
+            by + boxH / 2 - fs * 0.72,
+            word.x1 - word.x0 + fs * 0.52,
+            fs * 1.44,
+            fs * 0.34,
+          );
           ctx.fill();
         }
-        ctx.fillStyle = i === cap.activeWord ? "#FFFFFF" : "#ECEEF4";
-        ctx.fillText(w, wx, midY);
-        wx += ww + spaceW;
+        ctx.fillStyle = active ? "#FFFFFF" : "#ECEEF4";
+        ctx.fillText(word.text, left + word.x0, midY);
       }
       ctx.restore();
     }
   }
+}
+
+interface LaidCaptionWord {
+  index: number;
+  text: string;
+  x0: number;
+  x1: number;
+}
+
+function layCaptionWords(ctx: Ctx2D, words: readonly string[], limit: number): LaidCaptionWord[] {
+  const spaceW = ctx.measureText(" ").width;
+  const laid: LaidCaptionWord[] = [];
+  let x = 0;
+  for (let index = 0; index < words.length; index++) {
+    const start = index > 0 ? x + spaceW : x;
+    const word = words[index] ?? "";
+    let text = word;
+    let end = start + ctx.measureText(word).width;
+    if (end > limit && laid.length > 0) {
+      const chars = [...word];
+      text = "";
+      end = start;
+      for (const ch of chars) {
+        const next = start + ctx.measureText(text + ch).width;
+        if (next > limit) break;
+        text += ch;
+        end = next;
+      }
+    }
+    if (text) laid.push({ index, text, x0: start, x1: end });
+    x = end;
+    if (x >= limit) break;
+  }
+  return laid;
 }

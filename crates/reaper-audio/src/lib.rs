@@ -355,6 +355,48 @@ fn atempo_filter(mut speed: f64) -> Result<Option<String>> {
     Ok(Some(stages.join(",")))
 }
 
+fn variable_speed_graph(edl: &EditDecisionList) -> Result<Option<String>> {
+    if !edl.has_variable_speed() {
+        return Ok(None);
+    }
+    let per_ms = f64::from(SAMPLE_RATE) / 1000.0;
+    let mut fc = Vec::new();
+    let mut labels = String::new();
+    let mut src_offset_ms = 0u64;
+    let mut out_ms = 0.0f64;
+    for (i, &(a, b, seg_speed)) in edl.effective_timed_segments().iter().enumerate() {
+        let len_ms = b.saturating_sub(a);
+        if len_ms == 0 {
+            continue;
+        }
+        let in_start = (src_offset_ms as f64 * per_ms).round() as u64;
+        src_offset_ms += len_ms;
+        let in_end = (src_offset_ms as f64 * per_ms).round() as u64;
+        let out_start = (out_ms * per_ms).round() as u64;
+        out_ms += len_ms as f64 / seg_speed;
+        let out_samples = ((out_ms * per_ms).round() as u64).saturating_sub(out_start);
+        if out_samples == 0 {
+            continue;
+        }
+        let tempo_clause = atempo_filter(seg_speed)?
+            .map(|t| format!(",{t}"))
+            .unwrap_or_default();
+        fc.push(format!(
+            "[0:a]atrim=start_sample={in_start}:end_sample={in_end},asetpts=PTS-STARTPTS{tempo_clause},apad,atrim=end_sample={out_samples}[s{i}]"
+        ));
+        labels.push_str(&format!("[s{i}]"));
+    }
+    if fc.is_empty() {
+        return Ok(None);
+    }
+    let duration = edl.output_duration_ms as f64 / 1000.0;
+    fc.push(format!(
+        "{labels}concat=n={}:v=0:a=1,apad,atrim=duration={duration:.3}[aout]",
+        fc.len()
+    ));
+    Ok(Some(fc.join(";")))
+}
+
 fn write_pcm_f32le(mut writer: impl Write, samples: &[f32]) -> std::io::Result<()> {
     const CHUNK_BYTES: usize = 64 * 1024;
     let mut bytes = [0u8; CHUNK_BYTES];
@@ -394,36 +436,8 @@ fn encode_opus_from_f32(
         "pipe:0",
     ]);
     let duration = edl.output_duration_ms as f64 / 1000.0;
-    if edl.has_variable_speed() {
-        let timed = edl.effective_timed_segments();
-        let mut fc = Vec::new();
-        let mut labels = String::new();
-        let mut offset_ms = 0u64;
-        for (i, &(a, b, seg_speed)) in timed.iter().enumerate() {
-            let len_ms = b.saturating_sub(a);
-            if len_ms == 0 {
-                continue;
-            }
-            let s0 = offset_ms as f64 / 1000.0;
-            let s1 = (offset_ms + len_ms) as f64 / 1000.0;
-            offset_ms += len_ms;
-            let tempo = atempo_filter(seg_speed)?;
-            let tempo_clause = tempo
-                .as_deref()
-                .map(|t| format!(",{t}"))
-                .unwrap_or_default();
-            fc.push(format!(
-                "[0:a]atrim=start={s0:.6}:end={s1:.6},asetpts=PTS-STARTPTS{tempo_clause}[s{i}]"
-            ));
-            labels.push_str(&format!("[s{i}]"));
-        }
-        let seg_count = fc.len();
-        if seg_count > 0 {
-            fc.push(format!(
-                "{labels}concat=n={seg_count}:v=0:a=1,apad,atrim=duration={duration:.3}[aout]"
-            ));
-            cmd.args(["-filter_complex", &fc.join(";"), "-map", "[aout]"]);
-        }
+    if let Some(graph) = variable_speed_graph(edl)? {
+        cmd.args(["-filter_complex", &graph, "-map", "[aout]"]);
     } else if let Some(tempo) = atempo_filter(edl.speed)? {
         // atempo can leave a partial window at the end. Keep the EDL's output boundary.
         let filter = format!("{tempo},apad,atrim=duration={duration:.3}");
@@ -763,6 +777,62 @@ mod tests {
                 "speed {speed}: {frequency} Hz"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn speed_ramp_graph_lands_every_join_on_the_output_clock() -> Result<()> {
+        let ramps: Vec<SpeedRamp> = (0..12)
+            .map(|i| SpeedRamp {
+                id: format!("r{i}"),
+                start_ms: 400 + i * 700,
+                end_ms: 400 + i * 700 + 333,
+                speed: [2.0, 4.0, 0.5, 3.0][i as usize % 4],
+            })
+            .collect();
+        let cuts = [[1_234, 1_500], [5_000, 5_777]];
+        let edl = EditDecisionList::build_with_ramps(0, 9_999, &cuts, 1.0, &ramps);
+        assert!(edl.has_variable_speed());
+        let graph = variable_speed_graph(&edl)?.context("ramps must build a graph")?;
+        assert!(
+            graph.contains("atempo=2,atempo=2"),
+            "4x needs two stages: {graph}"
+        );
+        let kept_ms: u64 = edl.segments_ms.iter().map(|(a, b)| b - a).sum();
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "sine=frequency=440:sample_rate=48000,atrim=end_sample={}",
+                kept_ms * 48
+            ))
+            .args(["-filter_complex", &graph, "-map", "[aout]"])
+            .args(["-ac", "1", "-f", "f32le", "pipe:1"])
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "ffmpeg ramp graph failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let samples = out.stdout.len() / 4;
+        let exact: f64 = edl
+            .timed_segments
+            .iter()
+            .map(|&(a, b, s)| (b - a) as f64 / s)
+            .sum::<f64>()
+            * 48.0;
+        let branch_samples: u64 = graph
+            .split(";[0:a]")
+            .filter_map(|branch| branch.rsplit("atrim=end_sample=").next())
+            .filter_map(|tail| tail.split('[').next()?.parse::<u64>().ok())
+            .sum();
+        assert_eq!(branch_samples, exact.round() as u64);
+        assert_eq!(samples as u64, edl.output_duration_ms * 48);
+        assert_eq!(
+            variable_speed_graph(&EditDecisionList::build(0, 2000, &[], 2.0))?,
+            None,
+            "a constant speed keeps the single -af atempo chain"
+        );
         Ok(())
     }
 
