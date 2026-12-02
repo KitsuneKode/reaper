@@ -5,11 +5,12 @@ import {
   exportVideoRemote,
   revealInFiles,
 } from "../lib/bridge";
+import { DEFAULT_EXPORT_PRESET, exportOptionsFor } from "../editor/video/constants";
 import { errorText } from "../lib/dom";
 import { exportSummary, isAbsolutePath } from "../lib/files";
 import { readRawPref, writeRawPref } from "../lib/prefs";
 import { isSampleProject } from "../lib/presets";
-import type { ReaperProject } from "../lib/types";
+import type { ExportPreset, ReaperProject } from "../lib/types";
 import type { StudioLibrary } from "./useStudioLibrary";
 import type { ShowToast } from "./useToast";
 
@@ -112,7 +113,7 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
     [showToast],
   );
 
-  const exportProject = async (id: string) => {
+  const exportProject = async (id: string, preset: ExportPreset = DEFAULT_EXPORT_PRESET) => {
     const p = projects.find((item) => item.id === id);
     if (p?.kind !== "video") return;
     if (isSampleProject(p)) {
@@ -122,7 +123,7 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
     showToast(`Exporting “${p.title || "Untitled"}”…`, { ms: 60_000 });
     try {
       const rev = await flushSave(id);
-      const res = await exportVideoRemote(id, { preset: "sharp", fps: p.fps }, rev);
+      const res = await exportVideoRemote(id, exportOptionsFor(preset, p.fps), rev);
       rememberExport(res.output_path);
       const action = capabilities.bridge_connected
         ? { label: "Show in Files", run: () => revealExport(res.output_path) }

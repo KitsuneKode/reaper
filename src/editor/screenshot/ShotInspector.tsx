@@ -1,6 +1,10 @@
 import { Trash2 } from "lucide-react";
 import { RulerCropper } from "../../components/RulerCropper";
-import { Section, Segmented, Slider, SwitchRow } from "../../components/ui";
+import { Button } from "@/components/ui/button";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { cn } from "@/lib/utils";
+import { Section, SegmentedControl, SliderField, SwitchRow } from "../../components/fields";
+import { Hint } from "../../components/hint";
 import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../lib/presets";
 import type { AnnotationItem, FrameStyle, ScreenshotProject } from "../../lib/types";
 import { type RedactStyle, redactStyleOf } from "../annotations";
@@ -38,51 +42,47 @@ function MarksSection({
     <Section
       title="Marks"
       aside={
-        <button
-          type="button"
-          className={`btn btn-danger btn-icon btn-sm pressable ${selected ? "" : "invisible pointer-events-none"}`}
-          tabIndex={selected ? 0 : -1}
-          aria-hidden={!selected}
-          aria-label="Delete mark"
-          title="Delete  ⌫"
-          onClick={onDeleteSelected}
-        >
-          <Trash2 strokeWidth={1.75} />
-        </button>
+        <Hint label="Delete mark" keys={["⌫"]}>
+          <Button
+            variant="destructive"
+            size="icon-sm"
+            className={cn(!selected && "invisible pointer-events-none")}
+            tabIndex={selected ? 0 : -1}
+            aria-hidden={!selected}
+            aria-label="Delete mark"
+            onClick={onDeleteSelected}
+          >
+            <Trash2 strokeWidth={1.75} />
+          </Button>
+        </Hint>
       }
     >
       <div className="row">
         <span>Color</span>
         <div className="flex items-center gap-2" role="radiogroup" aria-label="Color">
           {COLORS.map((c) => (
-            <button
-              key={c.value}
-              type="button"
-              role="radio"
-              aria-checked={activeColor === c.value}
-              aria-label={c.label}
-              title={c.label}
-              className="dot-swatch"
-              style={{
-                background: c.value,
-                width: 16,
-                height: 16,
-                boxShadow:
-                  activeColor === c.value ? undefined : "0 0 0 1px var(--line-strong) inset",
-              }}
-              onClick={() => {
-                style.setColor(c.value);
-                if (selected && selected.kind !== "blur") onPatchSelected({ color: c.value });
-              }}
-            />
+            <Hint key={c.value} label={c.label}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeColor === c.value}
+                aria-label={c.label}
+                className="dot-swatch size-4"
+                style={{ background: c.value }}
+                onClick={() => {
+                  style.setColor(c.value);
+                  if (selected && selected.kind !== "blur") onPatchSelected({ color: c.value });
+                }}
+              />
+            </Hint>
           ))}
         </div>
       </div>
       <div className="row">
         <span>Stroke</span>
-        <Segmented
+        <SegmentedControl
           label="Stroke"
-          size="sm"
+          size="xs"
           value={activeStroke}
           onChange={(v) => {
             style.setStrokeWidth(v);
@@ -93,9 +93,9 @@ function MarksSection({
       </div>
       <div className="row">
         <span>Redact</span>
-        <Segmented<RedactStyle>
+        <SegmentedControl<RedactStyle>
           label="Redaction"
-          size="sm"
+          size="xs"
           value={redactValue}
           onChange={(v) => {
             style.setRedactStyle(v);
@@ -118,19 +118,19 @@ function AppearanceSection({
     <Section title="Appearance">
       <div className="grid grid-cols-4 gap-2" role="radiogroup" aria-label="Background">
         {BACKDROP_PRESETS.map((b) => (
-          <button
-            key={b.preset_id}
-            type="button"
-            role="radio"
-            aria-checked={project.backdrop.preset_id === b.preset_id}
-            aria-label={b.label}
-            title={b.label}
-            className="swatch"
-            style={{ background: backdropCss(b) }}
-            onClick={() =>
-              onChange({ ...project, backdrop: backdropOf(b, project.backdrop.halftone) })
-            }
-          />
+          <Hint key={b.preset_id} label={b.label}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={project.backdrop.preset_id === b.preset_id}
+              aria-label={b.label}
+              className="swatch"
+              style={{ background: backdropCss(b) }}
+              onClick={() =>
+                onChange({ ...project, backdrop: backdropOf(b, project.backdrop.halftone) })
+              }
+            />
+          </Hint>
         ))}
       </div>
       <SwitchRow
@@ -138,7 +138,7 @@ function AppearanceSection({
         checked={Boolean(project.backdrop.halftone)}
         onChange={(v) => onChange({ ...project, backdrop: { ...project.backdrop, halftone: v } })}
       />
-      <Slider
+      <SliderField
         label="Padding"
         min={0}
         max={240}
@@ -147,7 +147,7 @@ function AppearanceSection({
         onChange={(v) => updateFrame({ padding: v })}
         format={(v) => `${v}px`}
       />
-      <Slider
+      <SliderField
         label="Corners"
         min={0}
         max={48}
@@ -155,7 +155,7 @@ function AppearanceSection({
         onChange={(v) => updateFrame({ radius: v })}
         format={(v) => `${v}px`}
       />
-      <Slider
+      <SliderField
         label="Shadow"
         min={0}
         max={1}
@@ -175,13 +175,11 @@ function ShortcutsSection() {
         {SHOT_SHORTCUTS.map(([label, keys]) => (
           <li key={label} className="row">
             <span>{label}</span>
-            <span className="flex flex-wrap justify-end gap-1">
+            <KbdGroup className="flex-wrap justify-end">
               {keys.map((k) => (
-                <kbd key={k} className="kbd">
-                  {k}
-                </kbd>
+                <Kbd key={k}>{k}</Kbd>
               ))}
-            </span>
+            </KbdGroup>
           </li>
         ))}
       </ul>
@@ -200,7 +198,7 @@ export function ShotInspector({
   const crop = project.crop;
   return (
     <aside
-      className="card scroll-y flex min-h-0 w-full flex-1 flex-col lg:w-[280px] lg:flex-none lg:shrink-0"
+      className="card scroll-y flex min-h-0 w-full flex-1 flex-col lg:w-70 lg:flex-none lg:shrink-0"
       aria-label="Inspector"
     >
       <MarksSection

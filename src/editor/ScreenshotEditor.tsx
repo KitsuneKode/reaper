@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useEditorNote } from "../hooks/useEditorNote";
 import { mediaUrl } from "../lib/bridge";
 import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../lib/types";
 import { type RedactStyle, shotGeometry, shotUnit } from "./annotations";
@@ -42,7 +43,8 @@ export function ScreenshotEditor({
   const dims: ShotDims = { W, H, pad, outW, outH, u: shotUnit(W, H) };
   const img = useShotImage(mediaUrl(project.image_path));
   const history = useShotHistory(projectRef, onChange);
-  const output = useShotExport({ projectRef, img, onChange, onBack });
+  const notify = useEditorNote(canReveal);
+  const output = useShotExport({ projectRef, img, onChange, onBack, notify });
   const drawing = useShotDrawing({
     tool,
     color,
@@ -92,7 +94,7 @@ export function ScreenshotEditor({
   });
 
   return (
-    <div className="shell flex h-full w-full flex-col gap-[var(--p-shell)] overflow-hidden">
+    <div className="shell flex h-full w-full flex-col gap-2.5 overflow-hidden">
       <ShotHeader
         project={project}
         width={W}
@@ -109,10 +111,10 @@ export function ScreenshotEditor({
       />
 
       <div className="flex shrink-0 justify-center md:hidden">
-        <ShotToolbar tool={tool} onToolChange={setTool} layoutKey="shot-tool-mobile" />
+        <ShotToolbar tool={tool} onToolChange={setTool} />
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-[var(--p-shell)] lg:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col gap-2.5 lg:flex-row">
         <ShotCanvas
           project={project}
           img={img}

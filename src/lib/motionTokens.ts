@@ -4,3 +4,23 @@ export const SPRING_SNAPPY = {
   damping: 40,
   mass: 0.8,
 } as const;
+
+export const SPRING_SMOOTH = {
+  type: "spring",
+  stiffness: 380,
+  damping: 38,
+  mass: 1,
+} as const;
+
+export const SPRING_GENTLE = {
+  type: "spring",
+  stiffness: 220,
+  damping: 30,
+  mass: 1,
+} as const;
+
+export const DURATION_S = {
+  fast: 0.12,
+  base: 0.18,
+  slow: 0.28,
+} as const;

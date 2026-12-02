@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
+import { cn } from "@/lib/utils";
 import type { VideoProject } from "../../../lib/types";
+import type { SocialPreset } from "../constants";
 import type { VideoView } from "../view";
 import type { LiveCamera } from "../useLiveCamera";
 import type { VideoEdits } from "../useVideoEdits";
@@ -16,6 +18,8 @@ export interface InspectorContext {
   camera: LiveCamera;
   tasks: VideoTasks;
   frames: string[];
+  social: SocialPreset | null;
+  onSocialPreset: (preset: SocialPreset) => void;
 }
 
 export function InspectorGroup({
@@ -31,7 +35,7 @@ export function InspectorGroup({
 }) {
   return (
     <section
-      className={`insp-group ${disabled ? "is-off" : ""}`}
+      className={cn("insp-group", disabled && "is-off")}
       aria-label={title}
       data-disabled={disabled ? "true" : undefined}
     >
@@ -45,5 +49,5 @@ export function InspectorGroup({
 }
 
 export function InspNum({ children, strong }: { children: ReactNode; strong?: boolean }) {
-  return <span className={`insp-num ${strong ? "ink-1" : ""}`}>{children}</span>;
+  return <span className={cn("insp-num", strong && "ink-1")}>{children}</span>;
 }

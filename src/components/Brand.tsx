@@ -29,7 +29,7 @@ export function Wordmark({ size = 24, version }: { size?: number; version?: stri
     <span className="brand">
       <BrandMark size={size} />
       <span className="brand-word">Reaper</span>
-      {version && <span className="brand-ver">{version}</span>}
+      {version && <span className="mono text-2xs text-ink-3">{version}</span>}
     </span>
   );
 }

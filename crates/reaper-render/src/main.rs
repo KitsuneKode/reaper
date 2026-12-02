@@ -1,14 +1,20 @@
+mod encode;
+
 use anyhow::{bail, ensure, Context, Result};
-use reaper_core::project::{MonitorSwitch, MonitorTrack, ReaperProject, VideoProject};
+use encode::VideoEncoder;
+use reaper_core::project::{
+    resolve_canvas_dims, MonitorSwitch, MonitorTrack, ReaperProject, VideoProject,
+};
 use reaper_render::{
-    active_keystroke, parse_hex_rgb, per_output_frame, BackdropKind, FrameRenderParams,
-    GpuCompositor, RgbaFrame, WebcamFrame,
+    active_keystroke, browser_bar_height, parse_hex_rgb, per_output_frame, BackdropKind,
+    FrameRenderParams, GpuCompositor, RgbaFrame, WebcamFrame, BROWSER_BAR_RATIO,
 };
 use reaper_scene::{
     evaluate_frame, CameraPath, CursorTrack, EditDecisionList, SceneCursorSample, SceneZoom,
 };
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,24 +22,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// A per-job scratch file (process id, clock and sequence in the name), removed however the job ends.
-struct TempFile(PathBuf);
+struct TempFile {
+    path: PathBuf,
+    directory: PathBuf,
+}
 
 impl TempFile {
-    fn unique(stem: &str, ext: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+    fn unique(stem: &str, ext: &str) -> Result<Self> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        Self(
-            std::env::temp_dir().join(format!("{stem}-{}-{nanos}-{seq}.{ext}", std::process::id())),
-        )
+        let directory =
+            std::env::temp_dir().join(format!("{stem}-{}-{nanos}-{seq}", std::process::id(),));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .context("creating private render scratch directory")?;
+        let path = directory.join(format!("{stem}.{ext}"));
+        Ok(Self { path, directory })
     }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(&self.directory);
     }
 }
 
@@ -53,6 +65,88 @@ fn frame_size(width: u32, height: u32, max_height: Option<u32>) -> (u32, u32) {
         h = (max_h / 2) * 2;
     }
     ((w & !1).max(2), (h & !1).max(2))
+}
+
+fn output_geometry(
+    (source_w, source_h): (u32, u32),
+    aspect: &str,
+    pad: u32,
+    browser_bar: bool,
+) -> ((u32, u32), [f32; 2]) {
+    if !matches!(aspect.trim(), "16:9" | "1:1" | "4:5" | "9:16") {
+        let bar = if browser_bar {
+            browser_bar_height(source_w as f32) as u32
+        } else {
+            0
+        };
+        let height = source_h.saturating_add(bar).saturating_add(bar % 2);
+        return (
+            resolve_canvas_dims(source_w, height, Some(aspect), pad),
+            [source_w as f32, source_h as f32],
+        );
+    }
+    let (width, height) = resolve_canvas_dims(source_w, source_h, Some(aspect), pad);
+    let available_w = (width - pad * 2) as f32;
+    let available_h = (height - pad * 2) as f32;
+    let bar = if browser_bar {
+        source_w as f32 * BROWSER_BAR_RATIO
+    } else {
+        0.0
+    };
+    let scale = (available_w / source_w as f32).min(available_h / (source_h as f32 + bar));
+    let even = |n: f32| ((n * scale / 2.0).floor() * 2.0).max(2.0);
+    (
+        (width, height),
+        [even(source_w as f32), even(source_h as f32)],
+    )
+}
+
+fn source_audio_streams(path: &Path) -> Result<usize> {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .context("starting FFprobe to inspect source audio")?;
+    ensure!(
+        probe.status.success(),
+        "could not inspect source audio: {}",
+        String::from_utf8_lossy(&probe.stderr).trim()
+    );
+    Ok(String::from_utf8(probe.stdout)?
+        .lines()
+        .filter(|s| !s.trim().is_empty())
+        .count())
+}
+
+fn has_unmuted_audio(proj: &VideoProject, count: usize) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let cfg = &proj.audio_mix;
+    let music = cfg.music_gain != 0.0 && cfg.music_path.as_ref().is_some_and(|p| !p.is_empty());
+    if proj.audio_tracks.len() != count {
+        return music || cfg.system_gain != 0.0 || cfg.mic_gain != 0.0;
+    }
+    let has_discrete = proj
+        .audio_tracks
+        .iter()
+        .any(|role| role == "mic" || role == "system");
+    music
+        || proj.audio_tracks.iter().any(|role| match role.as_str() {
+            "system" => cfg.system_gain != 0.0,
+            "mix" => !has_discrete && cfg.system_gain != 0.0,
+            "mic" => cfg.mic_gain != 0.0,
+            _ => true,
+        })
 }
 
 /// Output frames for `kept_ms` of source at `source_fps` (rounded once, so cuts never drift).
@@ -104,6 +198,8 @@ impl SegmentDecoder {
                 "-ss",
                 &format!("{:.9}", first_source_ms / 1000.0),
                 "-noaccurate_seek",
+                "-threads:v",
+                "0",
                 "-i",
             ])
             .arg(path)
@@ -117,7 +213,7 @@ impl SegmentDecoder {
                 "-c:v",
                 "pam",
                 "-threads:v",
-                "1",
+                "0",
                 "-pix_fmt",
                 "rgba",
                 "-f",
@@ -309,8 +405,12 @@ fn render_video_gpu(
     let fps = fps.clamp(24, 120);
     let pad = (proj.frame.padding.round().clamp(0.0, 180.0) as u32) & !1;
     let (src_w, src_h) = frame_size(proj.width, proj.height, max_height);
-    let out_w = (src_w + pad * 2) & !1;
-    let out_h = (src_h + pad * 2) & !1;
+    let ((out_w, out_h), content_size) = output_geometry(
+        (src_w, src_h),
+        &proj.frame.aspect,
+        pad,
+        proj.frame.browser_bar,
+    );
 
     let edl = EditDecisionList::build(
         proj.trim.start_ms,
@@ -337,9 +437,16 @@ fn render_video_gpu(
         .collect();
     let camera_path = CameraPath::new(&zooms);
 
-    let samples: Vec<SceneCursorSample> = proj
-        .telemetry
-        .as_ref()
+    let stored_telemetry = match (proj.telemetry.as_ref(), proj.telemetry_path.as_deref()) {
+        (None, Some(path)) => {
+            let data =
+                fs::read(path).with_context(|| format!("reading cursor telemetry {path}"))?;
+            Some(serde_json::from_slice(&data).context("parsing cursor telemetry")?)
+        }
+        _ => None,
+    };
+    let telemetry = proj.telemetry.as_ref().or(stored_telemetry.as_ref());
+    let samples: Vec<SceneCursorSample> = telemetry
         .map(|t| {
             t.samples
                 .iter()
@@ -359,16 +466,21 @@ fn render_video_gpu(
     let total_frames = frames_for(kept_total_ms, source_fps);
     let duration_s = total_frames as f64 / f64::from(fps);
 
-    // Render deterministic studio audio mix first (100% WYSIWYG with preview-mix.opus)
-    let tmp_audio = TempFile::unique("reaper-render-audio", "opus");
-    let has_audio = reaper_audio::render_studio_mix_with_tracks(
-        Path::new(&proj.video_path),
-        &edl,
-        &proj.audio_mix,
-        &proj.audio_tracks,
-        &tmp_audio.0,
-    )
-    .is_ok();
+    let source = Path::new(&proj.video_path);
+    let audio = if preset != "gif" && has_unmuted_audio(proj, source_audio_streams(source)?) {
+        let temp = TempFile::unique("reaper-render-audio", "opus")?;
+        reaper_audio::render_studio_mix_with_tracks(
+            source,
+            &edl,
+            &proj.audio_mix,
+            &proj.audio_tracks,
+            &temp.path,
+        )
+        .context("rendering Studio audio mix")?;
+        Some(temp)
+    } else {
+        None
+    };
 
     let mut comp = GpuCompositor::new(out_w, out_h)?;
     eprintln!(
@@ -379,71 +491,16 @@ fn render_video_gpu(
         comp.adapter_name()
     );
 
-    // Spawn hardware encoder (hevc_nvenc 4:4:4 or h264_nvenc for share) with BT.709 limited tags
-    let (vcodec, pixfmt) = match preset {
-        "share" => ("h264_nvenc", "yuv420p"),
-        "showcase" => ("av1_nvenc", "yuv420p"),
-        _ => ("hevc_nvenc", "yuv444p"),
-    };
-    let mut enc_cmd = Command::new("ffmpeg");
-    enc_cmd.args([
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        &format!("{out_w}x{out_h}"),
-        "-r",
-        &fps.to_string(),
-        "-i",
-        "pipe:0",
-    ]);
-    if has_audio {
-        enc_cmd.arg("-i").arg(&tmp_audio.0);
-    }
-    enc_cmd.args([
-        "-map",
-        "0:v:0",
-        "-c:v",
-        vcodec,
-        "-preset",
-        "p4",
-        "-cq",
-        "18",
-        "-pix_fmt",
-        pixfmt,
-        "-colorspace",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_range",
-        "tv",
-        "-movflags",
-        "+faststart",
-    ]);
-    if has_audio {
-        enc_cmd
-            .args(["-map", "1:a:0", "-af"])
-            .arg(audio_filter(duration_s))
-            .args(["-c:a", "aac", "-b:a", "192k"]);
-    }
-    let mut encoder = enc_cmd
-        .arg(out_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("failed to spawn ffmpeg GPU encoder")?;
-
-    let mut enc_in = encoder
-        .stdin
-        .take()
-        .context("failed to open ffmpeg encoder stdin")?;
+    let audio_length_filter = audio_filter(duration_s);
+    let mut encoder = VideoEncoder::open(
+        preset,
+        (out_w, out_h),
+        fps,
+        out_path,
+        audio
+            .as_ref()
+            .map(|file| (file.path.as_path(), audio_length_filter.as_str())),
+    )?;
 
     // Decode source frames cleanly per kept EDL segment
     let color_a = parse_hex_rgb(&proj.backdrop.color_a);
@@ -459,9 +516,7 @@ fn render_video_gpu(
     } else {
         0.0
     };
-    let keys = proj
-        .telemetry
-        .as_ref()
+    let keys = telemetry
         .filter(|_| proj.show_keystrokes)
         .map(|t| t.keystrokes.as_slice())
         .unwrap_or_default();
@@ -559,9 +614,9 @@ fn render_video_gpu(
                 local_ms(out_frame_idx) / edl.speed,
             );
             let params = FrameRenderParams {
-                out_width: out_w,
-                out_height: out_h,
                 padding: pad as f32,
+                content_size: Some(content_size),
+                browser_bar: proj.frame.browser_bar,
                 radius: proj.frame.radius as f32,
                 shadow: proj.frame.shadow as f32,
                 backdrop_kind,
@@ -637,13 +692,13 @@ fn render_video_gpu(
             } else {
                 (&screen.pixels, screen.width, screen.height)
             };
-            let rendered = comp.render_frame_rgba(frame_pixels, frame_w, frame_h, &params)?;
-            if let Err(err) = enc_in.write_all(&rendered) {
-                drop(enc_in);
-                let st = encoder.wait()?;
-                bail!(
-                    "encoder stopped reading at frame {out_frame_idx} of {total_frames} ({st}): {err}"
-                );
+            comp.submit_frame_rgba(frame_pixels, frame_w, frame_h, &params)?;
+            if out_frame_idx > 0 {
+                let index = out_frame_idx - 1;
+                let sent = comp.read_frame_rgba(encoder.input()?).with_context(|| {
+                    format!("sending frame {index} of {total_frames} to the encoder")
+                })?;
+                ensure!(sent, "missing composited frame {index} of {total_frames}");
             }
             out_frame_idx += 1;
         }
@@ -653,23 +708,22 @@ fn render_video_gpu(
         "rendered {out_frame_idx} frames, expected {total_frames}"
     );
 
-    drop(enc_in);
-    let st = encoder.wait()?;
-    if !st.success() {
-        bail!("GPU export encoder failed ({st})");
-    }
-    Ok(())
+    ensure!(
+        comp.read_frame_rgba(encoder.input()?)?,
+        "missing final composited frame"
+    );
+    encoder.finish(out_path)
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: reaper-render <project.json> <output.mp4> [preset] [fps] [max_height]");
+        eprintln!("Usage: reaper-render <project.json> <output.mp4|output.gif> [preset] [fps] [max_height]");
         std::process::exit(2);
     }
     let proj_path = PathBuf::from(&args[1]);
     let out_path = PathBuf::from(&args[2]);
-    let preset = args.get(3).map(String::as_str).unwrap_or("sharp");
+    let preset = args.get(3).map(String::as_str).unwrap_or("share");
     let fps: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60);
     let max_height: Option<u32> = args.get(5).and_then(|s| s.parse().ok()).filter(|&h| h > 0);
 
@@ -714,14 +768,52 @@ mod tests {
     }
 
     #[test]
-    fn temp_files_are_unique_per_job() {
-        let a = TempFile::unique("reaper-render-audio", "opus");
-        let b = TempFile::unique("reaper-render-audio", "opus");
-        assert_ne!(a.0, b.0);
+    fn fixed_canvas_sizes_fit_the_padded_video_and_chrome() {
+        for (aspect, size) in [
+            ("16:9", (1920, 1080)),
+            ("1:1", (1080, 1080)),
+            ("4:5", (1080, 1350)),
+            ("9:16", (1080, 1920)),
+        ] {
+            for source in [(2560, 1440), (1080, 1920)] {
+                let (canvas, [w, h]) = output_geometry(source, aspect, 48, true);
+                assert_eq!(canvas, size, "{aspect}");
+                assert!(w <= canvas.0 as f32 - 96.0);
+                assert!(h + browser_bar_height(w) <= canvas.1 as f32 - 96.0);
+                assert!((w / h - source.0 as f32 / source.1 as f32).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn source_canvas_adds_padding_and_rounds_browser_chrome_to_even_output() {
+        let source = frame_size(1919, 1081, None);
+        assert_eq!(
+            output_geometry(source, "auto", 36, false),
+            ((1990, 1152), [1918.0, 1080.0])
+        );
+        assert_eq!(
+            output_geometry((1280, 720), "source", 36, true),
+            ((1352, 826), [1280.0, 720.0])
+        );
+    }
+
+    #[test]
+    fn temp_files_are_unique_and_private_per_job() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let a = TempFile::unique("reaper-render-audio", "opus")?;
+        let b = TempFile::unique("reaper-render-audio", "opus")?;
+        assert_ne!(a.path, b.path);
+        assert_eq!(
+            fs::metadata(&a.directory)?.permissions().mode() & 0o777,
+            0o700
+        );
         assert!(a
-            .0
+            .path
             .to_string_lossy()
             .contains(&std::process::id().to_string()));
+        Ok(())
     }
 
     #[test]

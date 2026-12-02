@@ -6,7 +6,6 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PORT="${REAPER_BRIDGE_PORT:-1421}"
 RT_DIR="${XDG_RUNTIME_DIR:-$HOME/.local/share}/reaper"
 TOKEN_FILE="$RT_DIR/bridge.token"
-PILL_PID="$RT_DIR/pill.pid"
 mkdir -p "$RT_DIR"
 chmod 700 "$RT_DIR" 2>/dev/null || true
 
@@ -51,6 +50,9 @@ bridge_bin() {
 
 bridge_healthy() {
     [ -r "$TOKEN_FILE" ] || return 1
+    if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+        return 0
+    fi
     curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/status" \
         -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1
 }
@@ -123,27 +125,14 @@ overlay_bin() {
 toggle_pill() {
     ensure_bridge
     local obin
-    obin=$(overlay_bin || true)
-    if [ -n "$obin" ]; then
-        if [ $# -eq 0 ]; then
-            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" --toggle
-        fi
-        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" "$@"
+    if ! obin=$(overlay_bin); then
+        echo "reaper: native overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
+        return 1
     fi
-    if [ -r "$PILL_PID" ]; then
-        local pid cmdline
-        pid=$(cat "$PILL_PID" 2>/dev/null || true)
-        if [[ $pid =~ ^[0-9]+$ ]] && [ -r "/proc/$pid/cmdline" ]; then
-            cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
-            if [[ "$cmdline" == *reaper-pill* ]]; then
-                kill -TERM "$pid" 2>/dev/null || true
-                rm -f "$PILL_PID"
-                return 0
-            fi
-        fi
-        rm -f "$PILL_PID"
+    if [ $# -eq 0 ]; then
+        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" --toggle
     fi
-    exec "$ROOT/bin/reaper-pill" "$@"
+    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" "$@"
 }
 
 shot_cmd() {
@@ -208,11 +197,15 @@ open_studio() {
         cd "$ROOT"
         exec env VITE_REAPER_TOKEN="$tok" bun run dev
     fi
-    local target_project="" print_url=0
+    local target_project="" print_url=0 force_browser=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --url)
                 print_url=1
+                shift
+                ;;
+            --browser)
+                force_browser=1
                 shift
                 ;;
             --project)
@@ -235,12 +228,26 @@ open_studio() {
         fi
     fi
     if [ "$print_url" -eq 0 ] && command -v hyprctl >/dev/null 2>&1; then
-        if hyprctl clients -j 2>/dev/null | grep -q '"class": *"dev\.kuwai\.reaper"'; then
+        if hyprctl clients -j 2>/dev/null | grep -qE '"class": *"(io\.github\.kitsunekode\.Reaper|dev\.kuwai\.reaper)"'; then
             if [ -n "$target_project" ]; then
                 api_call POST "/api/studio/open" "{\"project_id\":\"${target_project}\"}" >/dev/null 2>&1 || true
             fi
-            hyprctl dispatch focuswindow 'class:^dev\.kuwai\.reaper$' >/dev/null 2>&1 || true
+            hyprctl dispatch focuswindow 'class:^(io\.github\.kitsunekode\.Reaper|dev\.kuwai\.reaper)$' >/dev/null 2>&1 || true
             return 0
+        fi
+    fi
+    if [ "$print_url" -eq 0 ] && [ "$force_browser" -eq 0 ]; then
+        local electron_app=""
+        if electron_app=$(resolve_bin reaper-studio-app 2>/dev/null); then
+            if [ -n "$target_project" ]; then
+                exec "$electron_app" --project "$target_project"
+            fi
+            exec "$electron_app"
+        elif [ -f "$ROOT/electron/main.mjs" ] && command -v electron >/dev/null 2>&1; then
+            if [ -n "$target_project" ]; then
+                exec electron "$ROOT/electron/main.mjs" --project "$target_project"
+            fi
+            exec electron "$ROOT/electron/main.mjs"
         fi
     fi
     local code_json code url profile_dir
@@ -267,7 +274,7 @@ open_studio() {
                 --user-data-dir="$profile_dir" \
                 --disable-extensions \
                 --no-first-run \
-                --class=dev.kuwai.reaper \
+                --class=io.github.kitsunekode.Reaper \
                 --app="$url"
         fi
     done
@@ -448,12 +455,186 @@ install_cmd() {
     echo "  permission = ^/usr/bin/gpu-screen-recorder$, screencopy, allow"
 }
 
+json_escape() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/ }
+    s=${s//$'\r'/}
+    s=${s//$'\t'/ }
+    printf '%s' "$s"
+}
+
+status_cmd() {
+    local mode="json"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) mode="json"; shift ;;
+            --waybar) mode="waybar"; shift ;;
+            *)
+                echo "Usage: reaper-studio status [--json|--waybar]" >&2
+                return 2
+                ;;
+        esac
+    done
+    local marker="$RT_DIR/recording.active"
+    local active=0 proj_id="" started_epoch=0 target="" pid="" elapsed=0
+    if [ -r "$marker" ]; then
+        local line
+        IFS= read -r line < "$marker" || true
+        if [ -n "$line" ]; then
+            IFS=$'\t' read -r proj_id started_epoch target pid <<< "$line"
+            if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+                if [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "gpu-screen-recorder"; then
+                    active=1
+                fi
+            elif [ -n "$proj_id" ]; then
+                active=1
+            fi
+        fi
+    fi
+    if [ "$active" -eq 1 ]; then
+        local now
+        now=$(date +%s)
+        if [[ "$started_epoch" =~ ^[0-9]+$ ]] && [ "$started_epoch" -gt 0 ] && [ "$now" -ge "$started_epoch" ]; then
+            elapsed=$((now - started_epoch))
+        fi
+    fi
+    local mins secs clock esc_target esc_id
+    mins=$((elapsed / 60))
+    secs=$((elapsed % 60))
+    clock=$(printf '%d:%02d' "$mins" "$secs")
+    esc_target=$(json_escape "${target:-the screen}")
+    esc_id=$(json_escape "$proj_id")
+
+    if [ "$mode" = "waybar" ]; then
+        if [ "$active" -eq 1 ]; then
+            printf '{"text":"● %s","tooltip":"Reaper recording %s — click to stop","class":"recording","alt":"recording"}\n' "$clock" "$esc_target"
+        else
+            printf '{"text":"","tooltip":"Reaper idle","class":"idle","alt":"idle"}\n'
+        fi
+        return 0
+    fi
+
+    if [ "$active" -eq 1 ]; then
+        printf '{"version":1,"recording":true,"phase":"recording","project_id":"%s","target":"%s","elapsed_secs":%d,"clock":"%s"}\n' \
+            "$esc_id" "$esc_target" "$elapsed" "$clock"
+    else
+        printf '{"version":1,"recording":false,"phase":"idle","project_id":null,"target":null,"elapsed_secs":0,"clock":"0:00"}\n'
+    fi
+}
+
+setup_cmd() {
+    local profile="auto" dry_run=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            auto|hyprland|omarchy|hyde|kuwai|waybar)
+                profile="$1"
+                shift
+                ;;
+            --dry-run)
+                dry_run=1
+                shift
+                ;;
+            *)
+                echo "Usage: reaper-studio setup [auto|hyprland|omarchy|hyde|kuwai|waybar] [--dry-run]" >&2
+                return 2
+                ;;
+        esac
+    done
+
+    if [ "$profile" = "auto" ]; then
+        if [ -d "${XDG_STATE_HOME:-$HOME/.local/state}/kuwai" ] || command -v kuwai >/dev/null 2>&1; then
+            profile="kuwai"
+        elif [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy" ]; then
+            profile="omarchy"
+        elif [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/hyde" ]; then
+            profile="hyde"
+        else
+            profile="hyprland"
+        fi
+    fi
+
+    local self_bin obin perm_block=""
+    self_bin=$(readlink -f "${BASH_SOURCE[0]}")
+    obin=$(overlay_bin 2>/dev/null || printf '%s' "$SCRIPT_DIR/reaper-overlay")
+    if command -v hyprctl >/dev/null 2>&1; then
+        local perm_state
+        perm_state=$(hyprctl getoption ecosystem:enforce_permissions 2>/dev/null || true)
+        if [[ "$perm_state" == *"bool: true"* || "$perm_state" == *"int: 1"* ]]; then
+            perm_block=$'\n# ── Hyprland Screencopy Permissions (least privilege) ──────────────────────\n'"permission = ^${obin}\$, screencopy, allow"$'\n'"permission = ^/usr/bin/gpu-screen-recorder\$, screencopy, allow"$'\n'
+        fi
+    fi
+
+    echo "Reaper Setup — detected profile: ${profile}"
+    if [ "$profile" = "kuwai" ]; then
+        echo "  Kuwai provides first-party native rules, keybinds, screencopy allowlist, and Dynamic Island recording hook."
+        echo "  No extra ~/.config/hypr/reaper.conf is required under Kuwai."
+        return 0
+    fi
+
+    if [ "$profile" = "waybar" ]; then
+        cat "$ROOT/adapters/waybar/module.jsonc"
+        return 0
+    fi
+
+    local tmpl="$ROOT/adapters/hyprland/reaper.conf.tmpl"
+    if [ ! -r "$tmpl" ]; then
+        tmpl="$ROOT/share/reaper/adapters/hyprland/reaper.conf.tmpl"
+    fi
+    if [ ! -r "$tmpl" ]; then
+        echo "reaper setup: missing template adapters/hyprland/reaper.conf.tmpl" >&2
+        return 1
+    fi
+
+    local rendered hypr_dir out_conf
+    rendered=$(<"$tmpl")
+    rendered="${rendered//'__REAPER_BIN__'/"$self_bin"}"
+    rendered="${rendered//'__REAPER_PERMISSIONS__'/"$perm_block"}"
+    hypr_dir="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
+    out_conf="$hypr_dir/reaper.conf"
+
+    if [ "$dry_run" -eq 1 ]; then
+        echo "  [dry-run] Would write: $out_conf"
+        printf '%s\n' "$rendered"
+        if [ "$profile" = "omarchy" ]; then
+            echo "  [dry-run] Omarchy theme hook available at: $ROOT/adapters/omarchy/theme-hook.sh"
+        fi
+        return 0
+    fi
+
+    if [ -L "$out_conf" ]; then
+        echo "reaper setup: $out_conf is a symlink managed elsewhere; left alone" >&2
+        return 0
+    fi
+    mkdir -p "$hypr_dir"
+    local tmp_conf
+    tmp_conf=$(mktemp "$hypr_dir/.reaper-conf.XXXXXX")
+    printf '%s\n' "$rendered" > "$tmp_conf"
+    chmod 644 "$tmp_conf"
+    mv -f "$tmp_conf" "$out_conf"
+    echo "  Wrote $out_conf"
+    echo "  Add to your Hyprland config: source = ~/.config/hypr/reaper.conf"
+    if [ "$profile" = "omarchy" ]; then
+        echo "  Omarchy theme sync: run $ROOT/adapters/omarchy/theme-hook.sh from your theme-set hook."
+        echo "  Waybar snippet: $ROOT/adapters/waybar/module.jsonc"
+    elif [ "$profile" = "hyde" ]; then
+        echo "  HyDE: source ~/.config/hypr/reaper.conf from ~/.config/hypr/userprefs.conf"
+    fi
+}
+
 cmd="${1:-pill}"
 shift || true
 
 case "$cmd" in
     doctor)
         doctor_cmd
+        ;;
+    status)
+        status_cmd "$@"
+        ;;
+    setup)
+        setup_cmd "$@"
         ;;
     install)
         install_cmd "$@"
@@ -515,7 +696,7 @@ case "$cmd" in
             -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper [pill|shot|pins|last|stop|studio|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper-studio [pill|shot|pins|last|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac

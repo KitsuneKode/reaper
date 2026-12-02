@@ -1,14 +1,25 @@
-import { Suspense, useState } from "react";
+import { lazy, Suspense, useCallback, useState } from "react";
+import { Skeleton } from "./components/ui/skeleton";
+import { CommandPalette } from "./components/CommandPalette";
 import { FloatingPill } from "./components/FloatingPill";
 import { StudioView } from "./components/StudioView";
-import { ToastViewport } from "./components/Toast";
+import { Toaster } from "./components/ui/sonner";
+import { TooltipProvider } from "./components/ui/tooltip";
 import { useAppearance } from "./hooks/useAppearance";
 import { useCaptureActions } from "./hooks/useCaptureActions";
 import { useCaptureSettings } from "./hooks/useCaptureSettings";
 import { useProjectActions } from "./hooks/useProjectActions";
 import { useRecordingStatus } from "./hooks/useRecordingStatus";
+import { openFolderTarget } from "./hooks/useRevealInFiles";
 import { useStudioLibrary } from "./hooks/useStudioLibrary";
 import { useToast } from "./hooks/useToast";
+import { errorText } from "./lib/dom";
+import { folderRevealTarget, type LibrarySpace } from "./lib/files";
+
+const Agentation =
+  import.meta.env.DEV && import.meta.env.VITE_AGENTATION !== "0"
+    ? lazy(() => import("agentation").then((mod) => ({ default: mod.Agentation })))
+    : null;
 
 function readPillOnly(): boolean {
   return (
@@ -20,7 +31,7 @@ function readPillOnly(): boolean {
 export function App() {
   const [isPillOnly] = useState(readPillOnly);
   const appearance = useAppearance();
-  const { toast, showToast, dismissToast } = useToast();
+  const { showToast, dismissToast } = useToast();
   const recording = useRecordingStatus();
   const library = useStudioLibrary({
     enabled: !isPillOnly,
@@ -35,48 +46,77 @@ export function App() {
     onCaptured: actions.addCapture,
     showToast,
   });
+  const { projects } = library;
+  const { lastExportPath } = actions;
+  const revealFolder = useCallback(
+    (space: LibrarySpace) =>
+      void openFolderTarget(folderRevealTarget(space, projects, lastExportPath)).catch((err) =>
+        showToast(errorText(err, "Couldn’t open the folder"), { error: true }),
+      ),
+    [projects, lastExportPath, showToast],
+  );
 
   if (isPillOnly) {
     return (
-      <div
-        className="flex h-full w-full items-center justify-center p-3"
-        style={{ background: "transparent" }}
-      >
-        <FloatingPill
-          standalone
-          mode={settings.mode}
-          source={settings.source}
-          micEnabled={settings.micEnabled}
-          webcamEnabled={settings.webcamEnabled}
-          autoZoom={settings.autoZoom}
-          status={recording.status}
-          busy={capture.busy}
-          onModeChange={settings.setMode}
-          onSourceChange={settings.setSource}
-          onToggleMic={settings.toggleMic}
-          onToggleWebcam={settings.toggleWebcam}
-          onToggleAutoZoom={settings.toggleAutoZoom}
-          onPrimaryAction={capture.primaryAction}
-          onTogglePause={capture.togglePause}
-        />
-      </div>
+      <TooltipProvider>
+        <div className="flex size-full items-center justify-center bg-transparent p-3">
+          <FloatingPill
+            standalone
+            mode={settings.mode}
+            source={settings.source}
+            micEnabled={settings.micEnabled}
+            webcamEnabled={settings.webcamEnabled}
+            autoZoom={settings.autoZoom}
+            status={recording.status}
+            busy={capture.busy}
+            onModeChange={settings.setMode}
+            onSourceChange={settings.setSource}
+            onToggleMic={settings.toggleMic}
+            onToggleWebcam={settings.toggleWebcam}
+            onToggleAutoZoom={settings.toggleAutoZoom}
+            onPrimaryAction={capture.primaryAction}
+            onTogglePause={capture.togglePause}
+          />
+        </div>
+      </TooltipProvider>
     );
   }
 
   return (
-    <div className="app-root">
-      <Suspense fallback={<div className="app-loading" aria-busy="true" />}>
-        <StudioView
-          library={library}
-          actions={actions}
-          settings={settings}
-          capture={capture}
-          appearance={appearance}
-          status={recording.status}
-          showToast={showToast}
+    <TooltipProvider>
+      <div className="app-root">
+        <Suspense fallback={<Skeleton className="flex-1" aria-busy="true" />}>
+          <StudioView
+            library={library}
+            actions={actions}
+            settings={settings}
+            capture={capture}
+            appearance={appearance}
+            status={recording.status}
+            showToast={showToast}
+          />
+        </Suspense>
+        <CommandPalette
+          projects={projects}
+          activeProject={library.activeProject}
+          canReveal={library.capabilities.bridge_connected}
+          theme={appearance.theme}
+          busy={capture.busy}
+          recording={recording.status.recording}
+          onRecord={capture.quickRecord}
+          onScreenshot={capture.quickScreenshot}
+          onOpenProject={library.setActiveId}
+          onThemeChange={appearance.setTheme}
+          onExport={(id, preset) => void actions.exportProject(id, preset)}
+          onRevealFolder={revealFolder}
         />
-      </Suspense>
-      <ToastViewport toast={toast} />
-    </div>
+        <Toaster theme={appearance.theme} position="top-center" offset={64} />
+        {Agentation && (
+          <Suspense fallback={null}>
+            <Agentation />
+          </Suspense>
+        )}
+      </div>
+    </TooltipProvider>
   );
 }

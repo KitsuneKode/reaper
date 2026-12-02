@@ -1,16 +1,22 @@
 import { ArrowLeft, PanelRightClose, PanelRightOpen, Redo2, Undo2 } from "lucide-react";
+import { Separator } from "@/components/ui/separator";
+import { Button } from "@/components/ui/button";
+import { BrandMark } from "../../components/Brand";
+import { Hint } from "../../components/hint";
 import { RevealButton } from "../../components/RevealButton";
-import { Mark } from "../../components/ui";
 import { revealPathOf } from "../../lib/files";
-import type { VideoProject } from "../../lib/types";
+import type { ExportPreset, VideoProject } from "../../lib/types";
+import type { SocialPreset } from "./constants";
 import { type EditorNote, ExportControls } from "./ExportControls";
 import type { VideoHistory } from "./useVideoHistory";
 
 interface VideoHeaderProps {
   project: VideoProject;
   history: VideoHistory;
-  note: EditorNote | null;
   canReveal: boolean;
+  exportPreset: ExportPreset;
+  social: SocialPreset | null;
+  onExportPresetChange: (preset: ExportPreset) => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onBack: () => void;
@@ -19,43 +25,13 @@ interface VideoHeaderProps {
   onExported?: (path: string) => void;
 }
 
-function NoteBanner({
-  note,
-  canReveal,
-  onError,
-}: {
-  note: EditorNote | null;
-  canReveal: boolean;
-  onError: (message: string) => void;
-}) {
-  const revealPath = canReveal ? note?.revealPath : null;
-  const tone = note?.error ? "is-error" : "";
-  return (
-    <div role="status" aria-live="polite" className={`ve-note ${note ? "is-visible" : ""} ${tone}`}>
-      {note && (
-        <span
-          className={`status-dot ${note.error ? "bg-[var(--danger)]" : "bg-[var(--ok)]"}`}
-          aria-hidden="true"
-        />
-      )}
-      <span className="truncate">{note?.text}</span>
-      {revealPath && (
-        <RevealButton
-          path={revealPath}
-          onError={onError}
-          label="Show in Files"
-          className="btn btn-ghost btn-icon btn-sm pressable note-action"
-        />
-      )}
-    </div>
-  );
-}
-
 export function VideoHeader({
   project,
   history,
-  note,
   canReveal,
+  exportPreset,
+  social,
+  onExportPresetChange,
   inspectorOpen,
   onToggleInspector,
   onBack,
@@ -69,16 +45,12 @@ export function VideoHeader({
   return (
     <header className="ve-header">
       <div className="ve-header-l">
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon pressable"
-          aria-label="Back to library"
-          title="Library"
-          onClick={onBack}
-        >
-          <ArrowLeft strokeWidth={1.75} />
-        </button>
-        <Mark size={22} />
+        <Hint label="Library" side="bottom">
+          <Button variant="ghost" size="icon" aria-label="Back to library" onClick={onBack}>
+            <ArrowLeft strokeWidth={1.75} />
+          </Button>
+        </Hint>
+        <BrandMark size={22} />
         <span className="ve-crumb ve-hide-sm">Recordings</span>
         <span className="ve-crumb-sep ve-hide-sm" aria-hidden="true">
           /
@@ -93,48 +65,54 @@ export function VideoHeader({
         />
       </div>
       <div className="ve-header-r">
-        <NoteBanner note={note} canReveal={canReveal} onError={onRevealError} />
         <div className="ve-hide-sm flex items-center">
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon pressable"
-            aria-label="Undo"
-            title="Undo (Ctrl+Z)"
-            disabled={!history.canUndo}
-            onClick={history.undo}
-          >
-            <Undo2 strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon pressable"
-            aria-label="Redo"
-            title="Redo (Ctrl+Shift+Z)"
-            disabled={!history.canRedo}
-            onClick={history.redo}
-          >
-            <Redo2 strokeWidth={1.75} />
-          </button>
+          <Hint label="Undo" keys={["Ctrl", "Z"]} side="bottom">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Undo"
+              disabled={!history.canUndo}
+              onClick={history.undo}
+            >
+              <Undo2 strokeWidth={1.75} />
+            </Button>
+          </Hint>
+          <Hint label="Redo" keys={["Ctrl", "Shift", "Z"]} side="bottom">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Redo"
+              disabled={!history.canRedo}
+              onClick={history.redo}
+            >
+              <Redo2 strokeWidth={1.75} />
+            </Button>
+          </Hint>
           {sourcePath && <RevealButton path={sourcePath} onError={onRevealError} />}
         </div>
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon pressable ve-hide-compact"
-          aria-label={inspectorLabel}
-          aria-expanded={inspectorOpen}
-          aria-controls="ve-inspector"
-          title={inspectorLabel}
-          onClick={onToggleInspector}
-        >
-          {inspectorOpen ? (
-            <PanelRightClose strokeWidth={1.75} />
-          ) : (
-            <PanelRightOpen strokeWidth={1.75} />
-          )}
-        </button>
-        <span className="ve-sep ve-hide-sm" aria-hidden="true" />
+        <Hint label={inspectorLabel} side="bottom">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="ve-hide-compact"
+            aria-label={inspectorLabel}
+            aria-expanded={inspectorOpen}
+            aria-controls="ve-inspector"
+            onClick={onToggleInspector}
+          >
+            {inspectorOpen ? (
+              <PanelRightClose strokeWidth={1.75} />
+            ) : (
+              <PanelRightOpen strokeWidth={1.75} />
+            )}
+          </Button>
+        </Hint>
+        <Separator orientation="vertical" className="ve-sep ve-hide-sm" />
         <ExportControls
           project={project}
+          preset={exportPreset}
+          social={social}
+          onPresetChange={onExportPresetChange}
           onFlushSave={onFlushSave}
           onNote={onNote}
           onExported={onExported}

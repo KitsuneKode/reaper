@@ -8,23 +8,129 @@ import {
   gradientVector,
   transitionOpacityAt,
 } from "../lib/spring";
-import { type BackdropConfig, DEFAULT_WEBCAM, type VideoProject } from "../lib/types";
+import {
+  type BackdropConfig,
+  DEFAULT_WEBCAM,
+  type FrameAspect,
+  type VideoProject,
+} from "../lib/types";
+
+export interface CanvasSize {
+  width: number;
+  height: number;
+}
+
+type FixedAspect = Exclude<FrameAspect, "auto">;
+
+export const CANVAS_SIZES: Record<FixedAspect, CanvasSize> = {
+  "16:9": { width: 1920, height: 1080 },
+  "1:1": { width: 1080, height: 1080 },
+  "4:5": { width: 1080, height: 1350 },
+  "9:16": { width: 1080, height: 1920 },
+};
+
+export const BROWSER_BAR_RATIO = 0.026;
+
+const toEven = (v: number) => Math.max(2, Math.floor(v / 2) * 2);
+
+function isFixedAspect(aspect: unknown): aspect is FixedAspect {
+  return typeof aspect === "string" && Object.hasOwn(CANVAS_SIZES, aspect);
+}
+
+export function resolveCanvasSize(
+  aspect: string | null | undefined,
+  sourceW: number,
+  sourceH: number,
+): CanvasSize {
+  if (isFixedAspect(aspect)) return { ...CANVAS_SIZES[aspect] };
+  return { width: toEven(sourceW), height: toEven(sourceH) };
+}
+
+export function browserBarHeight(frameW: number): number {
+  return Math.round(frameW * BROWSER_BAR_RATIO);
+}
 
 export interface OutputGeometry {
   outW: number;
   outH: number;
   pad: number;
+  frameX: number;
+  frameY: number;
   frameW: number;
   frameH: number;
+  barH: number;
 }
 
 export function outputGeometry(
   p: Pick<VideoProject, "width" | "height" | "frame">,
 ): OutputGeometry {
-  const frameW = Math.max(320, Math.floor((p.width || 1920) / 2) * 2);
-  const frameH = Math.max(180, Math.floor((p.height || 1080) / 2) * 2);
+  const srcW = Math.max(320, Math.floor((p.width || 1920) / 2) * 2);
+  const srcH = Math.max(180, Math.floor((p.height || 1080) / 2) * 2);
   const pad = Math.floor(Math.max(0, Math.min(180, Math.round(p.frame.padding))) / 2) * 2;
-  return { outW: frameW + pad * 2, outH: frameH + pad * 2, pad, frameW, frameH };
+  const bar = p.frame.browser_bar === true;
+  if (!isFixedAspect(p.frame.aspect)) {
+    const barH = bar ? browserBarHeight(srcW) : 0;
+    const out = resolveCanvasSize("auto", srcW + pad * 2, srcH + barH + pad * 2);
+    return {
+      outW: out.width,
+      outH: out.height,
+      pad,
+      frameX: pad,
+      frameY: pad + barH,
+      frameW: srcW,
+      frameH: srcH,
+      barH,
+    };
+  }
+  const { width: outW, height: outH } = CANVAS_SIZES[p.frame.aspect];
+  const availW = Math.max(2, outW - pad * 2);
+  const availH = Math.max(2, outH - pad * 2);
+  const fit = Math.min(availW / srcW, availH / (srcH + (bar ? srcW * BROWSER_BAR_RATIO : 0)));
+  const frameW = toEven(srcW * fit);
+  const barH = bar ? browserBarHeight(frameW) : 0;
+  const frameH = Math.min(toEven(availH - barH), toEven((frameW * srcH) / srcW + 1));
+  return {
+    outW,
+    outH,
+    pad,
+    frameX: Math.round((outW - frameW) / 2),
+    frameY: Math.round((outH - frameH - barH) / 2) + barH,
+    frameW,
+    frameH,
+    barH,
+  };
+}
+
+const TRAFFIC_LIGHTS = ["#FF5F57", "#FEBC2E", "#28C840"];
+
+function drawBrowserBar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, [radius, radius, 0, 0]);
+  ctx.fillStyle = "#1C1C1F";
+  ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.08)";
+  ctx.fillRect(x, y + h - 1, w, 1);
+  const dot = h * 0.13;
+  const cy = y + h / 2;
+  TRAFFIC_LIGHTS.forEach((color, i) => {
+    ctx.beginPath();
+    ctx.arc(x + Math.max(h * 0.62, radius * 0.7) + i * dot * 3.4, cy, dot, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  });
+  const pillH = h * 0.56;
+  const pillW = Math.min(w * 0.42, pillH * 18);
+  ctx.beginPath();
+  ctx.roundRect(x + (w - pillW) / 2, cy - pillH / 2, pillW, pillH, pillH / 2);
+  ctx.fillStyle = "rgba(255,255,255,0.07)";
+  ctx.fill();
 }
 
 let halftoneTile: HTMLCanvasElement | null = null;
@@ -169,7 +275,7 @@ export function drawVideoComposite(
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const geo = outputGeometry(project);
-  const { outW, outH, pad, frameW: W, frameH: H } = geo;
+  const { outW, outH, frameX: fx, frameY: fy, frameW: W, frameH: H, barH } = geo;
   const k = canvas.width / outW;
   ctx.setTransform(k, 0, 0, k, 0, 0);
   ctx.imageSmoothingQuality = "high";
@@ -195,15 +301,22 @@ export function drawVideoComposite(
     ctx.shadowOffsetY = project.frame.shadow * 22 * k;
   }
   ctx.beginPath();
-  ctx.roundRect(pad, pad, W, H, radius);
+  ctx.roundRect(fx, fy - barH, W, H + barH, radius);
   ctx.fillStyle = "#000";
   ctx.fill();
   ctx.restore();
 
+  if (barH > 0) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    drawBrowserBar(ctx, fx, fy - barH, W, barH, radius);
+    ctx.restore();
+  }
+
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.beginPath();
-  ctx.roundRect(pad, pad, W, H, radius);
+  ctx.roundRect(fx, fy, W, H, barH > 0 ? [0, 0, radius, radius] : radius);
   ctx.clip();
 
   const s = Math.max(1, cam.scale);
@@ -211,7 +324,7 @@ export function drawVideoComposite(
   const halfH = H / (2 * s);
   const focusX = Math.max(halfW, Math.min(W - halfW, cam.centerX * W));
   const focusY = Math.max(halfH, Math.min(H - halfH, cam.centerY * H));
-  ctx.translate(pad + W / 2, pad + H / 2);
+  ctx.translate(fx + W / 2, fy + H / 2);
   ctx.scale(s, s);
   ctx.translate(-focusX, -focusY);
 
@@ -324,8 +437,8 @@ export function drawVideoComposite(
     ctx.font = `600 ${fs}px "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif`;
     const tw = ctx.measureText(cam.activeKeystroke).width + fs * 1.6;
     const th = fs * 2;
-    const kx = pad + (W - tw) / 2;
-    const ky = pad + H - th - 36 * unit;
+    const kx = fx + (W - tw) / 2;
+    const ky = fy + H - th - 36 * unit;
     ctx.fillStyle = "rgba(12,12,14,0.88)";
     ctx.beginPath();
     ctx.roundRect(kx, ky, tw, th, th / 2);

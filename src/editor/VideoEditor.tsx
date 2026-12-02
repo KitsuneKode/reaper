@@ -1,7 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
-import { useFlash } from "../hooks/useFlash";
-import type { VideoProject } from "../lib/types";
-import type { EditorNote } from "./video/ExportControls";
+import { useEditorNote } from "../hooks/useEditorNote";
+import type { ExportPreset, VideoProject } from "../lib/types";
+import {
+  activeSocialPreset,
+  DEFAULT_EXPORT_PRESET,
+  type SocialPreset,
+  type SocialPresetId,
+} from "./video/constants";
 import { initialPlayheadFrom } from "./video/projectEdits";
 import { useInspectorLayout } from "./video/useInspectorLayout";
 import { useLiveCamera } from "./video/useLiveCamera";
@@ -63,11 +68,10 @@ export function VideoEditor({
     mixAudioSrc: sources.mixAudioSrc,
     aimActive: selection.aimActive,
   });
-  const { value: note, show: flashNote } = useFlash<EditorNote>();
-  const showNote = useCallback(
-    (next: EditorNote) => flashNote(next, next.error ? 6000 : next.revealPath ? 8000 : 4000),
-    [flashNote],
-  );
+  const showNote = useEditorNote(canReveal);
+  const [exportPreset, setExportPreset] = useState<ExportPreset>(DEFAULT_EXPORT_PRESET);
+  const [socialId, setSocialId] = useState<SocialPresetId | null>(null);
+  const social = activeSocialPreset(socialId, project.frame.aspect, exportPreset);
   const history = useVideoHistory(player.projectRef, onChange, player.flashOsd);
   const edits = useVideoEdits({
     player,
@@ -95,6 +99,9 @@ export function VideoEditor({
     undo: history.undo,
     redo: history.redo,
     togglePlay: player.togglePlay,
+    stepFrames: player.stepFrames,
+    shuttle: player.shuttle,
+    isMoving: player.isMoving,
     beginHold: player.beginHold,
     endHold: player.endHold,
     holdSource: player.holdSource,
@@ -125,8 +132,10 @@ export function VideoEditor({
       <VideoHeader
         project={project}
         history={history}
-        note={note}
         canReveal={canReveal}
+        exportPreset={exportPreset}
+        social={social}
+        onExportPresetChange={setExportPreset}
         inspectorOpen={layout.open}
         onToggleInspector={() => layout.setOpen((o) => !o)}
         onBack={onBack}
@@ -162,6 +171,12 @@ export function VideoEditor({
             camera,
             tasks,
             frames: assets.frames,
+            social,
+            onSocialPreset: (next: SocialPreset) => {
+              setSocialId(next.id);
+              setExportPreset(next.preset);
+              edits.updateFrame({ aspect: next.aspect });
+            },
           }}
         />
         <VideoTimeline

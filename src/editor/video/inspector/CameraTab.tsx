@@ -1,5 +1,8 @@
 import { RulerCropper } from "../../../components/RulerCropper";
-import { Segmented, SliderField, SwitchRow, ValueBadge } from "../../../components/ui";
+import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
 import type { WebcamShape } from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
@@ -22,8 +25,8 @@ function BubbleGroup({ view, edits }: InspectorContext) {
         checked={webcam.enabled}
         onChange={(v) => edits.updateWebcam({ enabled: v })}
       />
-      <div className={`ve-stack ${off ? "is-off" : ""}`} aria-disabled={off} inert={off}>
-        <Segmented<WebcamShape>
+      <div className={cn("ve-stack", off && "is-off")} aria-disabled={off} inert={off}>
+        <SegmentedControl<WebcamShape>
           label="Shape"
           full
           size="sm"
@@ -86,7 +89,7 @@ function DeviceGroup({ view, camera }: InspectorContext) {
     <InspectorGroup
       title="Device"
       disabled={off}
-      aside={camera.active ? <ValueBadge tone="accent">Live</ValueBadge> : undefined}
+      aside={camera.active ? <Badge>Live</Badge> : undefined}
     >
       <label className="sr-only" htmlFor="cam-source">
         Camera source
@@ -105,14 +108,9 @@ function DeviceGroup({ view, camera }: InspectorContext) {
           </option>
         ))}
       </select>
-      <button
-        type="button"
-        className="btn btn-secondary pressable w-full"
-        disabled={off}
-        onClick={camera.toggle}
-      >
+      <Button variant="secondary" className="w-full" disabled={off} onClick={camera.toggle}>
         {camera.active ? "Disconnect" : "Connect live camera"}
-      </button>
+      </Button>
       <p className="insp-note">
         iPhone: <code className="mono ink-2">reaper iphone-cam --url …</code>
         {camera.inventory?.has_usbmuxd ? " (USB ready)" : ""}

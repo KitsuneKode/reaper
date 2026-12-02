@@ -1,8 +1,8 @@
-import { Camera } from "lucide-react";
 import type { ReactElement } from "react";
+import { Button } from "@/components/ui/button";
 import { LIBRARY_FOLDERS } from "../../lib/files";
 import type { ScreenshotProject, VideoProject } from "../../lib/types";
-import { Empty, ReplayStrip, SpaceHeading } from "./LibraryParts";
+import { EngineOfflineCard, LibraryEmpty, ReplayStrip, SpaceHeading } from "./LibraryParts";
 import { type LibraryView, libraryView } from "./model";
 import { RecordingCard } from "./RecordingCard";
 import { ScreenshotCard } from "./ScreenshotCard";
@@ -20,7 +20,7 @@ interface LibraryContentProps extends DashboardProps {
 function NoMatches({ space, query, onClearQuery }: LibraryContentProps) {
   const q = query.trim();
   return (
-    <Empty
+    <LibraryEmpty
       title="No matches"
       body={
         space === "screenshot"
@@ -28,9 +28,9 @@ function NoMatches({ space, query, onClearQuery }: LibraryContentProps) {
           : `No recording is called “${q}”.`
       }
       actions={
-        <button type="button" className="btn btn-secondary pressable" onClick={onClearQuery}>
+        <Button variant="secondary" onClick={onClearQuery}>
           Clear search
-        </button>
+        </Button>
       }
     />
   );
@@ -40,32 +40,20 @@ function EmptyLibrary(props: LibraryContentProps) {
   const video = props.space === "video";
   const folder = LIBRARY_FOLDERS[props.space].path;
   return (
-    <Empty
+    <LibraryEmpty
       title={video ? "No recordings yet" : "No screenshots yet"}
       body={
         video
-          ? `Record from the header or the desktop pill. Each take lands here, ready to edit; exports save to ${folder}.`
-          : `Capture from the header or the desktop pill. Click a shot to copy it; files save to ${folder}.`
+          ? `Press Record in the header or on the desktop pill. Each take lands here, ready to edit; exports save to ${folder}.`
+          : `Press Capture in the header or on the desktop pill. Click a shot to copy it; files save to ${folder}.`
       }
       actions={
-        <>
-          <button
-            type="button"
-            className="btn btn-primary pressable"
-            disabled={props.busy || (!video && props.status.recording)}
-            onClick={video ? props.onQuickRecord : props.onQuickScreenshot}
-          >
-            {video ? <span className="rec-dot" /> : <Camera strokeWidth={1.75} />}
-            {video ? "Record" : "Capture"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary pressable"
-            onClick={video ? props.onOpenSampleVideo : props.onOpenSampleScreenshot}
-          >
-            Open a sample
-          </button>
-        </>
+        <Button
+          variant="secondary"
+          onClick={video ? props.onOpenSampleVideo : props.onOpenSampleScreenshot}
+        >
+          Open a sample
+        </Button>
       }
     />
   );
@@ -130,6 +118,9 @@ export function LibraryContent(props: LibraryContentProps) {
   const View = VIEWS[props.space][libraryView(visible, props.query)];
   return (
     <main className="lib-main scroll-y">
+      {!props.capabilities.bridge_connected && (
+        <EngineOfflineCard checking={props.checkingEngine} onRetry={props.onRetryEngine} />
+      )}
       {props.status.replay_active && (
         <ReplayStrip onSave={props.onSaveReplay} onStop={props.onStopReplay} />
       )}

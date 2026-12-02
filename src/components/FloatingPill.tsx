@@ -14,7 +14,9 @@ import {
 } from "lucide-react";
 import { AnimatePresence, m, useDragControls } from "motion/react";
 import { type ReactNode, type RefObject, useId } from "react";
+import { SPRING_SMOOTH, SPRING_SNAPPY } from "../lib/motionTokens";
 import { pillPrimaryLabel } from "./dashboard/model";
+import { Hint } from "./hint";
 import type { CaptureMode, CaptureSource, RecordingStatus } from "../lib/types";
 
 interface FloatingPillProps {
@@ -53,8 +55,8 @@ const MODES: RadioOption<CaptureMode>[] = [
   { id: "video", label: "Recording", Icon: Video },
 ];
 
-const MORPH = { type: "spring", stiffness: 460, damping: 38, mass: 0.9 } as const;
-const SLIDE = { type: "spring", stiffness: 560, damping: 42 } as const;
+const MORPH = SPRING_SMOOTH;
+const SLIDE = SPRING_SNAPPY;
 
 function GripGlyph() {
   return (
@@ -88,27 +90,27 @@ function PillRadioGroup<T extends string>({
   return (
     <m.div layout="position" className="pill-group" role="radiogroup" aria-label={label}>
       {options.map(({ id, label: optionLabel, Icon }) => (
-        <button
-          key={id}
-          type="button"
-          role="radio"
-          aria-checked={value === id}
-          aria-label={optionLabel}
-          title={optionLabel}
-          disabled={disabled}
-          className={className}
-          onClick={() => onChange(id)}
-        >
-          {value === id && (
-            <m.span
-              layoutId={layoutId}
-              className={activeClassName}
-              transition={SLIDE}
-              initial={false}
-            />
-          )}
-          <Icon strokeWidth={1.75} />
-        </button>
+        <Hint key={id} label={optionLabel}>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={value === id}
+            aria-label={optionLabel}
+            disabled={disabled}
+            className={className}
+            onClick={() => onChange(id)}
+          >
+            {value === id && (
+              <m.span
+                layoutId={layoutId}
+                className={activeClassName}
+                transition={SLIDE}
+                initial={false}
+              />
+            )}
+            <Icon strokeWidth={1.75} />
+          </button>
+        </Hint>
       ))}
     </m.div>
   );
@@ -132,42 +134,43 @@ function PillToggle({
   onClick: () => void;
 }) {
   return (
-    <button
-      type="button"
-      className="pill-btn is-solo"
-      aria-pressed={pressed}
-      aria-label={label}
-      title={pressed ? onLabel : offLabel}
-      onClick={onClick}
-    >
-      {pressed ? on : off}
-    </button>
+    <Hint label={pressed ? onLabel : offLabel}>
+      <button
+        type="button"
+        className="pill-btn is-solo"
+        aria-pressed={pressed}
+        aria-label={label}
+        onClick={onClick}
+      >
+        {pressed ? on : off}
+      </button>
+    </Hint>
   );
 }
 
 function PrimaryGlyph({ recording, mode }: { recording: boolean; mode: CaptureMode }) {
   if (recording) return <span className="stop-glyph" aria-hidden="true" />;
   if (mode === "video") return <span className="rec-dot" aria-hidden="true" />;
-  return <Camera className="jiggle-icon h-[14px] w-[14px]" strokeWidth={2} aria-hidden="true" />;
+  return <Camera className="jiggle-icon size-3.5" strokeWidth={2} aria-hidden="true" />;
 }
 
 function PauseButton({ paused, onClick }: { paused: boolean; onClick: () => void }) {
   return (
-    <m.button
-      layout="position"
-      type="button"
-      className="pill-btn is-solo"
-      aria-label={paused ? "Resume" : "Pause"}
-      title={paused ? "Resume" : "Pause"}
-      onClick={onClick}
-      initial={{ opacity: 0, scale: 0.6 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.6 }}
-      transition={MORPH}
-      style={{ color: "var(--pill-ink-1)" }}
-    >
-      {paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
-    </m.button>
+    <Hint label={paused ? "Resume" : "Pause"}>
+      <m.button
+        layout="position"
+        type="button"
+        className="pill-btn is-solo pill-pause"
+        aria-label={paused ? "Resume" : "Pause"}
+        onClick={onClick}
+        initial={{ opacity: 0, scale: 0.6 }}
+        animate={{ opacity: 1, scale: 1 }}
+        exit={{ opacity: 0, scale: 0.6 }}
+        transition={MORPH}
+      >
+        {paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
+      </m.button>
+    </Hint>
   );
 }
 
@@ -196,15 +199,16 @@ export function FloatingPill(props: FloatingPillProps) {
       data-testid="floating-capture-pill"
     >
       {!standalone && (
-        <m.div
-          layout="position"
-          className="pill-grip"
-          title="Move"
-          aria-hidden="true"
-          onPointerDown={(e) => controls.start(e)}
-        >
-          <GripGlyph />
-        </m.div>
+        <Hint label="Move">
+          <m.div
+            layout="position"
+            className="pill-grip"
+            aria-hidden="true"
+            onPointerDown={(e) => controls.start(e)}
+          >
+            <GripGlyph />
+          </m.div>
+        </Hint>
       )}
 
       <PillRadioGroup

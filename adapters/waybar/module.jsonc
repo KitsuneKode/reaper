@@ -1,0 +1,12 @@
+// Drop into ~/.config/waybar/config.jsonc (modules-right or modules-center)
+// Uses `reaper-studio status --waybar` (zero-spawn when idle, exits cleanly).
+{
+  "custom/reaper": {
+    "exec": "reaper-studio status --waybar",
+    "return-type": "json",
+    "interval": 2,
+    "on-click": "reaper-studio stop",
+    "on-click-right": "reaper-studio pill",
+    "tooltip": true
+  }
+}

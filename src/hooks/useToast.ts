@@ -1,16 +1,9 @@
-import { useCallback, useRef, useState } from "react";
-import { useTimeout } from "./useTimeout";
+import { useCallback, useRef } from "react";
+import { toast } from "sonner";
 
 export interface ToastAction {
   label: string;
   run: () => void;
-}
-
-export interface ToastState {
-  id: number;
-  text: string;
-  error?: boolean;
-  action?: ToastAction;
 }
 
 export interface ToastOptions {
@@ -28,23 +21,21 @@ export function toastDuration(opts: ToastOptions): number {
 }
 
 export function useToast() {
-  const [toast, setToast] = useState<ToastState | null>(null);
-  const seqRef = useRef(0);
-  const timer = useTimeout();
+  const lastRef = useRef<string | number | null>(null);
 
   const dismissToast = useCallback(() => {
-    timer.cancel();
-    setToast(null);
-  }, [timer]);
+    if (lastRef.current !== null) toast.dismiss(lastRef.current);
+    lastRef.current = null;
+  }, []);
 
-  const showToast = useCallback<ShowToast>(
-    (text, opts = {}) => {
-      seqRef.current += 1;
-      setToast({ id: seqRef.current, text, error: opts.error, action: opts.action });
-      timer.start(() => setToast(null), toastDuration(opts));
-    },
-    [timer],
-  );
+  const showToast = useCallback<ShowToast>((text, opts = {}) => {
+    const show = opts.error ? toast.error : toast;
+    lastRef.current = show(text, {
+      id: lastRef.current ?? undefined,
+      duration: toastDuration(opts),
+      action: opts.action ? { label: opts.action.label, onClick: opts.action.run } : undefined,
+    });
+  }, []);
 
-  return { toast, showToast, dismissToast };
+  return { showToast, dismissToast };
 }

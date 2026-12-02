@@ -1,6 +1,5 @@
 import { DEMO_VIDEO_TARGETS } from "./artwork";
 import {
-  type AccentId,
   type BackdropConfig,
   type CursorSample,
   DEFAULT_WEBCAM,
@@ -8,20 +7,6 @@ import {
   type ScreenshotProject,
   type VideoProject,
 } from "./types";
-
-export const ACCENTS: { id: AccentId; label: string; swatch: string }[] = [
-  { id: "amber", label: "Amber", swatch: "#F5A524" },
-  { id: "mono", label: "Mono", swatch: "#D4D4D8" },
-  { id: "lime", label: "Lime", swatch: "#A3D65C" },
-  { id: "coral", label: "Coral", swatch: "#F07A5A" },
-  { id: "iris", label: "Iris", swatch: "#9D8CF0" },
-];
-
-export const DEFAULT_ACCENT: AccentId = "amber";
-
-export function isAccentId(v: unknown): v is AccentId {
-  return typeof v === "string" && ACCENTS.some((a) => a.id === v);
-}
 
 export const BACKDROP_PRESETS: (BackdropConfig & { label: string })[] = [
   {

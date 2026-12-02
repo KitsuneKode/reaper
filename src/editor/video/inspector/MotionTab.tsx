@@ -1,5 +1,8 @@
 import { Crosshair, Plus, Trash2 } from "lucide-react";
-import { Segmented, SliderField, SwitchRow } from "../../../components/ui";
+import { Button } from "@/components/ui/button";
+import { Kbd } from "@/components/ui/kbd";
+import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
+import { Hint } from "../../../components/hint";
 import { formatTimecode } from "../../../lib/spring";
 import type { EasingStyle, TransitionStyle, ZoomKeyframe } from "../../../lib/types";
 import { TRANSITION_LABEL, TRANSITIONS } from "../constants";
@@ -50,15 +53,12 @@ function ZoomsGroup({ project, edits, selection }: InspectorContext) {
     <InspectorGroup
       title="Zooms"
       aside={
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm pressable"
-          onClick={edits.addZoomAtPlayhead}
-          title="Add zoom at playhead (Z)"
-        >
-          <Plus strokeWidth={2} />
-          Add
-        </button>
+        <Hint label="Add zoom at playhead" keys={["Z"]}>
+          <Button variant="ghost" size="sm" onClick={edits.addZoomAtPlayhead}>
+            <Plus data-icon="inline-start" strokeWidth={2} />
+            Add
+          </Button>
+        </Hint>
       }
     >
       {project.zooms.length > 0 ? (
@@ -75,7 +75,7 @@ function ZoomsGroup({ project, edits, selection }: InspectorContext) {
         </ul>
       ) : (
         <p className="insp-note">
-          No zooms yet. Press <kbd className="kbd">Z</kbd> at the playhead to punch in.
+          No zooms yet. Press <Kbd>Z</Kbd> at the playhead to punch in.
         </p>
       )}
     </InspectorGroup>
@@ -105,7 +105,7 @@ function SelectedZoomGroup({ edits, selection }: InspectorContext) {
       />
       <div className="sfield">
         <span className="sfield-label">Ease</span>
-        <Segmented<EasingStyle>
+        <SegmentedControl<EasingStyle>
           label="Ease"
           full
           value={zoom.easing}
@@ -114,24 +114,25 @@ function SelectedZoomGroup({ edits, selection }: InspectorContext) {
         />
       </div>
       <div className="flex gap-1.5">
-        <button
-          type="button"
-          className="btn btn-secondary pressable flex-1"
+        <Button
+          variant="secondary"
+          className="flex-1"
           aria-pressed={selection.aimMode}
           onClick={() => selection.setAimMode((a) => !a)}
         >
-          <Crosshair strokeWidth={1.75} />
+          <Crosshair data-icon="inline-start" strokeWidth={1.75} />
           {selection.aimMode ? "Done aiming" : "Set focus point"}
-        </button>
-        <button
-          type="button"
-          className="btn btn-danger btn-icon pressable"
-          aria-label="Delete zoom"
-          title="Delete zoom (Del)"
-          onClick={edits.deleteSelectedZoom}
-        >
-          <Trash2 strokeWidth={1.75} />
-        </button>
+        </Button>
+        <Hint label="Delete zoom" keys={["Del"]}>
+          <Button
+            variant="destructive"
+            size="icon"
+            aria-label="Delete zoom"
+            onClick={edits.deleteSelectedZoom}
+          >
+            <Trash2 strokeWidth={1.75} />
+          </Button>
+        </Hint>
       </div>
     </InspectorGroup>
   );
@@ -174,7 +175,7 @@ function TransitionGroup({ view, edits }: InspectorContext) {
       title="Clip transition"
       aside={<InspNum>{TRANSITION_LABEL[view.transition]}</InspNum>}
     >
-      <Segmented<TransitionStyle>
+      <SegmentedControl<TransitionStyle>
         label="Transition"
         full
         size="sm"

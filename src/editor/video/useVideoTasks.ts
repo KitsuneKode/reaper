@@ -52,7 +52,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     setMixing(true);
     try {
       const res = await renderAudioMixRemote(p.id, p.audio_mix ?? DEFAULT_AUDIO_MIX);
-      updateProject({ preview_audio_path: res.preview_audio_path });
+      updateProject({
+        preview_audio_path: res.preview_audio_path,
+        ...(typeof res.revision === "number" ? { revision: res.revision } : {}),
+      });
       bumpMix();
       const lufs = typeof res.lufs === "number" ? ` · ${res.lufs.toFixed(1)} LUFS` : "";
       showNote({ text: `Studio audio mix ready${lufs}` });

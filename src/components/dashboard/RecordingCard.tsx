@@ -4,6 +4,7 @@ import { revealPathOf } from "../../lib/files";
 import { isSampleProject } from "../../lib/presets";
 import { formatDuration } from "../../lib/spring";
 import type { VideoProject } from "../../lib/types";
+import { Hint } from "../hint";
 import { ProjectThumb } from "../ProjectThumb";
 import { IconAction, RevealAction } from "./LibraryParts";
 import { recordingMeta } from "./model";
@@ -81,9 +82,11 @@ export function RecordingCard({
         />
       </button>
       <div className="card-meta">
-        <button type="button" className="card-title" title={title} onClick={onOpen}>
-          {title}
-        </button>
+        <Hint label={title}>
+          <button type="button" className="card-title" onClick={onOpen}>
+            {title}
+          </button>
+        </Hint>
         <span className="card-sub tnum">{recordingMeta(project, sample)}</span>
       </div>
       <div className="card-actions">

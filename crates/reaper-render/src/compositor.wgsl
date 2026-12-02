@@ -16,6 +16,7 @@ struct Uniforms {
     hud_rect: vec4<f32>,
     hud_alpha: f32,
     scene_alpha: f32,
+    browser_bar_height: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -183,13 +184,43 @@ fn draw_cursor(px: vec2<f32>, tip: vec2<f32>, size: f32, opacity: f32, base: vec
     return col;
 }
 
+fn browser_chrome(px: vec2<f32>) -> vec3<f32> {
+    let h = u.browser_bar_height;
+    let rel = px - vec2<f32>(u.frame_rect.x, u.frame_rect.y - h);
+    let light = dot(u.color_a.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) > 0.65;
+    let base = select(vec3<f32>(28.0, 28.0, 31.0), vec3<f32>(235.0, 235.0, 239.0), light) / 255.0;
+    let tint = vec3<f32>(select(1.0, 0.0, light));
+    var color = mix(base, tint, 0.08 * clamp(rel.y - h + 1.0, 0.0, 1.0));
+    let pill_h = h * 0.56;
+    let pill_w = min(u.frame_rect.z * 0.42, pill_h * 18.0);
+    let pill_dist = sd_rounded_box(
+        rel - vec2<f32>(u.frame_rect.z * 0.5, h * 0.5),
+        vec2<f32>(pill_w, pill_h) * 0.5,
+        pill_h * 0.5,
+    );
+    color = mix(color, tint, clamp(0.5 - pill_dist, 0.0, 1.0) * 0.07);
+    let r = h * 0.13;
+    let start = max(h * 0.62, u.cam_params.w * 0.7);
+    const LIGHTS = array<vec3<f32>, 3>(
+        vec3<f32>(255.0, 95.0, 87.0),
+        vec3<f32>(254.0, 188.0, 46.0),
+        vec3<f32>(40.0, 200.0, 64.0),
+    );
+    for (var i = 0u; i < 3u; i += 1u) {
+        let c = vec2<f32>(start + f32(i) * r * 3.4, h * 0.5);
+        color = mix(color, LIGHTS[i] / 255.0, disc(rel, c, r));
+    }
+    return color;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = in.uv * u.out_size;
     var color = sample_backdrop(px);
 
-    let f_center = u.frame_rect.xy + u.frame_rect.zw * 0.5;
-    let f_half = u.frame_rect.zw * 0.5;
+    let bar_half = vec2<f32>(0.0, u.browser_bar_height * 0.5);
+    let f_center = u.frame_rect.xy + u.frame_rect.zw * 0.5 - bar_half;
+    let f_half = u.frame_rect.zw * 0.5 + bar_half;
     let radius = u.cam_params.w;
 
     // Analytic Gaussian drop shadow, as the preview's canvas shadow on the frame.
@@ -202,7 +233,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Screen frame with crisp AA rounded corners over the preview's black underlay
     let d_frame = sd_rounded_box(px - f_center, f_half, radius);
     let frame_alpha = 1.0 - smoothstep(-0.75, 0.75, d_frame);
-    if (frame_alpha > 0.001) {
+    if (frame_alpha > 0.001 && px.y < u.frame_rect.y && u.browser_bar_height > 0.0) {
+        color = mix(color, browser_chrome(px), frame_alpha * u.scene_alpha);
+    } else if (frame_alpha > 0.001) {
         color = mix(color, vec3<f32>(0.0), frame_alpha * u.scene_alpha);
         let local_uv = (px - u.frame_rect.xy) / u.frame_rect.zw;
         var screen_col = sample_screen_zoomed(local_uv);

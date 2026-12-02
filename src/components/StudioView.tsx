@@ -81,10 +81,10 @@ export function StudioView({
       webcamEnabled={settings.webcamEnabled}
       autoZoom={settings.autoZoom}
       theme={appearance.theme}
-      accent={appearance.accent}
+      checkingEngine={library.checkingEngine}
       lastExportPath={actions.lastExportPath}
       onThemeChange={appearance.setTheme}
-      onAccentChange={appearance.setAccent}
+      onRetryEngine={() => void library.retryEngine()}
       onSourceChange={settings.changeSource}
       onSelectWindow={settings.setSelectedWindow}
       onToggleMic={settings.toggleMic}

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+cd "$ROOT"
+
+step() {
+  printf '\n\033[1;34m==> [rehearse] %s\033[0m\n' "$1"
+}
+
+step "Production bundle hygiene (verify dev-only Agentation excluded)"
+if [ ! -f "$ROOT/dist/index.html" ]; then
+  bun run build
+fi
+if grep -rq "agentation" "$ROOT/dist"; then
+  echo "ERROR: dev-only agentation found in production dist/!" >&2
+  exit 1
+fi
+echo "  ✓ dist/ is clean (zero agentation bytes)"
+
+step "Zero-spawn CLI status & setup dry-run contract"
+status_json=$("$ROOT/bin/reaper" status --json)
+waybar_json=$("$ROOT/bin/reaper" status --waybar)
+printf '%s\n' "$status_json" | grep -q '"version":1'
+printf '%s\n' "$waybar_json" | grep -q '"class":'
+"$ROOT/bin/reaper" setup hyprland --dry-run >/dev/null
+"$ROOT/bin/reaper" setup auto --dry-run >/dev/null
+echo "  ✓ status --json, status --waybar, and setup --dry-run verified"
+
+step "Ephemeral real-bridge API contract suite"
+bun run "$ROOT/scripts/verify-bridge-contract.ts"
+
+step "Headless Cairo overlay proof renders (private TMPDIR)"
+PROOF_TMP=$(mktemp -d "${TMPDIR:-/tmp}/reaper-proofs-XXXXXX")
+trap 'rm -rf "$PROOF_TMP"' EXIT
+REAPER_PROOF_DIR="$PROOF_TMP" cargo test -p reaper-overlay proof::
+echo "  ✓ headless Cairo pill proofs verified cleanly in $PROOF_TMP"
+
+printf '\n\033[1;32m✓ All reaper-rehearse checks passed\033[0m\n'

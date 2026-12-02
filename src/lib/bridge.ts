@@ -156,7 +156,7 @@ export async function fetchProjectTelemetry(projectId: string): Promise<Telemetr
 export async function renderAudioMixRemote(
   projectId: string,
   config: import("./types").AudioMixConfig,
-): Promise<{ preview_audio_path: string | null; lufs: number | null }> {
+): Promise<{ preview_audio_path: string | null; lufs: number | null; revision?: number }> {
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/audio-mix`, {
     method: "POST",
     body: JSON.stringify(config),
@@ -287,16 +287,6 @@ export async function saveReplayBuffer(): Promise<{ ok: boolean; dir: string }> 
 
 export async function stopReplayBuffer(): Promise<RecordingStatus> {
   return httpJson<RecordingStatus>("/api/replay/stop", { method: "POST", body: "{}" });
-}
-
-export async function saveWebcamRecording(
-  projectId: string,
-  dataUrl: string,
-): Promise<{ webcam_path: string }> {
-  return httpJson<{ webcam_path: string }>("/api/media/webcam", {
-    method: "POST",
-    body: JSON.stringify({ project_id: projectId, data_url: dataUrl }),
-  });
 }
 
 export async function saveProjectRemote(

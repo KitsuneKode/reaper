@@ -1,0 +1,23 @@
+/* Drop into ~/.config/waybar/style.css */
+#custom-reaper {
+  padding: 0 10px;
+  border-radius: 999px;
+  font-weight: 600;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+#custom-reaper.recording {
+  background-color: rgba(255, 59, 48, 0.18);
+  color: #ff453a;
+}
+
+#custom-reaper.paused {
+  background-color: rgba(255, 159, 10, 0.18);
+  color: #ff9f0a;
+}
+
+#custom-reaper.idle {
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}

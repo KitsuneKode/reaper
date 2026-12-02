@@ -1,5 +1,4 @@
 export type ThemeMode = "dark" | "light";
-export type AccentId = "amber" | "mono" | "lime" | "coral" | "iris";
 export type CaptureMode = "screenshot" | "video";
 export type CaptureSource = "region" | "window" | "screen";
 export type EasingStyle = "quick" | "smooth" | "mellow";
@@ -71,9 +70,11 @@ export interface FrameStyle {
   radius: number;
   shadow: number;
   inset: number;
-  aspect: "auto" | "16:9" | "4:3" | "1:1" | "9:16";
+  aspect: FrameAspect;
   browser_bar: boolean;
 }
+
+export type FrameAspect = "auto" | "16:9" | "1:1" | "4:5" | "9:16";
 
 export interface WebcamConfig {
   enabled: boolean;

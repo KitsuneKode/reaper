@@ -1,8 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import {
-  saveProjectRemote,
   saveReplayBuffer,
-  saveWebcamRecording,
   startRecording,
   startReplayBuffer,
   stopRecording,
@@ -13,11 +11,10 @@ import {
 import { replayLabel } from "../components/dashboard/model";
 import { errorText } from "../lib/dom";
 import { normalizeProject } from "../lib/presets";
-import { DEFAULT_WEBCAM, type ReaperProject, type VideoProject } from "../lib/types";
+import type { ReaperProject } from "../lib/types";
 import type { CaptureSettings } from "./useCaptureSettings";
 import type { RecordingState } from "./useRecordingStatus";
 import type { ShowToast } from "./useToast";
-import { useWebcamRecorder } from "./useWebcamRecorder";
 
 interface CaptureDeps {
   settings: CaptureSettings;
@@ -26,26 +23,10 @@ interface CaptureDeps {
   showToast: ShowToast;
 }
 
-async function attachWebcam(vid: VideoProject, dataUrl: string): Promise<VideoProject> {
-  const saved = await saveWebcamRecording(vid.id, dataUrl);
-  const withCam: VideoProject = {
-    ...vid,
-    webcam_path: saved.webcam_path,
-    webcam: { ...(vid.webcam ?? DEFAULT_WEBCAM), enabled: true },
-  };
-  const stored = await saveProjectRemote({ ...withCam, kind: "video" });
-  return typeof stored.revision === "number" ? { ...withCam, revision: stored.revision } : withCam;
-}
-
 export function useCaptureActions({ settings, recording, onCaptured, showToast }: CaptureDeps) {
   const { status, setStatus } = recording;
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
-  const onCameraUnavailable = useCallback(
-    () => showToast("Camera unavailable — recording the screen only", { error: true }),
-    [showToast],
-  );
-  const webcam = useWebcamRecorder(onCameraUnavailable);
   const audio = settings.micEnabled ? "both" : "system";
 
   const withBusy = useCallback(async (fn: () => Promise<void>) => {
@@ -75,16 +56,9 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
 
   const finishRecording = async () => {
     try {
-      const [vid, webcamDataUrl] = await Promise.all([stopRecording(), webcam.stop()]);
-      let finalVid = vid;
-      if (webcamDataUrl) {
-        finalVid = await attachWebcam(vid, webcamDataUrl).catch(() => {
-          showToast("Saved the recording without the camera", { error: true });
-          return vid;
-        });
-      }
+      const vid = await stopRecording();
       resetStatus();
-      onCaptured(normalizeProject<ReaperProject>({ ...finalVid, kind: "video" }));
+      onCaptured(normalizeProject<ReaperProject>({ ...vid, kind: "video" }));
     } catch (err) {
       recording.refresh();
       showToast(errorText(err, "Couldn’t stop the recording"), { error: true });
@@ -104,7 +78,6 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
         webcam_enabled: settings.webcamEnabled,
       });
       setStatus(st);
-      if (settings.webcamEnabled) void webcam.start();
     } catch (err) {
       showToast(errorText(err, "Couldn’t start recording"), { error: true });
     }

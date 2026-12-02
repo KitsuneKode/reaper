@@ -1,0 +1,41 @@
+id: io.github.kitsunekode.Reaper
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node22
+base: org.electronjs.Electron2.BaseApp
+base-version: '24.08'
+command: reaper-studio-flatpak
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-videos/Reaper:create
+  - --filesystem=xdg-pictures/Screenshots:create
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.portal.ScreenCast
+  - --talk-name=org.freedesktop.portal.Screenshot
+  - --talk-name=org.freedesktop.FileManager1
+  - --env=ELECTRON_OZONE_PLATFORM_HINT=auto
+modules:
+  - name: reaper-studio
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
+    build-commands:
+      - cargo build --release --locked -p reaper-bridge -p reaper-render -p reaper-mcp
+      - install -Dm755 target/release/reaper-bridge /app/bin/reaper-bridge
+      - install -Dm755 target/release/reaper-render /app/bin/reaper-render
+      - install -Dm755 target/release/reaper-mcp /app/bin/reaper-mcp
+      - install -dm755 /app/share/reaper/dist
+      - cp -r dist/. /app/share/reaper/dist/
+      - install -Dm644 public/favicon.svg /app/share/icons/hicolor/scalable/apps/io.github.kitsunekode.Reaper.svg
+      - install -Dm644 packaging/reaper.desktop /app/share/applications/io.github.kitsunekode.Reaper.desktop
+      - install -Dm755 packaging/flatpak/reaper-studio-flatpak.sh /app/bin/reaper-studio-flatpak
+    sources:
+      - type: dir
+        path: ../..

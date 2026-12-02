@@ -514,6 +514,22 @@ fn save_project_unlocked(
     Ok(path)
 }
 
+fn acquire_project_file_lock(dir: &Path, safe: &str) -> Result<File, std::io::Error> {
+    let lock_dir = dir.join(".locks");
+    fs::create_dir_all(&lock_dir)?;
+    let _ = fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700));
+    let lock_path = lock_dir.join(format!("{safe}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    file.lock()?;
+    Ok(file)
+}
+
 pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std::io::Error> {
     let safe = validate_project_id(project.id())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -521,6 +537,7 @@ pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std:
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_project_file_lock(dir, &safe)?;
     save_project_unlocked(dir, &safe, project)
 }
 
@@ -535,6 +552,7 @@ pub fn save_project_cas(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_project_file_lock(dir, &safe)?;
     let existing_rev = match load_project(dir, &safe) {
         Ok(p) => Some(p.revision()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -591,6 +609,35 @@ pub fn load_project(dir: &Path, id: &str) -> Result<ReaperProject, std::io::Erro
     serde_json::from_str(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+pub fn resolve_canvas_dims(src_w: u32, src_h: u32, aspect: Option<&str>, pad: u32) -> (u32, u32) {
+    let even = |v: u32| (v.max(2) / 2) * 2;
+    match aspect.unwrap_or("auto").trim() {
+        "16:9" => (1920, 1080),
+        "1:1" => (1080, 1080),
+        "4:5" => (1080, 1350),
+        "9:16" => (1080, 1920),
+        _ => (
+            even(src_w.saturating_add(pad.saturating_mul(2))),
+            even(src_h.saturating_add(pad.saturating_mul(2))),
+        ),
+    }
+}
+
+fn remove_owned_media_path(mdir: &Path, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    let Ok(canon_mdir) = mdir.canonicalize() else {
+        return;
+    };
+    let candidate = Path::new(raw);
+    if let Ok(canon) = candidate.canonicalize() {
+        if canon.starts_with(&canon_mdir) && canon.is_file() {
+            let _ = fs::remove_file(canon);
+        }
+    }
+}
+
 pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
     let safe = validate_project_id(id)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -598,9 +645,56 @@ pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_project_file_lock(dir, &safe)?;
     let path = dir.join(format!("{safe}.reaper.json"));
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ReaperProject>(&raw).ok());
     if path.exists() {
         fs::remove_file(path)?;
+    }
+    let rev_dir = dir.join("revisions");
+    let prefix = format!("{safe}-r");
+    if let Ok(entries) = fs::read_dir(&rev_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
+            {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    if let Some(proj) = existing {
+        let mdir = media_dir();
+        match proj {
+            ReaperProject::Video(v) => {
+                remove_owned_media_path(&mdir, &v.video_path);
+                for p in [
+                    v.proxy_path.as_deref(),
+                    v.peaks_path.as_deref(),
+                    v.poster_path.as_deref(),
+                    v.webcam_path.as_deref(),
+                    v.telemetry_path.as_deref(),
+                    v.preview_audio_path.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    remove_owned_media_path(&mdir, p);
+                }
+                for track in &v.monitor_tracks {
+                    remove_owned_media_path(&mdir, &track.video_path);
+                    if let Some(ref pp) = track.proxy_path {
+                        remove_owned_media_path(&mdir, pp);
+                    }
+                }
+            }
+            ReaperProject::Screenshot(s) => {
+                remove_owned_media_path(&mdir, &s.image_path);
+            }
+        }
     }
     Ok(())
 }
@@ -809,5 +903,53 @@ mod tests {
         assert!(validate_project_id("vid-12345").is_ok());
         assert!(validate_project_id("../escape").is_err());
         assert!(validate_project_id("vid.evil").is_err());
+    }
+
+    #[test]
+    fn resolve_canvas_dims_returns_standard_aspect_canvases() {
+        assert_eq!(
+            resolve_canvas_dims(1920, 1080, Some("16:9"), 96),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_canvas_dims(1920, 1080, Some("1:1"), 96),
+            (1080, 1080)
+        );
+        assert_eq!(
+            resolve_canvas_dims(1920, 1080, Some("4:5"), 96),
+            (1080, 1350)
+        );
+        assert_eq!(
+            resolve_canvas_dims(1920, 1080, Some("9:16"), 96),
+            (1080, 1920)
+        );
+        assert_eq!(resolve_canvas_dims(1920, 1080, None, 64), (2048, 1208));
+    }
+
+    #[test]
+    fn delete_project_removes_manifest_and_revision_snapshots() {
+        let tmp = std::env::temp_dir().join(format!("reaper-del-{}", Uuid::new_v4()));
+        let shot = ReaperProject::Screenshot(ScreenshotProject {
+            id: "shot-del-1".into(),
+            revision: 0,
+            title: "bye".into(),
+            created_at: now_iso(),
+            image_path: "/tmp/non-owned-file.png".into(),
+            picture_path: None,
+            ocr_text: None,
+            width: 800,
+            height: 600,
+            backdrop: BackdropConfig::default(),
+            frame: FrameStyle::default(),
+            annotations: vec![],
+            crop: None,
+        });
+        save_project_cas(&tmp, &shot, None).unwrap();
+        let snap = tmp.join("revisions/shot-del-1-r00000001.json");
+        assert!(snap.exists());
+        delete_project(&tmp, "shot-del-1").unwrap();
+        assert!(!tmp.join("shot-del-1.reaper.json").exists());
+        assert!(!snap.exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

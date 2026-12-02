@@ -1,7 +1,9 @@
 import { Copy, ScanText, SquarePen, Trash2 } from "lucide-react";
 import { AnimatePresence, m } from "motion/react";
 import { type DragEvent, useState } from "react";
+import { Spinner } from "@/components/ui/spinner";
 import { useFlash } from "../../hooks/useFlash";
+import { SPRING_SNAPPY } from "../../lib/motionTokens";
 import { shotGeometry } from "../../editor/annotations";
 import { mediaUrl, ocrImageRemote } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
@@ -10,8 +12,8 @@ import { isSampleProject } from "../../lib/presets";
 import { copyScreenshot, shotFilePath } from "../../lib/shotActions";
 import { relativeTime } from "../../lib/time";
 import type { ReaperProject, ScreenshotProject } from "../../lib/types";
+import { Hint } from "../hint";
 import { ProjectThumb } from "../ProjectThumb";
-import { Spinner } from "../ui";
 import { IconAction, RevealAction } from "./LibraryParts";
 import { fileUrlFor } from "./model";
 import type { ToastFn } from "./types";
@@ -108,7 +110,7 @@ function ShotFlash({ busy, copied }: { busy: ShotBusy; copied: boolean }) {
           initial={{ opacity: 0, scale: 0.96 }}
           animate={{ opacity: 1, scale: 1 }}
           exit={{ opacity: 0, transition: { duration: 0.16 } }}
-          transition={{ type: "spring", stiffness: 600, damping: 40 }}
+          transition={SPRING_SNAPPY}
         >
           {busy ? <Spinner /> : <Copy strokeWidth={2} />}
           {FLASH_LABEL[state]}
@@ -135,25 +137,28 @@ export function ScreenshotCard({
 
   return (
     <li className="shot-card">
-      <button
-        type="button"
-        className="shot-frame"
-        style={{ aspectRatio: `${geo.outW} / ${geo.outH}` }}
-        aria-label={`Copy ${project.title || "screenshot"} to the clipboard`}
-        aria-busy={busy !== null}
-        title="Click to copy · double-click to edit"
-        draggable={Boolean(filePath)}
-        onDragStart={(e) => startFileDrag(e, filePath)}
-        onClick={() => void copy()}
-        onDoubleClick={onOpen}
-      >
-        <ProjectThumb project={project} />
-        <ShotFlash busy={busy} copied={copied} />
-      </button>
-      <div className="card-meta">
-        <button type="button" className="card-title" title={title} onClick={onOpen}>
-          {title}
+      <Hint label="Click to copy · double-click to edit">
+        <button
+          type="button"
+          className="shot-frame"
+          style={{ aspectRatio: `${geo.outW} / ${geo.outH}` }}
+          aria-label={`Copy ${project.title || "screenshot"} to the clipboard`}
+          aria-busy={busy !== null}
+          draggable={Boolean(filePath)}
+          onDragStart={(e) => startFileDrag(e, filePath)}
+          onClick={() => void copy()}
+          onDoubleClick={onOpen}
+        >
+          <ProjectThumb project={project} />
+          <ShotFlash busy={busy} copied={copied} />
         </button>
+      </Hint>
+      <div className="card-meta">
+        <Hint label={title}>
+          <button type="button" className="card-title" onClick={onOpen}>
+            {title}
+          </button>
+        </Hint>
         <span className="card-sub tnum">
           {sample ? "Sample · " : ""}
           <span className="mono">

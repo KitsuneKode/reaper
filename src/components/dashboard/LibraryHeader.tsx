@@ -1,8 +1,12 @@
 import { Moon, Search, Settings2, Sun, X } from "lucide-react";
+import { Separator } from "@/components/ui/separator";
 import type { RefObject } from "react";
 import { folderRevealTarget } from "../../lib/files";
 import { BrandMark } from "../Brand";
-import { Segmented } from "../ui";
+import { Button } from "@/components/ui/button";
+import { Kbd } from "@/components/ui/kbd";
+import { SegmentedControl } from "../fields";
+import { Hint } from "../hint";
 import { CaptureControls } from "./CaptureControls";
 import { FolderHint } from "./LibraryParts";
 import type { DashboardProps, Space } from "./types";
@@ -14,19 +18,16 @@ interface LibraryHeaderProps extends DashboardProps {
   query: string;
   onQueryChange: (q: string) => void;
   searchRef: RefObject<HTMLInputElement | null>;
-  settingsOpen: boolean;
   onOpenSettings: () => void;
 }
 
 function EngineDot({ connected }: { connected: boolean }) {
   return (
-    <span
-      className="lib-engine"
-      data-ok={connected ? "true" : "false"}
-      title={connected ? "Engine ready" : "Engine offline — run reaper bridge"}
-    >
-      <span className="sr-only">{connected ? "Engine ready" : "Engine offline"}</span>
-    </span>
+    <Hint label={connected ? "Engine ready" : "Engine is starting"}>
+      <span className="lib-engine" data-ok={connected ? "true" : "false"}>
+        <span className="sr-only">{connected ? "Engine ready" : "Engine is starting"}</span>
+      </span>
+    </Hint>
   );
 }
 
@@ -64,9 +65,9 @@ function LibrarySearch({
         autoComplete="off"
       />
       {query ? (
-        <button
-          type="button"
-          className="lib-search-clear"
+        <Button
+          variant="ghost"
+          size="icon-xs"
           aria-label="Clear search"
           onClick={() => {
             onQueryChange("");
@@ -74,18 +75,16 @@ function LibrarySearch({
           }}
         >
           <X strokeWidth={2} />
-        </button>
+        </Button>
       ) : (
-        <span className="kbd lib-search-kbd" aria-hidden="true">
-          /
-        </span>
+        <Kbd aria-hidden="true">/</Kbd>
       )}
     </label>
   );
 }
 
 export function LibraryHeader(props: LibraryHeaderProps) {
-  const { space, counts, theme, onThemeChange, capabilities, settingsOpen } = props;
+  const { space, counts, theme, onThemeChange, capabilities } = props;
   const dark = theme === "dark";
   const target = capabilities.bridge_connected
     ? folderRevealTarget(space, props.projects, props.lastExportPath)
@@ -99,7 +98,7 @@ export function LibraryHeader(props: LibraryHeaderProps) {
       </div>
 
       <nav className="lib-spaces" aria-label="Library">
-        <Segmented<Space>
+        <SegmentedControl<Space>
           label="Library space"
           value={space}
           onChange={props.onSpaceChange}
@@ -116,27 +115,29 @@ export function LibraryHeader(props: LibraryHeaderProps) {
 
       <div className="lib-actions">
         <LibrarySearch {...props} />
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon pressable lib-hide-sm"
-          aria-label={dark ? "Use light appearance" : "Use dark appearance"}
-          title={dark ? "Light appearance" : "Dark appearance"}
-          onClick={() => onThemeChange(dark ? "light" : "dark")}
-        >
-          {dark ? <Sun strokeWidth={1.75} /> : <Moon strokeWidth={1.75} />}
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon pressable"
-          aria-label="Settings"
-          title="Settings"
-          aria-haspopup="dialog"
-          aria-expanded={settingsOpen}
-          onClick={props.onOpenSettings}
-        >
-          <Settings2 strokeWidth={1.75} />
-        </button>
-        <span className="lib-sep" aria-hidden="true" />
+        <Hint label={dark ? "Light appearance" : "Dark appearance"}>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="lib-hide-sm"
+            aria-label={dark ? "Use light appearance" : "Use dark appearance"}
+            onClick={() => onThemeChange(dark ? "light" : "dark")}
+          >
+            {dark ? <Sun strokeWidth={1.75} /> : <Moon strokeWidth={1.75} />}
+          </Button>
+        </Hint>
+        <Hint label="Settings">
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Settings"
+            aria-haspopup="dialog"
+            onClick={props.onOpenSettings}
+          >
+            <Settings2 strokeWidth={1.75} />
+          </Button>
+        </Hint>
+        <Separator orientation="vertical" className="lib-sep" />
         <CaptureControls {...props} />
       </div>
     </header>

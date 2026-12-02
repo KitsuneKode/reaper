@@ -1,5 +1,6 @@
 import { Mic, Music, RotateCcw, Sparkles, ZoomIn } from "lucide-react";
 import { type CSSProperties, type KeyboardEvent, type PointerEvent, useMemo, useRef } from "react";
+import { Hint } from "../../components/hint";
 import { formatTimecode } from "../../lib/spring";
 import type { ChapterMarker, MonitorSwitch, VideoProject, ZoomKeyframe } from "../../lib/types";
 import { WAVE_H } from "./constants";
@@ -41,23 +42,23 @@ export function TimelineRuler({
         </span>
       ))}
       {chapters.slice(1).map((ch) => (
-        <span
-          key={ch.t_ms}
-          className="ve-ruler-chapter"
-          style={{ left: pctOf(ch.t_ms, totalDur) }}
-          title={ch.title}
-        />
+        <Hint key={ch.t_ms} label={ch.title}>
+          <span className="ve-ruler-chapter" style={{ left: pctOf(ch.t_ms, totalDur) }} />
+        </Hint>
       ))}
       {switches.map((sw) => (
-        <span
+        <Hint
           key={`m-${sw.t_ms}`}
-          className="ve-ruler-monitor"
-          style={{
-            left: pctOf(sw.t_ms, totalDur),
-            width: `max(4px, ${pctOf(transitionMs, totalDur)})`,
-          }}
-          title={`${sw.from_monitor} → ${sw.to_monitor} at ${formatTimecode(sw.t_ms)}`}
-        />
+          label={`${sw.from_monitor} → ${sw.to_monitor} at ${formatTimecode(sw.t_ms)}`}
+        >
+          <span
+            className="ve-ruler-monitor"
+            style={{
+              left: pctOf(sw.t_ms, totalDur),
+              width: `max(4px, ${pctOf(transitionMs, totalDur)})`,
+            }}
+          />
+        </Hint>
       ))}
     </div>
   );
@@ -132,25 +133,27 @@ function TrimHandle({
     handlers.onNudge(side, (e.shiftKey ? 1000 : 100) * (e.key === "ArrowRight" ? 1 : -1));
   };
   return (
-    <button
-      type="button"
-      className={copy.className}
-      aria-label={`${copy.label} ${formatTimecode(ms)}. Arrow keys nudge.`}
-      title={copy.title}
-      onPointerDown={(e) => {
-        if (e.button !== 0) return;
-        e.stopPropagation();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        dragRef.current = e.pointerId;
-        handlers.onGrab();
-      }}
-      onPointerMove={(e) => {
-        if (dragRef.current === e.pointerId) handlers.onTrim(side, handlers.msAtClientX(e.clientX));
-      }}
-      onPointerUp={release}
-      onPointerCancel={release}
-      onKeyDown={onKeyDown}
-    />
+    <Hint label={copy.title}>
+      <button
+        type="button"
+        className={copy.className}
+        aria-label={`${copy.label} ${formatTimecode(ms)}. Arrow keys nudge.`}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragRef.current = e.pointerId;
+          handlers.onGrab();
+        }}
+        onPointerMove={(e) => {
+          if (dragRef.current === e.pointerId)
+            handlers.onTrim(side, handlers.msAtClientX(e.clientX));
+        }}
+        onPointerUp={release}
+        onPointerCancel={release}
+        onKeyDown={onKeyDown}
+      />
+    </Hint>
   );
 }
 
@@ -197,17 +200,17 @@ export function VideoTrackRow({
         </span>
       ))}
       {project.trim.cuts.map(([c0, c1], idx) => (
-        <button
-          key={`${c0}-${c1}`}
-          type="button"
-          className="ve-cut"
-          style={{ left: pctOf(c0, totalDur), width: `max(8px, ${pctOf(c1 - c0, totalDur)})` }}
-          aria-label={`Restore pause ${formatTimecode(c0)} to ${formatTimecode(c1)}`}
-          title="Cut pause · click to restore"
-          onClick={() => onRestoreCut(idx)}
-        >
-          <RotateCcw strokeWidth={2} />
-        </button>
+        <Hint key={`${c0}-${c1}`} label="Cut pause · click to restore">
+          <button
+            type="button"
+            className="ve-cut"
+            style={{ left: pctOf(c0, totalDur), width: `max(8px, ${pctOf(c1 - c0, totalDur)})` }}
+            aria-label={`Restore pause ${formatTimecode(c0)} to ${formatTimecode(c1)}`}
+            onClick={() => onRestoreCut(idx)}
+          >
+            <RotateCcw strokeWidth={2} />
+          </button>
+        </Hint>
       ))}
     </div>
   );
@@ -322,14 +325,15 @@ export function ZoomTrackRow({
         <span className="ve-track-hint">Press Z to add a zoom at the playhead</span>
       )}
       {musicName && (
-        <span
-          className="ve-music"
-          data-ducked={ducked ? "true" : "false"}
-          style={{ left: geo.trimStartPx, width: geo.trimWidthPx }}
-          title={`${musicName}${ducked ? " · auto-ducked under voice" : ""}`}
-        >
-          <Music strokeWidth={2.5} aria-hidden="true" />
-        </span>
+        <Hint label={`${musicName}${ducked ? " · auto-ducked under voice" : ""}`}>
+          <span
+            className="ve-music"
+            data-ducked={ducked ? "true" : "false"}
+            style={{ left: geo.trimStartPx, width: geo.trimWidthPx }}
+          >
+            <Music strokeWidth={2.5} aria-hidden="true" />
+          </span>
+        </Hint>
       )}
       {zooms.map((z) => (
         <ZoomPill
