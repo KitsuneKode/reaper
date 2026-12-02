@@ -94,6 +94,20 @@
               "gap-0",
               "ve-inspector-inner"
             ]
+          },
+          {
+            "pattern": "^SidebarProvider$",
+            "allow": [
+              "layout",
+              "lib"
+            ]
+          },
+          {
+            "pattern": "^SidebarInset$",
+            "allow": [
+              "layout",
+              "lib-main"
+            ]
           }
         ]
       }

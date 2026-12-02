@@ -30,6 +30,20 @@ pub struct AudioMixConfig {
     pub music_gain: f32,
     #[serde(default = "default_true")]
     pub auto_duck_music: bool,
+    #[serde(default)]
+    pub voiceovers: Vec<VoiceOverClip>,
+}
+
+/// A narration take recorded in the Studio, placed on the source timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceOverClip {
+    pub id: String,
+    pub path: String,
+    pub start_ms: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default = "default_gain")]
+    pub gain: f32,
 }
 
 fn default_true() -> bool {
@@ -57,6 +71,7 @@ impl Default for AudioMixConfig {
             music_path: None,
             music_gain: 0.25,
             auto_duck_music: true,
+            voiceovers: Vec::new(),
         }
     }
 }
@@ -279,7 +294,11 @@ pub fn has_unmuted_source_audio(
     cfg: &AudioMixConfig,
     audio_tracks: &[String],
 ) -> Result<bool> {
-    let music = cfg.music_gain > 0.0 && cfg.music_path.as_ref().is_some_and(|p| !p.is_empty());
+    let music = cfg.music_gain > 0.0 && cfg.music_path.as_ref().is_some_and(|p| !p.is_empty())
+        || cfg
+            .voiceovers
+            .iter()
+            .any(|v| v.gain > 0.0 && !v.path.is_empty());
     let count = probe_audio_stream_count(path)?;
     if count == 0 {
         return Ok(music);
@@ -525,6 +544,30 @@ fn decode_studio_tracks(
     Ok((system, mic))
 }
 
+/// Lays narration takes onto the source timeline, cleaned like the mic and scaled by their gain.
+pub fn place_voiceovers(clips: &[VoiceOverClip], source_len: usize) -> Result<Vec<f32>> {
+    if clips.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0.0f32; source_len];
+    for clip in clips.iter().filter(|c| c.gain > 0.0 && !c.path.is_empty()) {
+        let mut pcm = decode_audio_stream_f32(Path::new(&clip.path), 0)
+            .with_context(|| format!("failed to decode voice-over {}", clip.id))?;
+        apply_highpass_80hz(&mut pcm);
+        apply_rnnoise_stereo(&mut pcm);
+        apply_vocal_compressor(&mut pcm);
+        let offset = (clip.start_ms as usize * SAMPLE_RATE as usize / 1000) * CHANNELS;
+        let end = offset + pcm.len();
+        if out.len() < end {
+            out.resize(end, 0.0);
+        }
+        for (dst, src) in out[offset..end].iter_mut().zip(pcm) {
+            *dst += src * clip.gain;
+        }
+    }
+    Ok(out)
+}
+
 /// Renders the Studio audio mix for a source without track-role metadata.
 pub fn render_studio_mix(
     video_path: &Path,
@@ -546,7 +589,8 @@ pub fn render_studio_mix_with_tracks(
     let has_music =
         cfg.music_gain > 0.0 && cfg.music_path.as_deref().is_some_and(|p| !p.is_empty());
     let (mut sys, mut mic) = decode_studio_tracks(video_path, audio_tracks)?;
-    if sys.is_empty() && mic.is_empty() && !has_music {
+    let narration = place_voiceovers(&cfg.voiceovers, sys.len().max(mic.len()))?;
+    if sys.is_empty() && mic.is_empty() && narration.is_empty() && !has_music {
         bail!("video has no audio streams");
     }
 
@@ -569,31 +613,62 @@ pub fn render_studio_mix_with_tracks(
     drop(mic);
     let mut mixed = assemble_edl_audio(&sys, edl);
     drop(sys);
+    let narration = assemble_edl_audio(&narration, edl);
 
-    let min_samples = if has_music && mixed.is_empty() && edited_mic.is_empty() {
-        let kept_ms: u64 = edl
-            .segments_ms
-            .iter()
-            .map(|(a, b)| b.saturating_sub(*a))
-            .sum();
-        let kept_secs = (kept_ms as f64) / 1000.0;
-        ((kept_secs * SAMPLE_RATE as f64).round() as usize).saturating_mul(CHANNELS)
-    } else {
-        0
-    };
-    mixed.resize(mixed.len().max(edited_mic.len()).max(min_samples), 0.0);
+    let min_samples =
+        if has_music && mixed.is_empty() && edited_mic.is_empty() && narration.is_empty() {
+            let kept_ms: u64 = edl
+                .segments_ms
+                .iter()
+                .map(|(a, b)| b.saturating_sub(*a))
+                .sum();
+            let kept_secs = (kept_ms as f64) / 1000.0;
+            ((kept_secs * SAMPLE_RATE as f64).round() as usize).saturating_mul(CHANNELS)
+        } else {
+            0
+        };
+    mixed.resize(
+        mixed
+            .len()
+            .max(edited_mic.len())
+            .max(narration.len())
+            .max(min_samples),
+        0.0,
+    );
     for (index, sample) in mixed.iter_mut().enumerate() {
         let mic = edited_mic.get(index).copied().unwrap_or(0.0) * mic_gain;
-        *sample = *sample * cfg.system_gain + mic;
+        let voice_over = narration.get(index).copied().unwrap_or(0.0);
+        *sample = *sample * cfg.system_gain + mic + voice_over;
     }
 
     if cfg.music_gain > 0.0 {
         if let Some(music_p) = cfg.music_path.as_deref().filter(|s| !s.is_empty()) {
             let music_pcm = decode_audio_stream_f32(Path::new(music_p), 0)
                 .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
+            let voice_detector: Vec<f32>;
+            let detector: &[f32] = if narration.is_empty() {
+                if mic_gain > 0.0 {
+                    &edited_mic
+                } else {
+                    &[]
+                }
+            } else {
+                let live_mic = if mic_gain > 0.0 {
+                    edited_mic.as_slice()
+                } else {
+                    &[]
+                };
+                voice_detector = (0..mixed.len())
+                    .map(|i| {
+                        live_mic.get(i).copied().unwrap_or(0.0)
+                            + narration.get(i).copied().unwrap_or(0.0)
+                    })
+                    .collect();
+                &voice_detector
+            };
             mix_with_ducked_music(
                 &mut mixed,
-                if mic_gain > 0.0 { &edited_mic } else { &[] },
+                detector,
                 &music_pcm,
                 cfg.music_gain,
                 cfg.auto_duck_music,
@@ -602,6 +677,7 @@ pub fn render_studio_mix_with_tracks(
     }
 
     drop(edited_mic);
+    drop(narration);
 
     let final_lufs = if cfg.normalize_lufs {
         normalize_ebu_r128(&mut mixed, cfg.target_lufs)?
@@ -733,6 +809,30 @@ mod tests {
         let lead_in = &samples[..2 * 48_000 * 4 / 10];
         let peak = lead_in.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
         assert!(peak < 0.01, "lead-in should be silent, peak {peak}");
+        Ok(())
+    }
+
+    #[test]
+    fn voiceover_lands_at_its_start_and_is_silent_before() -> Result<()> {
+        let fixture = AudioFixture::new()?;
+        let input = fixture.sine_wave()?;
+        let clip = VoiceOverClip {
+            id: "vo-1".into(),
+            path: input.to_string_lossy().into_owned(),
+            start_ms: 500,
+            duration_ms: 2000,
+            gain: 1.0,
+        };
+        let placed = place_voiceovers(std::slice::from_ref(&clip), 0)?;
+        let lead = (SAMPLE_RATE as usize / 2) * CHANNELS;
+        assert!(placed.len() >= lead + SAMPLE_RATE as usize * CHANNELS);
+        assert!(placed[..lead].iter().all(|v| *v == 0.0));
+        let peak = placed[lead..].iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.05, "voice-over should be audible, peak {peak}");
+
+        let muted = VoiceOverClip { gain: 0.0, ..clip };
+        assert!(place_voiceovers(&[muted], 10)?.iter().all(|v| *v == 0.0));
+        assert!(place_voiceovers(&[], 10)?.is_empty());
         Ok(())
     }
 

@@ -4,7 +4,7 @@
     "sans": ["Geist Variable", "Geist Fallback", "ui-sans-serif", "system-ui", "sans-serif"],
     "display": ["Geist Variable", "Geist Fallback", "ui-sans-serif", "system-ui", "sans-serif"],
     "mono": ["Geist Mono Variable", "Geist Mono Fallback", "ui-monospace", "monospace"],
-    "serif": ["Instrument Serif", "Georgia", "serif"]
+    "serif": ["Georgia", "serif"]
   },
   "text": {
     "2xs": {
@@ -78,12 +78,14 @@
   },
   "ease": {
     "out": [0.23, 1, 0.32, 1],
-    "in-out": [0.77, 0, 0.175, 1]
+    "in-out": [0.77, 0, 0.175, 1],
+    "key": [0.6, 0.6, 0, 1]
   },
   "duration": {
     "fast": 120,
     "base": 180,
-    "slow": 280
+    "slow": 280,
+    "press": 75
   },
   "color": {
     "dark": {
@@ -103,14 +105,14 @@
       "ink-2": "oklch(0.735 0.010 265)",
       "ink-3": "oklch(0.645 0.012 265)",
       "ink-4": "oklch(0.460 0.012 265)",
-      "primary": "oklch(0.6243 0.2056 255.49)",
-      "primary-hover": "oklch(0.685 0.170 253.0)",
-      "primary-fill": "oklch(0.5296 0.1899 257.24)",
-      "primary-fill-hover": "oklch(0.5610 0.1994 257.04)",
+      "primary": "oklch(0.640 0.180 272)",
+      "primary-hover": "oklch(0.690 0.160 272)",
+      "primary-fill": "oklch(0.560 0.190 272)",
+      "primary-fill-hover": "oklch(0.600 0.180 272)",
       "primary-foreground": "oklch(1 0 0)",
-      "primary-ink": "oklch(0.700 0.160 253.0)",
-      "primary-soft": "oklch(0.6243 0.2056 255.49 / 0.16)",
-      "primary-line": "oklch(0.6243 0.2056 255.49 / 0.55)",
+      "primary-ink": "oklch(0.760 0.120 272)",
+      "primary-soft": "oklch(0.640 0.180 272 / 0.16)",
+      "primary-line": "oklch(0.640 0.180 272 / 0.55)",
       "danger": "oklch(0.663 0.224 28.3)",
       "danger-ink": "oklch(0.707 0.185 25.9)",
       "danger-soft": "oklch(0.663 0.224 28.3 / 0.14)",
@@ -143,7 +145,11 @@
       "range-thumb-ring": "0 0 0 0.5px oklch(0 0 0 / 0.6), 0 1px 3px oklch(0 0 0 / 0.5)",
       "annot-halo": "oklch(1 0 0)",
       "annot-spot": "oklch(0.13 0.01 280 / 0.56)",
-      "annot-spot-line": "oklch(1 0 0 / 0.28)"
+      "annot-spot-line": "oklch(1 0 0 / 0.28)",
+      "elev-key": "inset 0 1px 0 oklch(1 0 0 / 0.95), inset 0 1px 2px -0.5px oklch(1 0 0 / 0.8), inset 0 12px 16px -10px oklch(1 0 0 / 0.7), inset 0 -12px 16px -10px oklch(0 0 0 / 0.24), inset 0 -1px 2px -1px oklch(0 0 0 / 0.14), 0 0 0 1px oklch(0 0 0 / 0.4), 0 .5px .5px oklch(0 0 0 / 0.16), 0 2px 2px -1px oklch(0 0 0 / 0.12), 0 3px 3px -1.5px oklch(0 0 0 / 0.10), 0 5px 5px -2.5px oklch(0 0 0 / 0.08), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)",
+      "elev-key-soft": "inset 0 1px 0 oklch(1 0 0 / 0.12), inset 0 1px 2px -0.5px oklch(1 0 0 / 0.10), inset 0 8px 24px -4px oklch(1 0 0 / 0.06), inset 0 -4px 12px -4px oklch(1 0 0 / 0.08), 0 0 0 1px oklch(0 0 0 / 0.35), 0 .5px .5px oklch(0 0 0 / 0.16), 0 2px 2px -1px oklch(0 0 0 / 0.12), 0 3px 3px -1.5px oklch(0 0 0 / 0.10), 0 5px 5px -2.5px oklch(0 0 0 / 0.08), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)",
+      "elev-key-line": "inset 0 8px 24px -4px oklch(1 0 0 / 0.04), inset 0 -4px 12px -4px oklch(1 0 0 / 0.05), inset 0 0 0 1px oklch(1 0 0 / 0.10), 0 .5px .5px oklch(0 0 0 / 0.16), 0 2px 2px -1px oklch(0 0 0 / 0.12), 0 3px 3px -1.5px oklch(0 0 0 / 0.10), 0 5px 5px -2.5px oklch(0 0 0 / 0.08), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)",
+      "elev-key-accent": "inset 0 1px 0 oklch(1 0 0 / 0.20), inset 0 1px 2px -0.5px oklch(1 0 0 / 0.16), inset 0 8px 24px -4px oklch(1 0 0 / 0.14), inset 0 -4px 12px -4px oklch(0 0 0 / 0.10), 0 0 0 1px oklch(0 0 0 / 0.40), 0 .5px .5px oklch(0 0 0 / 0.16), 0 2px 2px -1px oklch(0 0 0 / 0.12), 0 3px 3px -1.5px oklch(0 0 0 / 0.10), 0 5px 5px -2.5px oklch(0 0 0 / 0.08), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)"
     },
     "light": {
       "canvas": "oklch(0.982 0.002 265)",
@@ -162,14 +168,14 @@
       "ink-2": "oklch(0.430 0.014 265)",
       "ink-3": "oklch(0.520 0.014 265)",
       "ink-4": "oklch(0.720 0.010 265)",
-      "primary": "oklch(0.6028 0.2177 257.42)",
-      "primary-hover": "oklch(0.560 0.205 257.2)",
-      "primary-fill": "oklch(0.5610 0.1994 257.04)",
-      "primary-fill-hover": "oklch(0.5133 0.1819 256.95)",
+      "primary": "oklch(0.520 0.200 272)",
+      "primary-hover": "oklch(0.470 0.190 272)",
+      "primary-fill": "oklch(0.520 0.200 272)",
+      "primary-fill-hover": "oklch(0.470 0.190 272)",
       "primary-foreground": "oklch(1 0 0)",
-      "primary-ink": "oklch(0.513 0.182 257.0)",
-      "primary-soft": "oklch(0.6028 0.2177 257.42 / 0.12)",
-      "primary-line": "oklch(0.6028 0.2177 257.42 / 0.50)",
+      "primary-ink": "oklch(0.480 0.190 272)",
+      "primary-soft": "oklch(0.520 0.200 272 / 0.10)",
+      "primary-line": "oklch(0.520 0.200 272 / 0.45)",
       "danger": "oklch(0.654 0.232 28.7)",
       "danger-ink": "oklch(0.553 0.225 27.3)",
       "danger-soft": "oklch(0.654 0.232 28.7 / 0.10)",
@@ -202,7 +208,11 @@
       "range-thumb-ring": "0 0 0 0.5px oklch(0 0 0 / 0.22), 0 1px 3px oklch(0 0 0 / 0.18)",
       "annot-halo": "oklch(1 0 0)",
       "annot-spot": "oklch(0.13 0.01 280 / 0.56)",
-      "annot-spot-line": "oklch(1 0 0 / 0.28)"
+      "annot-spot-line": "oklch(1 0 0 / 0.28)",
+      "elev-key": "inset 0 1px 0 oklch(1 0 0 / 0.14), inset 0 1px 2px -0.5px oklch(1 0 0 / 0.12), inset 0 8px 24px -4px oklch(1 0 0 / 0.10), inset 0 -4px 12px -4px oklch(1 0 0 / 0.06), 0 0 0 1px oklch(0.12 0.006 265), 0 .5px .5px oklch(0 0 0 / 0.08), 0 2px 2px -1px oklch(0 0 0 / 0.08), 0 3px 3px -1.5px oklch(0 0 0 / 0.08), 0 5px 5px -2.5px oklch(0 0 0 / 0.07), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)",
+      "elev-key-soft": "inset 0 1px 0 oklch(1 0 0 / 0.90), inset 0 1px 2px -0.5px oklch(1 0 0 / 0.70), inset 0 -6px 12px -6px oklch(0 0 0 / 0.04), inset 0 -1px 0 oklch(0 0 0 / 0.05), 0 0 0 1px oklch(0 0 0 / 0.06), 0 .5px .5px oklch(0 0 0 / 0.08), 0 2px 2px -1px oklch(0 0 0 / 0.08), 0 3px 3px -1.5px oklch(0 0 0 / 0.08), 0 5px 5px -2.5px oklch(0 0 0 / 0.07), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)",
+      "elev-key-line": "inset 0 -1px 0 oklch(0 0 0 / 0.05), inset 0 -6px 12px -6px oklch(0 0 0 / 0.035), 0 0 0 1px oklch(0 0 0 / 0.07), 0 .5px .5px oklch(0 0 0 / 0.08), 0 2px 2px -1px oklch(0 0 0 / 0.08), 0 3px 3px -1.5px oklch(0 0 0 / 0.08), 0 5px 5px -2.5px oklch(0 0 0 / 0.07), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)",
+      "elev-key-accent": "inset 0 1px 0 oklch(1 0 0 / 0.18), inset 0 1px 2px -0.5px oklch(1 0 0 / 0.14), inset 0 8px 24px -4px oklch(1 0 0 / 0.12), inset 0 -4px 12px -4px oklch(0 0 0 / 0.08), 0 0 0 1px oklch(0.36 0.17 272), 0 .5px .5px oklch(0 0 0 / 0.08), 0 2px 2px -1px oklch(0 0 0 / 0.08), 0 3px 3px -1.5px oklch(0 0 0 / 0.08), 0 5px 5px -2.5px oklch(0 0 0 / 0.07), 0 8px 8px -3px oklch(0 0 0 / 0.06), 0 12px 12px -6px oklch(0 0 0 / 0.05)"
     }
   },
   "semantic": {
@@ -226,7 +236,15 @@
     "primary-bg-hover": "primary-fill-hover",
     "primary-fg": "primary-foreground",
     "shadow-raised": "elev-raised",
-    "shadow-pop": "elev-pop"
+    "shadow-pop": "elev-pop",
+    "sidebar": "stage",
+    "sidebar-foreground": "ink-1",
+    "sidebar-primary": "ink-1",
+    "sidebar-primary-foreground": "canvas",
+    "sidebar-accent": "well",
+    "sidebar-accent-foreground": "ink-1",
+    "sidebar-border": "line",
+    "sidebar-ring": "primary"
   },
   "overlay": [
     "canvas",

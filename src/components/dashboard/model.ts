@@ -1,3 +1,5 @@
+import type { ReaperProject } from "../../lib/types";
+import { isSampleProject } from "../../lib/presets";
 import { plural, relativeTime } from "../../lib/time";
 import type {
   CaptureCapabilities,
@@ -49,4 +51,13 @@ export function pillPrimaryLabel(status: RecordingStatus, mode: CaptureMode): st
 
 export function replayLabel(seconds: number): string {
   return seconds >= 60 ? `${seconds / 60} min` : `${seconds} s`;
+}
+
+const RECENT_LIMIT = 5;
+
+export function recentProjects(projects: ReaperProject[], limit = RECENT_LIMIT): ReaperProject[] {
+  return projects
+    .filter((p) => !isSampleProject(p))
+    .toSorted((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, limit);
 }

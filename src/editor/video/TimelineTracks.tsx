@@ -1,4 +1,4 @@
-import { Mic, Music, RotateCcw, Sparkles, ZoomIn } from "lucide-react";
+import { Mic, Music, RotateCcw, Sparkles, X, ZoomIn } from "lucide-react";
 import {
   type CSSProperties,
   type KeyboardEvent,
@@ -6,12 +6,28 @@ import {
   type PointerEvent,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import { Hint } from "../../components/hint";
 import { formatTimecode } from "../../lib/spring";
-import type { ChapterMarker, MonitorSwitch, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
+import type {
+  ChapterMarker,
+  MonitorSwitch,
+  VideoTrimRange,
+  VoiceOverClip,
+  ZoomKeyframe,
+} from "../../lib/types";
+import { takeLabel } from "./voiceover";
 import { WAVE_H } from "./constants";
-import { buildRuler, filmTiles, filmTileWidth, pctOf, rulerLabel } from "./timeline";
+import {
+  buildRuler,
+  dragZoomRange,
+  filmTiles,
+  filmTileWidth,
+  pctOf,
+  rulerLabel,
+  type ZoomDragMode,
+} from "./timeline";
 
 export interface TrackGeometry {
   totalDur: number;
@@ -312,32 +328,125 @@ export const AudioTrackRow = memo(function AudioTrackRow({
   );
 });
 
+interface ZoomDrag {
+  pointerId: number;
+  mode: ZoomDragMode;
+  originX: number;
+  msPerPx: number;
+  moved: boolean;
+}
+
+const DRAG_SLOP_PX = 3;
+
 function ZoomPill({
   zoom,
   active,
   totalDur,
+  msPerPx,
   onSelect,
+  onChange,
 }: {
   zoom: ZoomKeyframe;
   active: boolean;
   totalDur: number;
+  msPerPx: number;
   onSelect: (z: ZoomKeyframe) => void;
+  onChange: (id: string, patch: Partial<ZoomKeyframe>) => void;
 }) {
   const Icon = zoom.auto ? Sparkles : ZoomIn;
+  const dragRef = useRef<ZoomDrag | null>(null);
+  const [draft, setDraft] = useState<{ start_ms: number; end_ms: number } | null>(null);
+  const range = draft ?? zoom;
+
+  const begin = (mode: ZoomDragMode) => (e: PointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { pointerId: e.pointerId, mode, originX: e.clientX, msPerPx, moved: false };
+  };
+
+  const move = (e: PointerEvent<HTMLElement>) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    const dx = e.clientX - d.originX;
+    if (!d.moved && Math.abs(dx) < DRAG_SLOP_PX) return;
+    d.moved = true;
+    setDraft(dragZoomRange(zoom, d.mode, dx * d.msPerPx, totalDur));
+  };
+
+  const end = (e: PointerEvent<HTMLElement>) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (!d.moved) {
+      setDraft(null);
+      onSelect(zoom);
+      return;
+    }
+    const next = dragZoomRange(zoom, d.mode, (e.clientX - d.originX) * d.msPerPx, totalDur);
+    setDraft(null);
+    onChange(zoom.id, { ...next, auto: false });
+  };
+
+  const cancel = () => {
+    dragRef.current = null;
+    setDraft(null);
+  };
+
+  const nudge = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const step = (e.shiftKey ? 1000 : 100) * (e.key === "ArrowLeft" ? -1 : 1);
+    const mode: ZoomDragMode = e.altKey ? "end" : "move";
+    onChange(zoom.id, { ...dragZoomRange(zoom, mode, step, totalDur), auto: false });
+  };
+
   return (
     <button
       type="button"
       className="ve-zoom-pill"
+      data-dragging={draft ? "true" : undefined}
       aria-pressed={active}
-      aria-label={`${zoom.auto ? "Auto zoom" : "Zoom"} ${zoom.scale.toFixed(1)}× at ${formatTimecode(zoom.start_ms)}`}
+      aria-label={`${zoom.auto ? "Auto zoom" : "Zoom"} ${zoom.scale.toFixed(1)}× from ${formatTimecode(range.start_ms)} to ${formatTimecode(range.end_ms)}. Drag to move, drag an edge to resize, arrow keys nudge.`}
       style={{
-        left: pctOf(zoom.start_ms, totalDur),
-        width: pctOf(Math.max(1, zoom.end_ms - zoom.start_ms), totalDur),
+        left: pctOf(range.start_ms, totalDur),
+        width: pctOf(Math.max(1, range.end_ms - range.start_ms), totalDur),
       }}
-      onClick={() => onSelect(zoom)}
+      onPointerDown={begin("move")}
+      onPointerMove={move}
+      onPointerUp={end}
+      onPointerCancel={cancel}
+      onLostPointerCapture={cancel}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect(zoom);
+          return;
+        }
+        nudge(e);
+      }}
     >
+      <span
+        className="ve-zoom-edge"
+        data-edge="start"
+        aria-hidden="true"
+        onPointerDown={begin("start")}
+        onPointerMove={move}
+        onPointerUp={end}
+        onPointerCancel={cancel}
+      />
       <Icon strokeWidth={2.25} aria-hidden="true" />
       <span className="tnum">{zoom.scale.toFixed(1)}×</span>
+      <span
+        className="ve-zoom-edge"
+        data-edge="end"
+        aria-hidden="true"
+        onPointerDown={begin("end")}
+        onPointerMove={move}
+        onPointerUp={end}
+        onPointerCancel={cancel}
+      />
     </button>
   );
 }
@@ -349,6 +458,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   ducked,
   selectedId,
   onSelect,
+  onChange,
   onClear,
 }: {
   zooms: ZoomKeyframe[];
@@ -357,8 +467,10 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   ducked: boolean;
   selectedId: string | null;
   onSelect: (z: ZoomKeyframe) => void;
+  onChange: (id: string, patch: Partial<ZoomKeyframe>) => void;
   onClear: () => void;
 }) {
+  const msPerPx = geo.totalDur / Math.max(1, geo.trackWidth);
   return (
     <div
       className="ve-track ve-track-zoom"
@@ -389,9 +501,63 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
           zoom={z}
           active={z.id === selectedId}
           totalDur={geo.totalDur}
+          msPerPx={msPerPx}
           onSelect={onSelect}
+          onChange={onChange}
         />
       ))}
     </div>
   );
 });
+
+export function VoiceOverTrackRow({
+  clips,
+  geo,
+  live,
+  onRemove,
+}: {
+  clips: VoiceOverClip[];
+  geo: TrackGeometry;
+  live: { startMs: number; lengthMs: number } | null;
+  onRemove: (id: string) => void;
+}) {
+  return (
+    <div className="ve-track ve-track-vo" role="group" aria-label="Voice-over track">
+      {clips.map((c) => (
+        <div
+          key={c.id}
+          className="ve-vo-pill"
+          style={{
+            left: pctOf(c.start_ms, geo.totalDur),
+            width: pctOf(Math.max(1, c.duration_ms), geo.totalDur),
+          }}
+        >
+          <Mic strokeWidth={2.25} aria-hidden="true" />
+          <span className="truncate">Voice-over · {takeLabel(c.duration_ms)}</span>
+          <button
+            type="button"
+            className="ve-vo-remove"
+            aria-label={`Remove the voice-over at ${formatTimecode(c.start_ms)}`}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => onRemove(c.id)}
+          >
+            <X strokeWidth={2.25} aria-hidden="true" />
+          </button>
+        </div>
+      ))}
+      {live && (
+        <div
+          className="ve-vo-pill"
+          data-live="true"
+          aria-hidden="true"
+          style={{
+            left: pctOf(live.startMs, geo.totalDur),
+            width: pctOf(Math.max(1, live.lengthMs), geo.totalDur),
+          }}
+        >
+          <Mic strokeWidth={2.25} />
+        </div>
+      )}
+    </div>
+  );
+}

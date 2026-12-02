@@ -178,6 +178,17 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
     [projectRef, selectedIdRef, updateProject],
   );
 
+  const updateZoom = useCallback(
+    (id: string, patch: Partial<ZoomKeyframe>) => {
+      updateProject({
+        zooms: projectRef.current.zooms
+          .map((z) => (z.id === id ? { ...z, ...patch } : z))
+          .toSorted((a, b) => a.start_ms - b.start_ms),
+      });
+    },
+    [projectRef, updateProject],
+  );
+
   const aimSelectedZoom = useCallback(
     (target: { target_x: number; target_y: number }) =>
       updateSelectedZoom({ ...target, auto: false }),
@@ -241,6 +252,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       restoreCut,
       selectZoom,
       updateSelectedZoom,
+      updateZoom,
       aimSelectedZoom,
       updateWebcam,
       previewWebcam,
@@ -262,6 +274,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       restoreCut,
       selectZoom,
       updateSelectedZoom,
+      updateZoom,
       aimSelectedZoom,
       updateWebcam,
       previewWebcam,

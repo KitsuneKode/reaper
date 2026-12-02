@@ -175,3 +175,28 @@ export function aimViewportStyle(zoom: ZoomKeyframe, geo: OutputGeometry) {
     height: `${(vh / geo.outH) * 100}%`,
   };
 }
+
+export type ZoomDragMode = "move" | "start" | "end";
+
+export const MIN_ZOOM_MS = 300;
+
+export function dragZoomRange(
+  zoom: Pick<ZoomKeyframe, "start_ms" | "end_ms">,
+  mode: ZoomDragMode,
+  deltaMs: number,
+  totalDur: number,
+): { start_ms: number; end_ms: number } {
+  const total = Math.max(MIN_ZOOM_MS, totalDur);
+  const len = Math.max(MIN_ZOOM_MS, zoom.end_ms - zoom.start_ms);
+  const d = Math.round(deltaMs);
+  if (mode === "move") {
+    const start = Math.min(Math.max(0, zoom.start_ms + d), total - len);
+    return { start_ms: start, end_ms: start + len };
+  }
+  if (mode === "start") {
+    const start = Math.min(Math.max(0, zoom.start_ms + d), zoom.end_ms - MIN_ZOOM_MS);
+    return { start_ms: start, end_ms: zoom.end_ms };
+  }
+  const end = Math.max(Math.min(total, zoom.end_ms + d), zoom.start_ms + MIN_ZOOM_MS);
+  return { start_ms: zoom.start_ms, end_ms: end };
+}
