@@ -4,10 +4,17 @@ import { Kbd } from "@/components/ui/kbd";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
 import { Hint } from "../../../components/hint";
 import { formatTimecode } from "../../../lib/spring";
-import type { EasingStyle, TransitionStyle, ZoomKeyframe } from "../../../lib/types";
+import type { CursorStyle, EasingStyle, TransitionStyle, ZoomKeyframe } from "../../../lib/types";
 import { TRANSITION_LABEL, TRANSITIONS } from "../constants";
 import { rulerLabel } from "../timeline";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+
+const CURSOR_STYLES: { value: CursorStyle; label: string }[] = [
+  { value: "default", label: "Arrow" },
+  { value: "pointer", label: "Hand" },
+  { value: "ibeam", label: "I-Beam" },
+  { value: "dot", label: "Dot" },
+];
 
 const EASINGS: { value: EasingStyle; label: string }[] = [
   { value: "quick", label: "Quick" },
@@ -165,6 +172,17 @@ function CursorGroup({ project, edits }: InspectorContext) {
         onChange={(v) => edits.updateProject({ cursor_scale: v })}
         format={(v) => `${v.toFixed(2)}×`}
       />
+      <div className="sfield">
+        <span className="sfield-label">Style</span>
+        <SegmentedControl<CursorStyle>
+          label="Cursor style"
+          full
+          size="sm"
+          value={project.cursor_style ?? "default"}
+          onChange={(v) => edits.updateProject({ cursor_style: v })}
+          options={CURSOR_STYLES}
+        />
+      </div>
     </InspectorGroup>
   );
 }

@@ -243,6 +243,23 @@ export const VideoTrackRow = memo(function VideoTrackRow({
           </button>
         </Hint>
       ))}
+      {(trim.speed_ramps ?? []).map((r) => (
+        <Hint
+          key={r.id}
+          label={`Speed ramp ${r.speed}× (${formatTimecode(r.start_ms)}–${formatTimecode(r.end_ms)})`}
+        >
+          <span
+            className="ve-monitor-mark"
+            style={{
+              left: pctOf(r.start_ms, totalDur),
+              width: `max(18px, ${pctOf(Math.max(1, r.end_ms - r.start_ms), totalDur)})`,
+            }}
+            aria-hidden="true"
+          >
+            <span className="ve-monitor-label tnum">{r.speed}×</span>
+          </span>
+        </Hint>
+      ))}
     </div>
   );
 });

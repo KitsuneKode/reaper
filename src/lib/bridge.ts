@@ -1,9 +1,11 @@
 import type {
   AnalysisReport,
   CameraInventory,
+  CaptionCue,
   CaptureCapabilities,
   CaptureSource,
   ExportOptions,
+  ExportProgress,
   HyprWindow,
   ReaperProject,
   RecordingStatus,
@@ -393,4 +395,73 @@ export async function exportVideoRemote(
       ...(typeof expectedRevision === "number" ? { expected_revision: expectedRevision } : {}),
     }),
   });
+}
+
+export async function cancelVideoExport(): Promise<{ cancelled: boolean }> {
+  return httpJson("/api/export/cancel", { method: "POST", body: "{}" });
+}
+
+export async function copyExportedFile(path: string): Promise<void> {
+  await httpJson<{ ok: boolean }>("/api/clipboard/copy-file", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function fetchCurrentWallpaper(): Promise<{ path: string; source?: string }> {
+  return httpJson("/api/wallpaper");
+}
+
+export async function pickImageFile(): Promise<PickedFile> {
+  try {
+    const res = await httpJson<Partial<PickedFile>>("/api/dialog/pick-image", {
+      method: "POST",
+      body: "{}",
+    });
+    return {
+      supported: res.supported !== false,
+      path: typeof res.path === "string" && res.path ? res.path : null,
+    };
+  } catch {
+    return { supported: false, path: null };
+  }
+}
+
+export async function transcribeVideoRemote(
+  projectId: string,
+): Promise<{ captions: CaptionCue[]; revision?: number }> {
+  return httpJson(`/api/projects/${encodeURIComponent(projectId)}/transcribe`, {
+    method: "POST",
+    body: "{}",
+  });
+}
+
+export function subscribeExportProgress(
+  projectId: string,
+  onProgress: (progress: ExportProgress) => void,
+): () => void {
+  if (typeof EventSource === "undefined") return () => {};
+  const tok = getBridgeToken();
+  const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
+  const es = new EventSource(`${bridgeBase()}/api/events${q}`, { withCredentials: true });
+  const onExport = (ev: Event) => {
+    const msg = ev as MessageEvent<string>;
+    try {
+      const parsed = JSON.parse(msg.data) as {
+        active?: boolean;
+        project_id?: string | null;
+        progress?: ExportProgress | null;
+      };
+      if (parsed.project_id === projectId && parsed.progress) {
+        onProgress(parsed.progress);
+      }
+    } catch {
+      // ignore malformed SSE payloads
+    }
+  };
+  es.addEventListener("export", onExport);
+  return () => {
+    es.removeEventListener("export", onExport);
+    es.close();
+  };
 }

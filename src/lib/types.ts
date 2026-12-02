@@ -23,7 +23,47 @@ export type AnnotationTool =
   | "step"
   | "text";
 export type WebcamShape = "circle" | "squircle" | "rounded";
+export type WebcamLayoutMode = "bubble" | "fullscreen" | "split" | "hidden";
+export type CursorStyle = "default" | "pointer" | "ibeam" | "dot";
 export type TransitionStyle = "cut" | "fade" | "dissolve" | "zoom-punch";
+
+export interface SpeedRamp {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  speed: number;
+}
+
+export interface WebcamKeyframe {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  mode: WebcamLayoutMode;
+}
+
+export interface CaptionWord {
+  word: string;
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface CaptionCue {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  words?: CaptionWord[];
+}
+
+export interface ExportProgress {
+  frame: number;
+  total_frames: number;
+  percent: number;
+  elapsed_ms: number;
+  eta_ms?: number | null;
+  stage: string;
+  bytes: number;
+}
 
 export interface ChapterMarker {
   t_ms: number;
@@ -59,7 +99,7 @@ export interface CameraInventory {
 }
 
 export interface BackdropConfig {
-  kind: "gradient" | "solid" | "mesh" | "transparent";
+  kind: "gradient" | "solid" | "mesh" | "transparent" | "image";
   preset_id: string;
   color_a: string;
   color_b: string;
@@ -67,6 +107,8 @@ export interface BackdropConfig {
   angle: number;
   noise?: number;
   halftone?: boolean;
+  image_path?: string | null;
+  image_blur?: number;
 }
 
 export interface CropFrame {
@@ -82,6 +124,7 @@ export interface FrameStyle {
   inset: number;
   aspect: FrameAspect;
   browser_bar: boolean;
+  tilt?: number;
 }
 
 export type FrameAspect = "auto" | "16:9" | "1:1" | "4:5" | "9:16";
@@ -98,6 +141,8 @@ export interface WebcamConfig {
   crop_zoom?: number;
   crop_x?: number;
   crop_y?: number;
+  bg_blur?: number;
+  keyframes?: WebcamKeyframe[];
 }
 
 export type RedactStyle = "pixelate" | "blur" | "solid";
@@ -129,6 +174,7 @@ export interface CursorSample {
   clicked: boolean;
   button?: string | null;
   monitor?: string | null;
+  shape?: string | null;
 }
 
 export interface MonitorTrack {
@@ -196,6 +242,7 @@ export interface VideoTrimRange {
   end_ms: number;
   cuts: [number, number][];
   speed: number;
+  speed_ramps?: SpeedRamp[];
 }
 
 export interface AudioMixConfig {
@@ -251,6 +298,9 @@ export interface VideoProject {
   click_ripples: boolean;
   show_keystrokes: boolean;
   cursor_scale: number;
+  cursor_style?: CursorStyle;
+  captions?: CaptionCue[];
+  show_captions?: boolean;
   webcam?: WebcamConfig;
   audio_mix?: AudioMixConfig;
   preview_audio_path?: string | null;

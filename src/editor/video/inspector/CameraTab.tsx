@@ -1,9 +1,11 @@
+import { Plus, Trash2 } from "lucide-react";
 import { RulerCropper } from "../../../components/RulerCropper";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
-import type { WebcamShape } from "../../../lib/types";
+import { formatTimecode } from "../../../lib/spring";
+import type { WebcamKeyframe, WebcamLayoutMode, WebcamShape } from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 const SHAPES: { value: WebcamShape; label: string }[] = [
@@ -50,7 +52,107 @@ function BubbleGroup({ view, edits }: InspectorContext) {
           onChange={(v) => edits.updateWebcam({ auto_shrink_on_zoom: v })}
           disabled={off}
         />
+        <SliderField
+          label="Edge blur"
+          min={0}
+          max={1}
+          step={0.02}
+          value={webcam.bg_blur ?? 0}
+          disabled={off}
+          onChange={(v) => edits.updateWebcam({ bg_blur: v })}
+          format={(v) => `${Math.round(v * 100)}%`}
+        />
       </div>
+    </InspectorGroup>
+  );
+}
+
+function LayoutKeyframesGroup({ project, view, edits, player }: InspectorContext) {
+  const { webcam } = view;
+  const off = !webcam.enabled;
+  const keyframes = webcam.keyframes ?? [];
+  const addKeyframe = (mode: WebcamLayoutMode) => {
+    const start = Math.max(project.trim.start_ms, Math.round(player.playheadRef.current));
+    const end = Math.min(project.trim.end_ms, start + 2500);
+    if (end <= start + 200) return;
+    const next: WebcamKeyframe = { id: `wc-${Date.now()}`, start_ms: start, end_ms: end, mode };
+    edits.updateWebcam({
+      keyframes: [...keyframes, next].toSorted((a, b) => a.start_ms - b.start_ms),
+    });
+  };
+  const removeKeyframe = (id: string) => {
+    edits.updateWebcam({ keyframes: keyframes.filter((k) => k.id !== id) });
+  };
+  return (
+    <InspectorGroup
+      title="Layout keyframes"
+      disabled={off}
+      aside={keyframes.length > 0 ? <InspNum>{keyframes.length}</InspNum> : undefined}
+    >
+      <div className="flex gap-1.5">
+        <Button
+          variant="secondary"
+          size="sm"
+          className="flex-1"
+          disabled={off}
+          onClick={() => addKeyframe("fullscreen")}
+        >
+          <Plus data-icon="inline-start" strokeWidth={2} />
+          Full
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="flex-1"
+          disabled={off}
+          onClick={() => addKeyframe("split")}
+        >
+          <Plus data-icon="inline-start" strokeWidth={2} />
+          Split
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="flex-1"
+          disabled={off}
+          onClick={() => addKeyframe("hidden")}
+        >
+          <Plus data-icon="inline-start" strokeWidth={2} />
+          Hide
+        </Button>
+      </div>
+      {keyframes.length > 0 ? (
+        <ul className="insp-list">
+          {keyframes.map((kf) => (
+            <li key={kf.id} className="flex items-center gap-1">
+              <button
+                type="button"
+                className="insp-list-row flex-1"
+                disabled={off}
+                onClick={() => player.seekTo(kf.start_ms)}
+              >
+                <span className="capitalize">{kf.mode}</span>
+                <InspNum>
+                  {formatTimecode(kf.start_ms)} – {formatTimecode(kf.end_ms)}
+                </InspNum>
+              </button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={off}
+                aria-label={`Remove ${kf.mode} keyframe`}
+                onClick={() => removeKeyframe(kf.id)}
+              >
+                <Trash2 strokeWidth={1.75} />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="insp-note">
+          Morph camera into full-screen intro, split view, or hidden spans.
+        </p>
+      )}
     </InspectorGroup>
   );
 }
@@ -123,6 +225,7 @@ export function CameraTab(ctx: InspectorContext) {
   return (
     <>
       <BubbleGroup {...ctx} />
+      <LayoutKeyframesGroup {...ctx} />
       <FramingGroup {...ctx} />
       <DeviceGroup {...ctx} />
     </>

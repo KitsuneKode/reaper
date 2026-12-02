@@ -1035,6 +1035,7 @@ fn recover_orphaned_recordings_in(
                 end_ms: dur_ms.max(500),
                 cuts: Vec::new(),
                 speed: 1.0,
+                speed_ramps: Vec::new(),
             },
             zooms: Vec::new(),
             chapters: Vec::new(),
@@ -1043,6 +1044,9 @@ fn recover_orphaned_recordings_in(
             click_ripples: true,
             show_keystrokes: false,
             cursor_scale: 1.15,
+            cursor_style: "default".into(),
+            captions: Vec::new(),
+            show_captions: false,
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -1821,6 +1825,7 @@ impl RecorderController {
                     clicked: s.clicked,
                     button: s.button,
                     monitor: s.monitor,
+                    shape: None,
                 }
             })
             .collect();
@@ -1940,6 +1945,7 @@ impl RecorderController {
                 end_ms: duration_ms,
                 cuts: Vec::new(),
                 speed: 1.0,
+                speed_ramps: Vec::new(),
             },
             zooms,
             chapters: Vec::new(),
@@ -1948,6 +1954,9 @@ impl RecorderController {
             click_ripples: true,
             show_keystrokes: !keystrokes.is_empty(),
             cursor_scale: 1.15,
+            cursor_style: "default".into(),
+            captions: Vec::new(),
+            show_captions: false,
             webcam,
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,

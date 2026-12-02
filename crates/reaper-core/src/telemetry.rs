@@ -20,6 +20,8 @@ pub struct CursorSample {
     pub button: Option<String>,
     #[serde(default)]
     pub monitor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -80,6 +82,7 @@ pub fn smooth_cursor_samples(samples: &[CursorSample], stiffness: f64) -> Vec<Cu
             clicked: samples[i].clicked,
             button: samples[i].button.clone(),
             monitor: samples[i].monitor.clone(),
+            shape: samples[i].shape.clone(),
         });
     }
     out
@@ -186,6 +189,7 @@ mod tests {
                 clicked: false,
                 button: None,
                 monitor: None,
+                shape: None,
             },
             CursorSample {
                 t_ms: 16,
@@ -194,6 +198,7 @@ mod tests {
                 clicked: false,
                 button: None,
                 monitor: None,
+                shape: None,
             },
             CursorSample {
                 t_ms: 32,
@@ -202,6 +207,7 @@ mod tests {
                 clicked: false,
                 button: None,
                 monitor: None,
+                shape: None,
             },
         ];
         let smoothed = smooth_cursor_samples(&raw, 14.0);
@@ -219,6 +225,7 @@ mod tests {
             clicked: true,
             button: Some("dwell".into()),
             monitor: None,
+            shape: None,
         };
         assert!(generate_auto_zooms(&[dwell], 10_000, 2.0).is_empty());
     }
@@ -233,6 +240,7 @@ mod tests {
                 clicked: true,
                 button: Some("left".into()),
                 monitor: None,
+                shape: None,
             },
             CursorSample {
                 t_ms: 1500,
@@ -241,6 +249,7 @@ mod tests {
                 clicked: true,
                 button: Some("dwell".into()),
                 monitor: None,
+                shape: None,
             },
             CursorSample {
                 t_ms: 1900,
@@ -249,6 +258,7 @@ mod tests {
                 clicked: true,
                 button: Some("left".into()),
                 monitor: None,
+                shape: None,
             },
             CursorSample {
                 t_ms: 6500,
@@ -257,6 +267,7 @@ mod tests {
                 clicked: true,
                 button: Some("left".into()),
                 monitor: None,
+                shape: None,
             },
             CursorSample {
                 t_ms: 9500,
@@ -265,6 +276,7 @@ mod tests {
                 clicked: true,
                 button: Some("left".into()),
                 monitor: None,
+                shape: None,
             },
         ];
         let zooms = generate_auto_zooms(&samples, 10_000, 2.0);

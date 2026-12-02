@@ -71,6 +71,17 @@ pub struct ExportResult {
     pub preset: ExportPreset,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExportProgress {
+    pub frame: u64,
+    pub total_frames: u64,
+    pub percent: f64,
+    pub elapsed_ms: u64,
+    pub eta_ms: Option<u64>,
+    pub stage: String,
+    pub bytes: u64,
+}
+
 pub struct ExportAssets {
     pub dir: PathBuf,
     pub backdrop_ppm: PathBuf,
@@ -754,8 +765,29 @@ pub fn sweep_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize
 }
 
 pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<ExportResult, String> {
+    let never_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    export_video_with_progress(project, opts, &never_cancel, |_| {})
+}
+
+pub fn export_video_with_progress<F>(
+    project: &VideoProject,
+    opts: &ExportOptions,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut on_progress: F,
+) -> Result<ExportResult, String>
+where
+    F: FnMut(ExportProgress),
+{
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     if !Path::new(&project.video_path).exists() {
         return Err("source video file does not exist on disk".into());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Export cancelled".into());
     }
     let size_limit = opts.max_size_mb.map(export_size_limit_bytes).transpose()?;
     let dir = exports_dir();
@@ -794,37 +826,95 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
                 cmd.arg(&proj_tmp)
                     .arg(&tmp_path)
                     .arg(preset_name)
-                    .arg(opts.fps.clamp(24, 120).to_string());
+                    .arg(opts.fps.clamp(24, 120).to_string())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
                 if opts.max_height.is_some() || opts.max_size_mb.is_some() {
                     cmd.arg(opts.max_height.unwrap_or_default().to_string());
                 }
                 if let Some(limit) = opts.max_size_mb {
                     cmd.arg(limit.to_string());
                 }
-                let out = cmd.output();
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = fs::remove_file(&proj_tmp);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!("failed to launch reaper-render: {e}"));
+                    }
+                };
+                let child_pid = child.id();
+                let done = Arc::new(AtomicBool::new(false));
+                let watcher_done = Arc::clone(&done);
+                let watcher_cancel = Arc::clone(cancel);
+                let watcher = std::thread::spawn(move || {
+                    while !watcher_done.load(Ordering::Relaxed) {
+                        if watcher_cancel.load(Ordering::Relaxed) {
+                            if let Ok(raw) = i32::try_from(child_pid) {
+                                if let Some(pid) = rustix::process::Pid::from_raw(raw) {
+                                    let _ = rustix::process::kill_process(
+                                        pid,
+                                        rustix::process::Signal::TERM,
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+                let mut last_err = String::new();
+                if let Some(stderr) = child.stderr.take() {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(payload) = line.strip_prefix("REAPER_PROGRESS ") {
+                            if let Ok(progress) = serde_json::from_str::<ExportProgress>(payload) {
+                                on_progress(progress);
+                            }
+                        } else if !line.trim().is_empty() {
+                            last_err = line;
+                        }
+                    }
+                }
+                let status = child.wait();
+                done.store(true, Ordering::Relaxed);
+                let _ = watcher.join();
                 let _ = fs::remove_file(&proj_tmp);
-                match out {
-                    Ok(res) if res.status.success() && tmp_path.exists() => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err("Export cancelled".into());
+                }
+                match status {
+                    Ok(st) if st.success() && tmp_path.exists() => {
                         let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
+                        on_progress(ExportProgress {
+                            frame: 1,
+                            total_frames: 1,
+                            percent: 100.0,
+                            elapsed_ms: 0,
+                            eta_ms: Some(0),
+                            stage: "done".into(),
+                            bytes: size,
+                        });
                         return Ok(ExportResult {
                             output_path: out_path.to_string_lossy().into_owned(),
                             size_bytes: size,
                             preset: opts.preset,
                         });
                     }
-                    Ok(res) => {
+                    Ok(_) => {
                         let _ = fs::remove_file(&tmp_path);
-                        let stderr = String::from_utf8_lossy(&res.stderr);
-                        let tail = stderr
-                            .lines()
-                            .rev()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("reaper-render exited with an error");
+                        let tail = if last_err.is_empty() {
+                            "reaper-render exited with an error"
+                        } else {
+                            last_err.as_str()
+                        };
                         return Err(format!("reaper-render failed: {tail}"));
                     }
                     Err(e) => {
                         let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("failed to launch reaper-render: {e}"));
+                        return Err(format!("reaper-render wait failed: {e}"));
                     }
                 }
             }
@@ -837,11 +927,12 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
         && reaper_audio::has_unmuted_source_audio(source, &project.audio_mix, &project.audio_tracks)
             .map_err(|e| e.to_string())?
     {
-        let edl = reaper_audio::EditDecisionList::build(
+        let edl = reaper_audio::EditDecisionList::build_with_ramps(
             project.trim.start_ms,
             project.trim.end_ms,
             &project.trim.cuts,
             project.trim.speed,
+            &project.trim.speed_ramps,
         );
         if edl.segments_ms.is_empty() {
             return Err("all footage is cut; nothing left to export".into());
@@ -1005,6 +1096,7 @@ mod tests {
                 end_ms: 7000,
                 cuts: vec![],
                 speed: 2.5,
+                speed_ramps: vec![],
             },
             zooms: vec![ZoomKeyframe {
                 id: "z1".into(),
@@ -1022,6 +1114,9 @@ mod tests {
             click_ripples: true,
             show_keystrokes: false,
             cursor_scale: 1.0,
+            cursor_style: "default".into(),
+            captions: vec![],
+            show_captions: false,
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -1110,6 +1205,7 @@ mod tests {
                 end_ms: 3000,
                 cuts: vec![[0, 3000]],
                 speed: 1.0,
+                speed_ramps: vec![],
             },
             zooms: vec![],
             chapters: vec![],
@@ -1118,6 +1214,9 @@ mod tests {
             click_ripples: true,
             show_keystrokes: false,
             cursor_scale: 1.0,
+            cursor_style: "default".into(),
+            captions: vec![],
+            show_captions: false,
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -1221,6 +1320,7 @@ mod tests {
                 end_ms: 900,
                 cuts: vec![],
                 speed: 1.5,
+                speed_ramps: vec![],
             },
             zooms: vec![ZoomKeyframe {
                 id: "z1".into(),
@@ -1238,6 +1338,9 @@ mod tests {
             click_ripples: true,
             show_keystrokes: false,
             cursor_scale: 1.0,
+            cursor_style: "default".into(),
+            captions: vec![],
+            show_captions: false,
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,

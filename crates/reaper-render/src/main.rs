@@ -2,16 +2,18 @@ mod encode;
 
 use anyhow::{bail, ensure, Context, Result};
 use encode::{VideoEncoder, EXPORT_AUDIO_BITRATE_BPS};
-use reaper_core::export::video_bitrate_budget;
+use reaper_core::export::{video_bitrate_budget, ExportProgress};
 use reaper_core::project::{
     resolve_canvas_dims, MonitorSwitch, MonitorTrack, ReaperProject, VideoProject,
 };
 use reaper_render::{
-    active_keystroke, browser_bar_height, parse_hex_rgb, per_output_frame, BackdropKind,
-    FrameRenderParams, GpuCompositor, RgbaFrame, WebcamFrame, BROWSER_BAR_RATIO,
+    active_caption, active_keystroke, browser_bar_height, parse_hex_rgb, per_output_frame,
+    BackdropKind, FrameRenderParams, GpuCompositor, OutputBitDepth, RgbaFrame, WebcamFrame,
+    BROWSER_BAR_RATIO,
 };
 use reaper_scene::{
-    evaluate_frame, CameraPath, CursorTrack, EditDecisionList, SceneCursorSample, SceneZoom,
+    cursor_shape_id, evaluate_frame, CameraPath, CursorTrack, EditDecisionList, SceneCursorSample,
+    SceneZoom,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -19,7 +21,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -102,6 +104,7 @@ fn output_geometry(
     )
 }
 
+#[cfg(test)]
 /// Output frames for `kept_ms` of source at `source_fps` (rounded once, so cuts never drift).
 fn frames_for(kept_ms: u64, source_fps: f64) -> u64 {
     (kept_ms as f64 * source_fps / 1000.0).ceil() as u64
@@ -380,6 +383,78 @@ fn blend_slide_crossfade(
     }
 }
 
+fn emit_progress(frame: u64, total_frames: u64, started: Instant, stage: &str, out_path: &Path) {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let percent = if total_frames > 0 {
+        ((frame as f64 / total_frames as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let eta_ms = if frame > 0 && frame < total_frames && elapsed_ms > 0 {
+        let remaining = total_frames.saturating_sub(frame) as f64;
+        Some(((elapsed_ms as f64 / frame as f64) * remaining).round() as u64)
+    } else if frame >= total_frames && total_frames > 0 {
+        Some(0)
+    } else {
+        None
+    };
+    let bytes = fs::metadata(out_path).map_or(0, |m| m.len());
+    let progress = ExportProgress {
+        frame,
+        total_frames,
+        percent,
+        elapsed_ms,
+        eta_ms,
+        stage: stage.to_string(),
+        bytes,
+    };
+    if let Ok(line) = serde_json::to_string(&progress) {
+        eprintln!("REAPER_PROGRESS {line}");
+    }
+}
+
+fn load_backdrop_rgba(path: &Path, out_w: u32, out_h: u32) -> Option<DecodedFrame> {
+    if !path.is_file() {
+        return None;
+    }
+    let scale_filter = format!(
+        "scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h}"
+    );
+    let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
+        let mut c = Command::new("/usr/bin/setpriv");
+        c.args(["--pdeathsig=TERM", "--", "ffmpeg"]);
+        c
+    } else {
+        Command::new("ffmpeg")
+    };
+    let out = cmd
+        .args(["-loglevel", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale_filter,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let expected = out_w as usize * out_h as usize * 4;
+    if !out.status.success() || out.stdout.len() < expected {
+        return None;
+    }
+    Some(DecodedFrame {
+        width: out_w,
+        height: out_h,
+        pixels: out.stdout[..expected].to_vec(),
+    })
+}
+
 fn render_video_gpu(
     proj: &VideoProject,
     out_path: &Path,
@@ -388,6 +463,7 @@ fn render_video_gpu(
     max_height: Option<u32>,
     max_size_mb: Option<f64>,
 ) -> Result<()> {
+    let started = Instant::now();
     let fps = fps.clamp(24, 120);
     let pad = (proj.frame.padding.round().clamp(0.0, 180.0) as u32) & !1;
     let (src_w, src_h) = frame_size(proj.width, proj.height, max_height);
@@ -398,13 +474,15 @@ fn render_video_gpu(
         proj.frame.browser_bar,
     );
 
-    let edl = EditDecisionList::build(
+    let edl = EditDecisionList::build_with_ramps(
         proj.trim.start_ms,
         proj.trim.end_ms,
         &proj.trim.cuts,
         proj.trim.speed,
+        &proj.trim.speed_ramps,
     );
-    if edl.segments_ms.is_empty() || edl.output_duration_ms == 0 {
+    let timed_segments = edl.effective_timed_segments();
+    if timed_segments.is_empty() || edl.output_duration_ms == 0 {
         bail!("empty timeline: all segments were cut");
     }
 
@@ -441,16 +519,21 @@ fn render_video_gpu(
                     x: s.x,
                     y: s.y,
                     clicked: s.clicked && s.button.as_deref() != Some("dwell"),
+                    shape: s.shape.clone(),
                 })
                 .collect()
         })
         .unwrap_or_default();
     let cursor = CursorTrack::new(samples);
 
-    let source_fps = f64::from(fps) / edl.speed;
-    let kept_total_ms: u64 = edl.segments_ms.iter().map(|&(a, b)| b - a).sum();
-    let total_frames = frames_for(kept_total_ms, source_fps);
+    let total_out_ms: f64 = timed_segments
+        .iter()
+        .map(|&(a, b, s)| (b.saturating_sub(a)) as f64 / s)
+        .sum();
+    let total_frames = (total_out_ms * f64::from(fps) / 1000.0).ceil().max(1.0) as u64;
     let duration_s = total_frames as f64 / f64::from(fps);
+
+    emit_progress(0, total_frames, started, "audio", out_path);
 
     let source = Path::new(&proj.video_path);
     let audio = if preset != "gif"
@@ -470,15 +553,6 @@ fn render_video_gpu(
         None
     };
 
-    let mut comp = GpuCompositor::new(out_w, out_h)?;
-    eprintln!(
-        "reaper-render: compositing {}x{}@{}fps on {}",
-        out_w,
-        out_h,
-        fps,
-        comp.adapter_name()
-    );
-
     let audio_length_filter = audio_filter(duration_s);
     let audio_bps = if audio.is_some() {
         EXPORT_AUDIO_BITRATE_BPS
@@ -490,8 +564,30 @@ fn render_video_gpu(
         .map(|limit| video_bitrate_budget(limit, duration_s, audio_bps))
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let mut encoder = VideoEncoder::open(
-        preset,
+    let selected_encoder =
+        VideoEncoder::select_depth_for_preset(preset, (out_w, out_h), fps, bitrate)?;
+    let requested_depth = if selected_encoder.is_ten_bit() {
+        OutputBitDepth::Ten
+    } else {
+        OutputBitDepth::Eight
+    };
+    let mut comp = GpuCompositor::new_with_depth(out_w, out_h, requested_depth)?;
+    let use_10bit = comp.output_bit_depth() == OutputBitDepth::Ten;
+    eprintln!(
+        "reaper-render: compositing {}x{}@{}fps ({}) on {}",
+        out_w,
+        out_h,
+        fps,
+        if use_10bit {
+            "Rgb10a2Unorm"
+        } else {
+            "Rgba8Unorm"
+        },
+        comp.adapter_name()
+    );
+
+    let mut encoder = VideoEncoder::open_selected(
+        &selected_encoder,
         (out_w, out_h),
         fps,
         out_path,
@@ -499,9 +595,21 @@ fn render_video_gpu(
             .as_ref()
             .map(|file| (file.path.as_path(), audio_length_filter.as_str())),
         bitrate,
+        use_10bit,
     )?;
+    let _ = encoder.is_high_bit_depth();
 
-    // Decode source frames cleanly per kept EDL segment
+    // Load custom image/wallpaper backdrop once onto the GPU if configured.
+    let backdrop_kind = BackdropKind::parse(&proj.backdrop.kind);
+    if backdrop_kind == BackdropKind::Image {
+        if let Some(bg_path) = proj.backdrop.image_path.as_deref() {
+            if let Some(bg_frame) = load_backdrop_rgba(Path::new(bg_path), out_w, out_h) {
+                comp.set_backdrop_image(bg_frame.image())?;
+            }
+        }
+    }
+
+    // Decode source frames cleanly per kept EDL timed segment
     let color_a = parse_hex_rgb(&proj.backdrop.color_a);
     let color_b = parse_hex_rgb(&proj.backdrop.color_b);
     let color_c = parse_hex_rgb(&proj.backdrop.color_c);
@@ -519,6 +627,15 @@ fn render_video_gpu(
         .filter(|_| proj.show_keystrokes)
         .map(|t| t.keystrokes.as_slice())
         .unwrap_or_default();
+    let captions = if proj.show_captions {
+        proj.captions.as_slice()
+    } else {
+        &[]
+    };
+    let cursor_style_override = match proj.cursor_style.as_str() {
+        "default" | "" => None,
+        other => Some(cursor_shape_id(other)),
+    };
     let multi_monitor = proj.monitor_tracks.len() > 1
         && !proj.monitor_switches.is_empty()
         && proj
@@ -536,21 +653,23 @@ fn render_video_gpu(
     };
     let mut blended_screen = Vec::<u8>::new();
     let mut camera = DecodedFrame::default();
-    let mut kept_ms = 0;
+    let mut cum_out_ms = 0.0f64;
     let mut out_frame_idx = 0u64;
-    let backdrop_kind = BackdropKind::parse(&proj.backdrop.kind);
-    for &(start, end) in &edl.segments_ms {
-        let segment_offset_ms = kept_ms as f64;
-        kept_ms += end - start;
-        // Round cumulative endpoints once so sub-frame cuts cannot accumulate drift.
-        let end_frame = frames_for(kept_ms, source_fps);
-        let count = end_frame - out_frame_idx;
+    let mut last_progress = Instant::now();
+    emit_progress(0, total_frames, started, "rendering", out_path);
+
+    for &(start, end, seg_speed) in &timed_segments {
+        let seg_out_start_ms = cum_out_ms;
+        cum_out_ms += (end.saturating_sub(start)) as f64 / seg_speed;
+        let end_frame = ((cum_out_ms * f64::from(fps) / 1000.0).ceil() as u64).min(total_frames);
+        let count = end_frame.saturating_sub(out_frame_idx);
         if count == 0 {
             continue;
         }
-        let local_ms =
-            |index: u64| (index as f64 * 1000.0 / source_fps - segment_offset_ms).max(0.0);
-        let first_ms = start as f64 + local_ms(out_frame_idx);
+        let source_fps = f64::from(fps) / seg_speed;
+        let local_out_ms =
+            |index: u64| (index as f64 * 1000.0 / f64::from(fps) - seg_out_start_ms).max(0.0);
+        let first_ms = start as f64 + local_out_ms(out_frame_idx) * seg_speed;
         let mut video = if multi_monitor {
             None
         } else {
@@ -591,7 +710,8 @@ fn render_video_gpu(
         // At an exact cut the frame belongs to the incoming half-open segment.
         let segment = EditDecisionList {
             segments_ms: vec![(start, end)],
-            speed: edl.speed,
+            timed_segments: vec![(start, end, seg_speed)],
+            speed: seg_speed,
             output_duration_ms: edl.output_duration_ms,
         };
         while out_frame_idx < end_frame {
@@ -618,7 +738,7 @@ fn render_video_gpu(
                 &camera_path,
                 &cursor,
                 proj.smooth_cursor,
-                local_ms(out_frame_idx) / edl.speed,
+                local_out_ms(out_frame_idx),
             );
             let params = FrameRenderParams {
                 padding: pad as f32,
@@ -626,7 +746,10 @@ fn render_video_gpu(
                 browser_bar: proj.frame.browser_bar,
                 radius: proj.frame.radius as f32,
                 shadow: proj.frame.shadow as f32,
+                frame_tilt: proj.frame.tilt as f32,
                 backdrop_kind,
+                backdrop_image: None,
+                backdrop_blur: proj.backdrop.image_blur as f32,
                 halftone: proj.backdrop.halftone,
                 grad_angle_deg: proj.backdrop.angle as f32,
                 color_a,
@@ -635,11 +758,14 @@ fn render_video_gpu(
                 scale: ev.scale as f32,
                 center_x: ev.center_x as f32,
                 center_y: ev.center_y as f32,
-                vel_x_uv: per_output_frame(ev.vel_x, edl.speed, fps),
-                vel_y_uv: per_output_frame(ev.vel_y, edl.speed, fps),
-                vel_scale: per_output_frame(ev.vel_scale, edl.speed, fps),
+                vel_x_uv: per_output_frame(ev.vel_x, seg_speed, fps),
+                vel_y_uv: per_output_frame(ev.vel_y, seg_speed, fps),
+                vel_scale: per_output_frame(ev.vel_scale, seg_speed, fps),
                 cursor_x: ev.cursor_x as f32,
                 cursor_y: ev.cursor_y as f32,
+                cursor_vel_x_uv: per_output_frame(ev.cursor_vel_x, seg_speed, fps),
+                cursor_vel_y_uv: per_output_frame(ev.cursor_vel_y, seg_speed, fps),
+                cursor_shape: cursor_style_override.unwrap_or(ev.cursor_shape),
                 cursor_scale: proj.cursor_scale as f32,
                 cursor_click_scale: ev.cursor_click_scale as f32,
                 cursor_opacity: ev.cursor_opacity as f32,
@@ -657,11 +783,13 @@ fn render_video_gpu(
                 } else {
                     1.0
                 },
+                source_t_ms: ev.source_t_ms,
                 webcam: (camera.width > 0).then(|| WebcamFrame {
                     image: camera.image(),
                     config: &proj.webcam,
                 }),
                 hud: active_keystroke(keys, ev.source_t_ms),
+                caption: active_caption(captions, ev.source_t_ms),
             };
             let (frame_pixels, frame_w, frame_h): (&[u8], u32, u32) = if multi_monitor {
                 match evaluate_monitor_state(
@@ -708,6 +836,10 @@ fn render_video_gpu(
                 ensure!(sent, "missing composited frame {index} of {total_frames}");
             }
             out_frame_idx += 1;
+            if last_progress.elapsed().as_millis() >= 140 || out_frame_idx == total_frames {
+                emit_progress(out_frame_idx, total_frames, started, "rendering", out_path);
+                last_progress = Instant::now();
+            }
         }
     }
     ensure!(
@@ -718,6 +850,13 @@ fn render_video_gpu(
     ensure!(
         comp.read_frame_rgba(encoder.input()?)?,
         "missing final composited frame"
+    );
+    emit_progress(
+        total_frames,
+        total_frames,
+        started,
+        if preset == "gif" { "gif" } else { "finalizing" },
+        out_path,
     );
     encoder.finish(out_path)
 }

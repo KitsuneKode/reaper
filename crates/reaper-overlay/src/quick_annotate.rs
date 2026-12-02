@@ -1547,6 +1547,61 @@ pub fn flatten(img: &Image, snap: &Snapshot) -> Result<cairo::ImageSurface> {
     Ok(out)
 }
 
+/// Wraps a flattened screenshot surface in a CleanShot-style studio gradient backdrop,
+/// soft drop shadow, and rounded corners (when `pad_px > 0`).
+pub fn frame_surface(inner: &cairo::ImageSurface, pad_px: i32) -> Result<cairo::ImageSurface> {
+    let pad = pad_px.max(0);
+    if pad == 0 {
+        return Ok(inner.clone());
+    }
+    let iw = inner.width();
+    let ih = inner.height();
+    let ow = iw + pad * 2;
+    let oh = ih + pad * 2;
+    let out = cairo::ImageSurface::create(cairo::Format::ARgb32, ow, oh)?;
+    {
+        let cr = cairo::Context::new(&out)?;
+        let grad = cairo::LinearGradient::new(0.0, 0.0, f64::from(ow), f64::from(oh));
+        grad.add_color_stop_rgb(0.0, 0.165, 0.175, 0.215);
+        grad.add_color_stop_rgb(0.52, 0.095, 0.100, 0.125);
+        grad.add_color_stop_rgb(1.0, 0.055, 0.058, 0.072);
+        cr.set_source(&grad)?;
+        cr.paint()?;
+
+        let radius = (f64::from(pad) * 0.36).clamp(10.0, 22.0);
+        let px = f64::from(pad);
+        let py = f64::from(pad);
+        let fw = f64::from(iw);
+        let fh = f64::from(ih);
+        for (spread, dy, alpha) in [(18.0, 12.0, 0.10), (10.0, 8.0, 0.16), (4.0, 4.0, 0.22)] {
+            glass::rounded_rect(
+                &cr,
+                px - spread * 0.5,
+                py + dy - spread * 0.5,
+                fw + spread,
+                fh + spread,
+                radius + spread * 0.35,
+            );
+            cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
+            cr.fill()?;
+        }
+
+        cr.save()?;
+        glass::rounded_rect(&cr, px, py, fw, fh, radius);
+        cr.clip();
+        cr.set_source_surface(inner, px, py)?;
+        cr.paint()?;
+        cr.restore()?;
+
+        glass::rounded_rect(&cr, px + 0.5, py + 0.5, fw - 1.0, fh - 1.0, radius);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+    }
+    out.flush();
+    Ok(out)
+}
+
 pub fn encode_png(surface: &cairo::ImageSurface) -> Result<Vec<u8>> {
     let mut png = Vec::new();
     surface.write_to_png(&mut png)?;
@@ -1829,9 +1884,17 @@ fn export(
     snap: &Snapshot,
     source: &Source,
     kind: Commit,
+    framed: bool,
     mut bridge: BridgeClient,
 ) -> Result<Exported> {
-    let flat = flatten(img, snap)?;
+    let raw_flat = flatten(img, snap)?;
+    let flat = if framed {
+        let pad =
+            ((raw_flat.width().min(raw_flat.height()) as f64 * 0.06).round() as i32).clamp(32, 96);
+        frame_surface(&raw_flat, pad)?
+    } else {
+        raw_flat
+    };
     let size = (flat.width(), flat.height());
     let png = encode_png(&flat)?;
     drop(flat);
@@ -2118,6 +2181,8 @@ struct Editor {
     unreadable: Cell<bool>,
     /// An export is running with the window hidden; it closes the window only on success.
     exporting: Cell<bool>,
+    framed: Cell<bool>,
+    frame_btn: Button,
 }
 
 impl Editor {
@@ -2666,12 +2731,14 @@ impl Editor {
         self.win.set_visible(false);
         let source = self.source.clone();
         let bridge = self.client.borrow().clone();
+        let framed = self.framed.get();
         let busy = crate::BusyGuard::new();
         let token = self.live.get();
         let ed = Rc::clone(self);
         glib::spawn_future_local(async move {
             let result =
-                gio::spawn_blocking(move || export(&img, &snap, &source, kind, bridge)).await;
+                gio::spawn_blocking(move || export(&img, &snap, &source, kind, framed, bridge))
+                    .await;
             drop(busy);
             ed.exporting.set(false);
             if let Some(ui) = crate::ui() {
@@ -3434,13 +3501,17 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
         crate::pill_button(Icon::Maximize, "Expand", "F · double-click the title bar");
     expand_btn.add_css_class("qa-expand");
     top.append(&expand_btn);
+    let frame_btn = chip(
+        "Frame",
+        "Add studio gradient backdrop, rounded corners, and shadow on export",
+    );
     let ocr_btn = chip(
         "OCR",
         "Copy the text in this shot (redactions stay redacted)",
     );
     let pin_btn = chip("Pin", "Save and float it above every window");
     let studio_btn = chip("Studio", "Save, then backdrops and frames in Reaper Studio");
-    for b in [&ocr_btn, &pin_btn, &studio_btn] {
+    for b in [&frame_btn, &ocr_btn, &pin_btn, &studio_btn] {
         top.append(b);
     }
     let save_btn = icon_chip(Icon::Save, "Save", "qa-save");
@@ -3627,6 +3698,8 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
         queued: Cell::new(None),
         unreadable: Cell::new(false),
         exporting: Cell::new(false),
+        framed: Cell::new(false),
+        frame_btn: frame_btn.clone(),
         nudging: Cell::new(None),
         nudge_gen: Cell::new(0),
     });
@@ -3645,6 +3718,17 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
     pin_btn.connect_clicked(with(|ed| ed.finish(Commit::Pin)));
     studio_btn.connect_clicked(with(|ed| ed.finish(Commit::Studio)));
     ocr_btn.connect_clicked(with(|ed| ed.ocr()));
+    frame_btn.connect_clicked(with(|ed| {
+        let next = !ed.framed.get();
+        ed.framed.set(next);
+        if next {
+            ed.frame_btn.add_css_class("is-active");
+            ed.say("Studio frame backdrop on", Some(1400));
+        } else {
+            ed.frame_btn.remove_css_class("is-active");
+            ed.say("Studio frame backdrop off", Some(1400));
+        }
+    }));
     apply_btn.connect_clicked(with(|ed| ed.apply_crop()));
     expand_btn.connect_clicked(with(|ed| ed.toggle_maximized()));
     undo_btn.connect_clicked(with(|ed| ed.step_history(false)));

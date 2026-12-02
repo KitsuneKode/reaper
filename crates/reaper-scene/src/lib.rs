@@ -16,6 +16,14 @@ fn default_easing() -> String {
     "smooth".into()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpeedRamp {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub speed: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneCursorSample {
     pub t_ms: u64,
@@ -23,6 +31,18 @@ pub struct SceneCursorSample {
     pub y: f64,
     #[serde(default)]
     pub clicked: bool,
+    #[serde(default)]
+    pub shape: Option<String>,
+}
+
+/// Maps a cursor shape name to its shader SDF ID (0=arrow, 1=pointer, 2=ibeam, 3=dot).
+pub fn cursor_shape_id(name: &str) -> u8 {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "pointer" | "hand" | "grab" => 1,
+        "ibeam" | "text" => 2,
+        "dot" | "ring" | "spotlight" => 3,
+        _ => 0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -36,6 +56,9 @@ pub struct EvaluatedFrame {
     pub vel_scale: f64,
     pub cursor_x: f64,
     pub cursor_y: f64,
+    pub cursor_vel_x: f64,
+    pub cursor_vel_y: f64,
+    pub cursor_shape: u8,
     pub cursor_click_scale: f64,
     pub cursor_opacity: f64,
     pub ripple_progress: Option<f64>,
@@ -46,12 +69,24 @@ pub struct EvaluatedFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditDecisionList {
     pub segments_ms: Vec<(u64, u64)>,
+    #[serde(default)]
+    pub timed_segments: Vec<(u64, u64, f64)>,
     pub speed: f64,
     pub output_duration_ms: u64,
 }
 
 impl EditDecisionList {
     pub fn build(trim_start_ms: u64, trim_end_ms: u64, cuts: &[[u64; 2]], speed: f64) -> Self {
+        Self::build_with_ramps(trim_start_ms, trim_end_ms, cuts, speed, &[])
+    }
+
+    pub fn build_with_ramps(
+        trim_start_ms: u64,
+        trim_end_ms: u64,
+        cuts: &[[u64; 2]],
+        speed: f64,
+        ramps: &[SpeedRamp],
+    ) -> Self {
         let speed = speed.clamp(0.25, 4.0);
         let mut sorted_cuts: Vec<(u64, u64)> = cuts
             .iter()
@@ -89,16 +124,102 @@ impl EditDecisionList {
             segments.push((cursor, trim_end_ms));
         }
 
-        let total_source_ms: u64 = segments.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
-        let output_duration_ms = ((total_source_ms as f64) / speed).round() as u64;
+        let valid_ramps: Vec<(u64, u64, f64)> = ramps
+            .iter()
+            .filter(|r| r.end_ms > r.start_ms && r.speed.is_finite())
+            .map(|r| (r.start_ms, r.end_ms, r.speed.clamp(0.25, 8.0)))
+            .collect();
+
+        let mut timed_segments: Vec<(u64, u64, f64)> = Vec::new();
+        for &(seg_a, seg_b) in &segments {
+            if valid_ramps.is_empty() {
+                timed_segments.push((seg_a, seg_b, speed));
+                continue;
+            }
+            let mut bounds = vec![seg_a, seg_b];
+            for &(ra, rb, _) in &valid_ramps {
+                if ra > seg_a && ra < seg_b {
+                    bounds.push(ra);
+                }
+                if rb > seg_a && rb < seg_b {
+                    bounds.push(rb);
+                }
+            }
+            bounds.sort_unstable();
+            bounds.dedup();
+            for win in bounds.windows(2) {
+                let (a, b) = (win[0], win[1]);
+                if b <= a {
+                    continue;
+                }
+                let mid = a + (b - a) / 2;
+                let seg_speed = valid_ramps
+                    .iter()
+                    .rev()
+                    .find(|&&(ra, rb, _)| mid >= ra && mid < rb)
+                    .map_or(speed, |&(_, _, rs)| rs);
+                if let Some(last) = timed_segments.last_mut() {
+                    if last.1 == a && (last.2 - seg_speed).abs() < 1e-6 {
+                        last.1 = b;
+                        continue;
+                    }
+                }
+                timed_segments.push((a, b, seg_speed));
+            }
+        }
+
+        let output_duration_ms = timed_segments
+            .iter()
+            .map(|&(a, b, seg_speed)| (b.saturating_sub(a) as f64) / seg_speed)
+            .sum::<f64>()
+            .round() as u64;
         Self {
             segments_ms: segments,
+            timed_segments,
             speed,
             output_duration_ms,
         }
     }
 
+    pub fn effective_timed_segments(&self) -> Vec<(u64, u64, f64)> {
+        if !self.timed_segments.is_empty() {
+            self.timed_segments.clone()
+        } else {
+            self.segments_ms
+                .iter()
+                .map(|&(a, b)| (a, b, self.speed))
+                .collect()
+        }
+    }
+
+    pub fn has_variable_speed(&self) -> bool {
+        self.timed_segments
+            .iter()
+            .any(|&(_, _, s)| (s - self.speed).abs() > 1e-4)
+    }
+
+    pub fn speed_at_source_ms(&self, src_ms: f64) -> f64 {
+        for &(a, b, s) in &self.timed_segments {
+            if src_ms >= a as f64 && src_ms < b as f64 {
+                return s;
+            }
+        }
+        self.speed
+    }
+
     pub fn output_to_source_ms(&self, out_ms: f64) -> Option<f64> {
+        if !self.timed_segments.is_empty() {
+            let mut rem_out = out_ms.max(0.0);
+            for &(a, b, seg_speed) in &self.timed_segments {
+                let src_len = b.saturating_sub(a) as f64;
+                let out_len = src_len / seg_speed;
+                if rem_out <= out_len {
+                    return Some(a as f64 + rem_out * seg_speed);
+                }
+                rem_out -= out_len;
+            }
+            return self.timed_segments.last().map(|&(_, b, _)| b as f64);
+        }
         if self.segments_ms.is_empty() {
             return None;
         }
@@ -507,8 +628,23 @@ pub fn evaluate_frame(
 ) -> EvaluatedFrame {
     let source_t_ms = edl.output_to_source_ms(output_t_ms).unwrap_or(0.0);
     let (scale, center_x, center_y, vel_x, vel_y, vel_scale) = camera.eval_at(source_t_ms);
-    let (cursor_x, cursor_y, ripple_progress) =
-        sample_cursor(source_t_ms, cursor.samples(), smooth_cursor);
+    let samples = cursor.samples();
+    let (cursor_x, cursor_y, ripple_progress) = sample_cursor(source_t_ms, samples, smooth_cursor);
+    let half = VELOCITY_STEP_MS * 0.5;
+    let (cx0, cy0, _) = sample_cursor(source_t_ms - half, samples, smooth_cursor);
+    let (cx1, cy1, _) = sample_cursor(source_t_ms + half, samples, smooth_cursor);
+    let per_s = 1000.0 / VELOCITY_STEP_MS;
+    let cursor_vel_x = (cx1 - cx0) * per_s;
+    let cursor_vel_y = (cy1 - cy0) * per_s;
+    let cursor_shape = if samples.is_empty() {
+        0
+    } else {
+        let pos = samples.partition_point(|s| (s.t_ms as f64) <= source_t_ms);
+        samples
+            .get(pos.saturating_sub(1))
+            .and_then(|s| s.shape.as_deref())
+            .map_or(0, cursor_shape_id)
+    };
     let (cursor_click_scale, cursor_opacity) = cursor.click_scale_and_opacity(source_t_ms);
     EvaluatedFrame {
         source_t_ms,
@@ -520,6 +656,9 @@ pub fn evaluate_frame(
         vel_scale,
         cursor_x,
         cursor_y,
+        cursor_vel_x,
+        cursor_vel_y,
+        cursor_shape,
         cursor_click_scale,
         cursor_opacity,
         ripple_progress,
@@ -688,5 +827,36 @@ mod tests {
         assert_eq!(edl.segments_ms.len(), 31);
         assert_eq!(edl.output_to_source_ms(0.0), Some(0.0));
         assert_eq!(edl.output_to_source_ms(50_000.0), Some(65_000.0));
+    }
+
+    #[test]
+    fn edl_speed_ramps_split_segments_and_preserve_zero_drift() {
+        let ramps = vec![
+            SpeedRamp {
+                id: "r1".into(),
+                start_ms: 2_000,
+                end_ms: 6_000,
+                speed: 4.0,
+            },
+            SpeedRamp {
+                id: "r2".into(),
+                start_ms: 8_000,
+                end_ms: 10_000,
+                speed: 2.0,
+            },
+        ];
+        // [0..2000 @ 1x -> 2000ms], [2000..6000 @ 4x -> 1000ms], [6000..8000 @ 1x -> 2000ms], [8000..10000 @ 2x -> 1000ms]
+        let edl = EditDecisionList::build_with_ramps(0, 10_000, &[], 1.0, &ramps);
+        assert_eq!(edl.output_duration_ms, 6_000);
+        assert!(edl.has_variable_speed());
+        assert_eq!(edl.output_to_source_ms(0.0), Some(0.0));
+        assert_eq!(edl.output_to_source_ms(2_000.0), Some(2_000.0));
+        assert_eq!(edl.output_to_source_ms(2_500.0), Some(4_000.0));
+        assert_eq!(edl.output_to_source_ms(3_000.0), Some(6_000.0));
+        assert_eq!(edl.output_to_source_ms(5_000.0), Some(8_000.0));
+        assert_eq!(edl.output_to_source_ms(6_000.0), Some(10_000.0));
+        assert_eq!(edl.speed_at_source_ms(3_000.0), 4.0);
+        assert_eq!(edl.speed_at_source_ms(9_000.0), 2.0);
+        assert_eq!(edl.speed_at_source_ms(500.0), 1.0);
     }
 }
