@@ -13,8 +13,8 @@ pub use ai_cut::{
 };
 pub use cameras::{list_cameras, CameraDevice, CameraInventory};
 pub use capture::{
-    CaptureCapabilities, CaptureMode, CaptureSource, RecordStartOptions, RecorderController,
-    RecordingStatus, ReplayOptions, ScreenshotOptions,
+    background_jobs_running, CaptureCapabilities, CaptureMode, CaptureSource, RecordStartOptions,
+    RecorderController, RecordingStatus, ReplayOptions, ScreenshotOptions,
 };
 pub use export::{
     build_nvenc_export_args, export_video, export_video_with_progress, ExportOptions, ExportPreset,
@@ -22,9 +22,9 @@ pub use export::{
 };
 pub use hypr::{HyprClient, HyprMonitor, Rect};
 pub use project::{
-    AnnotationItem, BackdropConfig, CaptionCue, CaptionWord, ChapterMarker, FrameStyle,
-    ProjectKind, ProjectSummary, ReaperProject, ScreenshotProject, SpeedRamp, VideoProject,
-    VideoTrimRange, WebcamConfig, WebcamKeyframe,
+    owned_media_path, AnnotationItem, BackdropConfig, CaptionCue, CaptionWord, ChapterMarker,
+    FrameStyle, ProjectKind, ProjectSummary, ReaperProject, ScreenshotProject, SpeedRamp,
+    VideoProject, VideoTrimRange, WebcamConfig, WebcamKeyframe,
 };
 pub use scroll::{find_vertical_overlap, stitch_png_files, stitch_vertical_frames, RgbaImage};
 pub use telemetry::{
