@@ -79,6 +79,8 @@ pub struct StartRecordPayload {
     pub camera_device: Option<String>,
     /// The recording moves with the focused monitor (multi-monitor only).
     pub follow_monitor: bool,
+    /// True because the overlay already hid pins and parked/hid the pill before calling start.
+    pub overlay_managed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -319,9 +321,11 @@ mod tests {
             app_audio: None,
             camera_device: None,
             follow_monitor: true,
+            overlay_managed: true,
         };
         let v = serde_json::to_value(&payload)?;
         assert_eq!(v["follow_monitor"], serde_json::Value::Bool(true));
+        assert_eq!(v["overlay_managed"], serde_json::Value::Bool(true));
         Ok(())
     }
 }

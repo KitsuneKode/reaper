@@ -299,17 +299,7 @@ fn hypr_json<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
 }
 
 fn hypr_option(name: &str, key: &str) -> Option<f64> {
-    let output = Command::new("hyprctl")
-        .args(["getoption", name, "-j"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice::<serde_json::Value>(&output.stdout)
-        .ok()?
-        .get(key)?
-        .as_f64()
+    crate::hypr::option_json(name)?.get(key)?.as_f64()
 }
 
 fn hypr_rounding_logical() -> Rounding {

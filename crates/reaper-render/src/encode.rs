@@ -7,6 +7,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 
 use crate::TempFile;
 
+const PIPE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const KERNEL_PIPE_BYTES: usize = 1024 * 1024;
+
 pub(crate) const EXPORT_AUDIO_BITRATE_BPS: u32 = 192_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +140,16 @@ impl Selection {
         let codec = self.encoder.codec();
         cmd.args(["-map", "0:v:0", "-c:v", codec]);
         let setup: &[_] = match self.encoder {
-            Encoder::Nvenc(_) => &["-preset", "p4", "-rc", "vbr"],
+            Encoder::Nvenc(_) => &[
+                "-preset",
+                "p5",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-spatial-aq",
+                "1",
+            ],
             Encoder::Qsv(_) => &["-preset", "medium"],
             Encoder::X264 => &["-preset", "fast"],
             Encoder::X265 => &["-preset", "fast", "-x265-params", "log-level=error"],
@@ -168,7 +180,9 @@ impl Selection {
             (BitDepth::Eight, Encoder::Vaapi(_) | Encoder::Qsv(_)) => "nv12",
             (BitDepth::Eight, _) => "yuv420p",
         };
-        let conversion = format!("scale=out_color_matrix=bt709:out_range=limited,format={format}");
+        let conversion = format!(
+            "scale=out_color_matrix=bt709:out_range=limited:flags=lanczos+accurate_rnd+full_chroma_int,format={format}"
+        );
         let filter = match self.encoder {
             Encoder::Vaapi(_) => format!("{conversion},hwupload"),
             Encoder::Qsv(_) => format!("{conversion},hwupload=extra_hw_frames=64"),
@@ -362,10 +376,9 @@ impl VideoEncoder {
             input: None,
             gif_frames,
         };
-        enc.input = Some(BufWriter::with_capacity(
-            128 * 1024,
-            enc.process.stdin.take().context("missing encoder stdin")?,
-        ));
+        let stdin = enc.process.stdin.take().context("missing encoder stdin")?;
+        let _ = rustix::pipe::fcntl_setpipe_size(&stdin, KERNEL_PIPE_BYTES);
+        enc.input = Some(BufWriter::with_capacity(PIPE_BUFFER_BYTES, stdin));
         Ok(enc)
     }
 

@@ -208,6 +208,22 @@ pub fn active_window() -> Option<HyprClient> {
     Some(client)
 }
 
+pub fn get_option_json(name: &str) -> Option<serde_json::Value> {
+    if let Some(raw) = hypr_ipc_command(&format!("j/getoption {name}")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return Some(value);
+        }
+    }
+    let out = Command::new("hyprctl")
+        .args(["getoption", name, "-j"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
 pub fn cursor_position() -> Option<(f64, f64)> {
     if let Some(raw) = hypr_ipc_command("cursorpos") {
         if let Some(pos) = parse_cursorpos(&raw) {
