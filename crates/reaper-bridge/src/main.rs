@@ -11,8 +11,9 @@ use reaper_core::export::{export_video, ExportOptions, ExportPreset};
 use reaper_core::project::{
     data_dir, delete_project, exports_dir, list_projects_full, load_project,
     load_project_telemetry, media_dir, new_id, now_iso, projects_dir, sanitize_filename,
-    save_project, save_project_cas, validate_project_id, BackdropConfig, ChapterMarker, FrameStyle,
-    ReaperProject, SaveError, VideoProject, VideoTrimRange, WebcamConfig,
+    save_project, save_project_cas, screenshots_dir, validate_project_id, BackdropConfig,
+    ChapterMarker, FrameStyle, ReaperProject, SaveError, VideoProject, VideoTrimRange,
+    WebcamConfig,
 };
 use reaper_core::telemetry::ZoomKeyframe;
 use serde::Deserialize;
@@ -112,6 +113,128 @@ struct CopyPathPayload {
 struct StudioOpenPayload {
     #[serde(default)]
     project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RevealPayload {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+fn resolve_reveal_dir_in(
+    raw_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, (u16, &'static str)> {
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .collect();
+    let target = std::path::Path::new(raw_path);
+    let candidate = match target.canonicalize() {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut ancestor = target.parent();
+            let mut found = None;
+            while let Some(dir) = ancestor {
+                if let Ok(canon) = dir.canonicalize() {
+                    found = Some(canon);
+                    break;
+                }
+                ancestor = dir.parent();
+            }
+            let Some(canon_parent) = found else {
+                return Err((404, "path not found"));
+            };
+            if canon_roots
+                .iter()
+                .any(|root| canon_parent.starts_with(root))
+                && canon_parent.is_dir()
+            {
+                return Ok(canon_parent);
+            }
+            return Err((404, "path not found"));
+        }
+        Err(_) => return Err((400, "path outside allowed Reaper folders")),
+    };
+    if !canon_roots.iter().any(|root| candidate.starts_with(root)) {
+        return Err((400, "path outside allowed Reaper folders"));
+    }
+    if candidate.is_dir() {
+        Ok(candidate)
+    } else {
+        candidate
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or((400, "path outside allowed Reaper folders"))
+    }
+}
+
+fn spawn_reveal_file_manager(dir: &std::path::Path) -> Result<(), String> {
+    let scoped = std::process::Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--",
+            "xdg-open",
+        ])
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let child = match scoped {
+        Ok(c) => c,
+        Err(_) => std::process::Command::new("xdg-open")
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to open file manager: {e}"))?,
+    };
+    let mut child = child;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn write_unique_png(
+    dir: &std::path::Path,
+    safe_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("invalid PNG image data".into());
+    }
+    let stem = safe_name.strip_suffix(".png").unwrap_or(safe_name);
+    let _ = fs::create_dir_all(dir);
+    for idx in 1..=999u32 {
+        let candidate_name = if idx == 1 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}-{idx}.png")
+        };
+        let out = dir.join(candidate_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+        {
+            Ok(mut f) => {
+                f.write_all(bytes).map_err(|e| e.to_string())?;
+                return Ok(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not allocate unique screenshot filename".into())
 }
 
 #[derive(Default)]
@@ -428,9 +551,11 @@ fn resolve_dist_dir() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1).take(4) {
-            let cand = ancestor.join("dist");
-            if cand.join("index.html").exists() {
-                return Some(cand);
+            for rel in ["dist", "share/reaper/dist"] {
+                let cand = ancestor.join(rel);
+                if cand.join("index.html").exists() {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -442,7 +567,7 @@ fn resolve_dist_dir() -> Option<PathBuf> {
     }
 }
 
-fn serve_static(req: Request, path: &str, origin: Option<&str>) {
+fn serve_static(req: Request, path: &str, origin: Option<&str>, head_only: bool) {
     let Some(dist) = resolve_dist_dir() else {
         let _ = req.respond(json_response(
             404,
@@ -476,15 +601,34 @@ fn serve_static(req: Request, path: &str, origin: Option<&str>) {
         return;
     };
 
-    let Ok(bytes) = fs::read(&file_path) else {
-        let _ = req.respond(json_response(
-            404,
-            serde_json::json!({"error": "asset not found"}).to_string(),
-            origin,
-        ));
-        return;
+    let mut resp = if head_only {
+        let Ok(meta) = fs::metadata(&file_path) else {
+            let _ = req.respond(json_response(
+                404,
+                serde_json::json!({"error": "asset not found"}).to_string(),
+                origin,
+            ));
+            return;
+        };
+        let len_str = meta.len().to_string();
+        let mut r = Response::from_data(Vec::<u8>::new())
+            .with_status_code(200)
+            .with_chunked_threshold(usize::MAX);
+        add_header_str(&mut r, b"Content-Length", len_str.as_bytes());
+        r
+    } else {
+        let Ok(bytes) = fs::read(&file_path) else {
+            let _ = req.respond(json_response(
+                404,
+                serde_json::json!({"error": "asset not found"}).to_string(),
+                origin,
+            ));
+            return;
+        };
+        Response::from_data(bytes)
+            .with_status_code(200)
+            .with_chunked_threshold(usize::MAX)
     };
-    let mut resp = Response::from_data(bytes).with_status_code(200);
     add_header_str(&mut resp, b"Content-Type", mime.as_bytes());
     add_header_str(&mut resp, b"X-Content-Type-Options", b"nosniff");
     let _ = req.respond(resp);
@@ -698,8 +842,8 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         }
     }
 
-    if method == Method::Get && !path_str.starts_with("/api/") {
-        serve_static(req, &path_str, origin_ref);
+    if matches!(method, Method::Get | Method::Head) && !path_str.starts_with("/api/") {
+        serve_static(req, &path_str, origin_ref, method == Method::Head);
         return;
     }
 
@@ -1088,6 +1232,60 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             }
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
+        (Method::Post, "/api/reveal") => match serde_json::from_str::<RevealPayload>(&body) {
+            Ok(payload) => {
+                let target_dir = if let Some(ref folder) = payload.folder {
+                    match folder.as_str() {
+                        "exports" => {
+                            let dir = exports_dir();
+                            let _ = fs::create_dir_all(&dir);
+                            Ok(dir)
+                        }
+                        "screenshots" => {
+                            let dir = screenshots_dir();
+                            let _ = fs::create_dir_all(&dir);
+                            Ok(dir)
+                        }
+                        "media" => {
+                            let dir = media_dir();
+                            let _ = fs::create_dir_all(&dir);
+                            Ok(dir)
+                        }
+                        _ => Err((400, "unknown folder target")),
+                    }
+                } else if let Some(ref raw_path) = payload.path {
+                    let roots = [media_dir(), exports_dir(), screenshots_dir(), projects_dir()];
+                    resolve_reveal_dir_in(raw_path, &roots)
+                } else {
+                    Err((400, "missing path or folder"))
+                };
+                match target_dir {
+                    Ok(dir) => match spawn_reveal_file_manager(&dir) {
+                        Ok(()) => json_response(
+                            200,
+                            serde_json::json!({"ok": true, "dir": dir.to_string_lossy()})
+                                .to_string(),
+                            origin_ref,
+                        ),
+                        Err(e) => json_response(
+                            500,
+                            serde_json::json!({"error": e}).to_string(),
+                            origin_ref,
+                        ),
+                    },
+                    Err((code, msg)) => json_response(
+                        code,
+                        serde_json::json!({"error": msg}).to_string(),
+                        origin_ref,
+                    ),
+                }
+            }
+            Err(e) => json_response(
+                400,
+                serde_json::json!({"error": e.to_string()}).to_string(),
+                origin_ref,
+            ),
+        },
         (Method::Post, "/api/export/png") => match serde_json::from_str::<SavePngPayload>(&body) {
             Ok(payload) => {
                 let raw_name = payload
@@ -1096,19 +1294,26 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 match sanitize_filename(&raw_name) {
                     Ok(safe_name) => match decode_data_url(&payload.data_url) {
                         Ok(bytes) => {
-                            let copied = if payload.copy.unwrap_or(false) {
-                                copy_png_bytes_to_clipboard(&bytes).is_ok()
-                            } else {
-                                false
-                            };
-                            let out = exports_dir().join(safe_name);
-                            match fs::write(&out, &bytes) {
-                                Ok(()) => json_response(
-                                    200,
-                                    serde_json::json!({"path": out.to_string_lossy(), "copied": copied}).to_string(),
+                            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                json_response(
+                                    400,
+                                    serde_json::json!({"error": "invalid PNG image data"}).to_string(),
                                     origin_ref,
-                                ),
-                                Err(e) => json_response(500, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+                                )
+                            } else {
+                                let copied = if payload.copy.unwrap_or(false) {
+                                    copy_png_bytes_to_clipboard(&bytes).is_ok()
+                                } else {
+                                    false
+                                };
+                                match write_unique_png(&screenshots_dir(), &safe_name, &bytes) {
+                                    Ok(out) => json_response(
+                                        200,
+                                        serde_json::json!({"path": out.to_string_lossy(), "copied": copied}).to_string(),
+                                        origin_ref,
+                                    ),
+                                    Err(e) => json_response(500, serde_json::json!({"error": e}).to_string(), origin_ref),
+                                }
                             }
                         }
                         Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
@@ -1563,5 +1768,55 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(extract_cookie("foo=bar", "reaper_session"), None);
+    }
+
+    #[test]
+    fn reveal_dir_confines_paths_to_allowed_roots() {
+        let base = std::env::temp_dir().join(format!("reaper-reveal-{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let _ = fs::create_dir_all(&allowed);
+        let _ = fs::create_dir_all(&outside);
+        let inside_file = allowed.join("clip.mp4");
+        let outside_file = outside.join("secret.txt");
+        let _ = fs::write(&inside_file, b"ok");
+        let _ = fs::write(&outside_file, b"nope");
+
+        let roots = [allowed.clone()];
+        let canon_allowed = allowed.canonicalize().unwrap_or(allowed.clone());
+        let resolved = resolve_reveal_dir_in(&inside_file.to_string_lossy(), &roots);
+        assert_eq!(resolved, Ok(canon_allowed.clone()));
+
+        let deleted_inside = allowed.join("gone-export.mp4");
+        assert_eq!(
+            resolve_reveal_dir_in(&deleted_inside.to_string_lossy(), &roots),
+            Ok(canon_allowed)
+        );
+        assert_eq!(
+            resolve_reveal_dir_in(&outside_file.to_string_lossy(), &roots),
+            Err((400, "path outside allowed Reaper folders"))
+        );
+        assert_eq!(
+            resolve_reveal_dir_in("/etc/passwd", &roots),
+            Err((400, "path outside allowed Reaper folders"))
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_unique_png_never_overwrites_existing_files() {
+        let dir = std::env::temp_dir().join(format!("reaper-png-unique-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let png = b"\x89PNG\r\n\x1a\nfake-payload";
+        let first = write_unique_png(&dir, "shot.png", png);
+        assert!(first.is_ok());
+        let second = write_unique_png(&dir, "shot.png", png);
+        assert!(second.is_ok());
+        assert_ne!(first, second);
+        assert!(second
+            .ok()
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == "shot-2.png")));
+        assert!(write_unique_png(&dir, "evil.desktop", b"not-png").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

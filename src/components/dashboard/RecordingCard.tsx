@@ -1,0 +1,103 @@
+import { SquarePen, Trash2, Upload } from "lucide-react";
+import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { revealPathOf } from "../../lib/files";
+import { isSampleProject } from "../../lib/presets";
+import { formatDuration } from "../../lib/spring";
+import type { VideoProject } from "../../lib/types";
+import { ProjectThumb } from "../ProjectThumb";
+import { IconAction, RevealAction } from "./LibraryParts";
+import { recordingMeta } from "./model";
+import type { ToastFn } from "./types";
+
+interface RecordingCardProps {
+  project: VideoProject;
+  canReveal: boolean;
+  onOpen: () => void;
+  onExport: () => void;
+  onDelete: () => void;
+  onToast: ToastFn;
+}
+
+function usePosterScrub() {
+  const [scrub, setScrub] = useState<number | null>(null);
+  const rafRef = useRef(0);
+  const nextRef = useRef<number | null>(null);
+
+  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
+
+  const onPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType !== "mouse") return;
+    const r = e.currentTarget.getBoundingClientRect();
+    nextRef.current = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0;
+      setScrub(nextRef.current);
+    });
+  };
+
+  const onPointerLeave = () => {
+    cancelAnimationFrame(rafRef.current);
+    rafRef.current = 0;
+    nextRef.current = null;
+    setScrub(null);
+  };
+
+  return { scrub, onPointerMove, onPointerLeave };
+}
+
+export function RecordingCard({
+  project,
+  canReveal,
+  onOpen,
+  onExport,
+  onDelete,
+  onToast,
+}: RecordingCardProps) {
+  const { scrub, onPointerMove, onPointerLeave } = usePosterScrub();
+  const sample = isSampleProject(project);
+  const revealPath = canReveal ? revealPathOf(project) : null;
+  const title = project.title || "Untitled";
+
+  return (
+    <li className="rec-card">
+      <button
+        type="button"
+        className="rec-poster"
+        aria-label={`Open ${title}`}
+        onClick={onOpen}
+        onPointerMove={onPointerMove}
+        onPointerLeave={onPointerLeave}
+      >
+        <ProjectThumb project={project} scrub={scrub} />
+        <span className="poster-pill tnum">{formatDuration(project.duration_ms)}</span>
+        <span className="poster-pill is-right mono tnum">
+          {project.width}×{project.height}
+        </span>
+        <span
+          className="poster-scrub"
+          style={{ transform: `scaleX(${scrub ?? 0})`, opacity: scrub === null ? 0 : 1 }}
+          aria-hidden="true"
+        />
+      </button>
+      <div className="card-meta">
+        <button type="button" className="card-title" title={title} onClick={onOpen}>
+          {title}
+        </button>
+        <span className="card-sub tnum">{recordingMeta(project, sample)}</span>
+      </div>
+      <div className="card-actions">
+        <IconAction label="Open in editor" onClick={onOpen}>
+          <SquarePen strokeWidth={1.75} />
+        </IconAction>
+        <IconAction label="Export" onClick={onExport} disabled={sample}>
+          <Upload strokeWidth={1.75} />
+        </IconAction>
+        {revealPath && <RevealAction path={revealPath} onToast={onToast} />}
+        <IconAction label="Delete" danger onClick={onDelete}>
+          <Trash2 strokeWidth={1.75} />
+        </IconAction>
+      </div>
+    </li>
+  );
+}

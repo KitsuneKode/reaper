@@ -1,0 +1,51 @@
+# Maintainer: Reaper Contributors
+pkgname=reaper-studio
+pkgver=0.0.4.alpha.1
+pkgrel=1
+pkgdesc='Native Liquid Glass screen recorder, screenshot annotator, and GPU studio for Hyprland/Wayland'
+arch=('x86_64')
+url='https://github.com/kitsunekode/reaper'
+license=('MIT')
+depends=(
+  'gtk4'
+  'gtk4-layer-shell'
+  'cairo'
+  'pango'
+  'ffmpeg'
+  'gpu-screen-recorder'
+  'wl-clipboard'
+  'tesseract'
+  'pipewire'
+  'curl'
+  'xdg-utils'
+)
+makedepends=('cargo' 'bun')
+optdepends=(
+  'grim: fallback screenshot backend when ext_image_copy_capture_v1 is unavailable'
+  'slurp: region selector for CLI captures'
+  'hyprland: window geometry, rounded corners, and cursor telemetry'
+)
+
+build() {
+  cd "$startdir/.."
+  bun install --frozen-lockfile
+  bun run build
+  cargo build --release --locked -p reaper-bridge -p reaper-overlay -p reaper-render -p reaper-mcp
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 target/release/reaper-bridge "$pkgdir/usr/bin/reaper-bridge"
+  install -Dm755 target/release/reaper-overlay "$pkgdir/usr/bin/reaper-overlay"
+  install -Dm755 target/release/reaper-render "$pkgdir/usr/bin/reaper-render"
+  install -Dm755 target/release/reaper-mcp "$pkgdir/usr/bin/reaper-mcp"
+  install -Dm755 bin/reaper "$pkgdir/usr/bin/reaper-studio"
+  install -dm755 "$pkgdir/usr/share/reaper/dist"
+  cp -r dist/. "$pkgdir/usr/share/reaper/dist/"
+  install -Dm644 public/favicon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/reaper.svg"
+  install -Dm644 packaging/reaper.desktop "$pkgdir/usr/share/applications/reaper.desktop"
+  install -dm755 "$pkgdir/usr/lib/systemd/user"
+  sed 's|%h/.local/bin/reaper-studio|/usr/bin/reaper-studio|g' packaging/reaper-bridge.service \
+    > "$pkgdir/usr/lib/systemd/user/reaper-bridge.service"
+  chmod 644 "$pkgdir/usr/lib/systemd/user/reaper-bridge.service"
+}

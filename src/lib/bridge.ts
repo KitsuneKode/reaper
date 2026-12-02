@@ -354,6 +354,22 @@ export async function exportPng(
   }
 }
 
+export async function revealInFiles(path: string): Promise<void> {
+  await httpJson<{ ok: boolean }>("/api/reveal", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export type RevealFolder = "exports" | "screenshots";
+
+export async function revealFolder(folder: RevealFolder): Promise<void> {
+  await httpJson<{ ok: boolean }>("/api/reveal", {
+    method: "POST",
+    body: JSON.stringify({ folder }),
+  });
+}
+
 export async function exportVideoRemote(
   projectId: string,
   options: { preset: ExportPreset; fps: number; max_height?: number; output_name?: string },

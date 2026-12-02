@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PORT="${REAPER_BRIDGE_PORT:-1421}"
 RT_DIR="${XDG_RUNTIME_DIR:-$HOME/.local/share}/reaper"
 TOKEN_FILE="$RT_DIR/bridge.token"
@@ -9,14 +10,43 @@ PILL_PID="$RT_DIR/pill.pid"
 mkdir -p "$RT_DIR"
 chmod 700 "$RT_DIR" 2>/dev/null || true
 
-bridge_bin() {
-    local bin="$ROOT/target/release/reaper-bridge"
-    [ -x "$bin" ] || bin="$ROOT/target/debug/reaper-bridge"
-    if [ ! -x "$bin" ]; then
-        echo "reaper: bridge binary not built (run: cd $ROOT && cargo build --release -p reaper-bridge)" >&2
-        return 1
+resolve_bin() {
+    local name=$1 cand
+    for cand in \
+        "$ROOT/target/release/$name" \
+        "$ROOT/target/debug/$name" \
+        "$SCRIPT_DIR/$name"; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    command -v "$name" 2>/dev/null
+}
+
+resolve_dist_dir() {
+    if [ -n "${REAPER_DIST_DIR:-}" ] && [ -f "$REAPER_DIST_DIR/index.html" ]; then
+        printf '%s\n' "$REAPER_DIST_DIR"
+        return 0
     fi
-    printf '%s\n' "$bin"
+    local cand
+    for cand in "$ROOT/dist" "$ROOT/share/reaper/dist"; do
+        if [ -f "$cand/index.html" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+bridge_bin() {
+    local bin
+    if bin=$(resolve_bin reaper-bridge); then
+        printf '%s\n' "$bin"
+        return 0
+    fi
+    echo "reaper: bridge binary not built (run: cd $ROOT && cargo build --release -p reaper-bridge)" >&2
+    return 1
 }
 
 bridge_healthy() {
@@ -43,7 +73,8 @@ ensure_bridge() {
         return 0
     fi
     reap_stale_bridge
-    if systemctl --user list-unit-files reaper-bridge.service >/dev/null 2>&1; then
+    if [ ! -x "$ROOT/target/release/reaper-bridge" ] && [ ! -x "$ROOT/target/debug/reaper-bridge" ] \
+        && systemctl --user cat reaper-bridge.service >/dev/null 2>&1; then
         systemctl --user restart reaper-bridge.service >/dev/null 2>&1 || true
         for _ in $(seq 30); do
             if bridge_healthy; then
@@ -52,9 +83,10 @@ ensure_bridge() {
             sleep 0.1
         done
     fi
-    local bin
+    local bin dist_dir
     bin=$(bridge_bin)
-    REAPER_DIST_DIR="$ROOT/dist" REAPER_IDLE_EXIT_SECS="${REAPER_IDLE_EXIT_SECS:-600}" "$bin" >/dev/null 2>&1 &
+    dist_dir=$(resolve_dist_dir 2>/dev/null || printf '%s' "$ROOT/dist")
+    REAPER_DIST_DIR="$dist_dir" REAPER_IDLE_EXIT_SECS="${REAPER_IDLE_EXIT_SECS:-600}" "$bin" >/dev/null 2>&1 &
     for _ in $(seq 30); do
         if bridge_healthy; then
             return 0
@@ -85,9 +117,7 @@ api_call() {
 }
 
 overlay_bin() {
-    local bin="$ROOT/target/release/reaper-overlay"
-    [ -x "$bin" ] || bin="$ROOT/target/debug/reaper-overlay"
-    [ -x "$bin" ] && printf '%s\n' "$bin"
+    resolve_bin reaper-overlay
 }
 
 toggle_pill() {
@@ -194,7 +224,7 @@ open_studio() {
                 ;;
         esac
     done
-    if [ ! -f "$ROOT/dist/index.html" ]; then
+    if ! resolve_dist_dir >/dev/null 2>&1; then
         echo "reaper: Studio UI not built (run: cd $ROOT && bun run build)" >&2
         return 1
     fi
@@ -282,11 +312,13 @@ doctor_cmd() {
     local missing=0
     echo "=== Reaper Doctor ==="
     for bin_name in reaper-bridge reaper-overlay reaper-render reaper-mcp; do
-        local p="$ROOT/target/release/$bin_name"
-        if [ -x "$p" ]; then
+        local p
+        if [ -x "$ROOT/target/release/$bin_name" ]; then
             echo "  [ok] $bin_name (release)"
         elif [ -x "$ROOT/target/debug/$bin_name" ]; then
             echo "  [ok] $bin_name (debug)"
+        elif p=$(resolve_bin "$bin_name" 2>/dev/null); then
+            echo "  [ok] $bin_name ($p)"
         else
             echo "  [missing] $bin_name"
             missing=$((missing + 1))
@@ -329,6 +361,93 @@ doctor_cmd() {
     return 0
 }
 
+install_cmd() {
+    local prefix="${HOME}/.local"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --prefix)
+                prefix="${2:?--prefix requires a directory}"
+                shift 2
+                ;;
+            *)
+                echo "Usage: reaper install [--prefix ~/.local]" >&2
+                return 2
+                ;;
+        esac
+    done
+    prefix=$(realpath -m -- "$prefix")
+    case "$prefix" in
+        *[[:space:]%\\\"]*)
+            echo "reaper install: --prefix cannot contain whitespace, %, \\, or quotes" >&2
+            return 2
+            ;;
+    esac
+    if [ ! -f "$ROOT/dist/index.html" ]; then
+        echo "reaper install: Studio UI not built (run: cd $ROOT && bun run build)" >&2
+        return 1
+    fi
+    local bindir="${prefix}/bin"
+    local sharedir="${prefix}/share/reaper"
+    local appdir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    local icondir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+    local unitdir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+
+    mkdir -p "$bindir" "$sharedir/dist" "$appdir" "$icondir" "$unitdir"
+    for b in reaper-bridge reaper-overlay reaper-render reaper-mcp; do
+        if [ ! -x "$ROOT/target/release/$b" ]; then
+            echo "reaper install: missing release binary $b (run: cd $ROOT && cargo build --release -p reaper-bridge -p reaper-overlay -p reaper-render -p reaper-mcp)" >&2
+            return 1
+        fi
+        install -m755 "$ROOT/target/release/$b" "$bindir/$b"
+    done
+    install -m755 "$ROOT/bin/reaper" "$bindir/reaper-studio"
+    rm -rf "${sharedir}/dist"
+    mkdir -p "${sharedir}/dist"
+    cp -r "$ROOT/dist/." "${sharedir}/dist/"
+
+    local icon_dest="$icondir/reaper.svg"
+    if [ -f "$ROOT/public/favicon.svg" ]; then
+        if [ -L "$icon_dest" ]; then
+            echo "reaper install: $icon_dest is managed elsewhere; left alone" >&2
+        else
+            install -m644 "$ROOT/public/favicon.svg" "$icon_dest"
+        fi
+    fi
+
+    local desk_dest="$appdir/reaper.desktop"
+    if [ -f "$ROOT/packaging/reaper.desktop" ]; then
+        if [ -L "$desk_dest" ]; then
+            echo "reaper install: $desk_dest is managed elsewhere; left alone" >&2
+        else
+            local desk_src desk_tmp
+            desk_src=$(<"$ROOT/packaging/reaper.desktop")
+            desk_tmp=$(mktemp "$appdir/.reaper-desktop.XXXXXX")
+            printf '%s\n' "${desk_src//'Exec=reaper-studio studio'/"Exec=${bindir}/reaper-studio studio"}" > "$desk_tmp"
+            chmod 644 "$desk_tmp"
+            mv -f "$desk_tmp" "$desk_dest"
+        fi
+    fi
+
+    local unit_dest="$unitdir/reaper-bridge.service"
+    if [ -f "$ROOT/packaging/reaper-bridge.service" ]; then
+        if [ -L "$unit_dest" ]; then
+            echo "reaper install: $unit_dest is managed elsewhere; left alone" >&2
+        else
+            local unit_src unit_tmp
+            unit_src=$(<"$ROOT/packaging/reaper-bridge.service")
+            unit_tmp=$(mktemp "$unitdir/.reaper-bridge.XXXXXX")
+            printf '%s\n' "${unit_src//'%h/.local/bin/reaper-studio'/"${bindir}/reaper-studio"}" > "$unit_tmp"
+            chmod 644 "$unit_tmp"
+            mv -f "$unit_tmp" "$unit_dest"
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+    echo "Installed Reaper into ${bindir} (launcher: ${bindir}/reaper-studio)"
+    echo "If Hyprland ecosystem:enforce_permissions is enabled, add to hyprland.conf:"
+    echo "  permission = ^${bindir}/reaper-overlay$, screencopy, allow"
+    echo "  permission = ^/usr/bin/gpu-screen-recorder$, screencopy, allow"
+}
+
 cmd="${1:-pill}"
 shift || true
 
@@ -336,13 +455,17 @@ case "$cmd" in
     doctor)
         doctor_cmd
         ;;
+    install)
+        install_cmd "$@"
+        ;;
     bridge)
         ensure_bridge
         echo "reaper-bridge ready on http://127.0.0.1:${PORT} (token: ${TOKEN_FILE})"
         ;;
     bridge-fg)
         bin=$(bridge_bin)
-        exec env REAPER_DIST_DIR="$ROOT/dist" "$bin"
+        dist_dir=$(resolve_dist_dir 2>/dev/null || printf '%s' "$ROOT/dist")
+        exec env REAPER_DIST_DIR="$dist_dir" "$bin"
         ;;
     pill)
         toggle_pill "$@"
@@ -357,19 +480,21 @@ case "$cmd" in
         last_cmd "$@"
         ;;
     stop)
-        if obin=$(overlay_bin); then
+        if [ -S "$RT_DIR/overlay.sock" ] && obin=$(overlay_bin); then
             exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" --stop
         fi
         ensure_bridge
-        api_call POST "/api/record/stop" "{}"
+        stop_json=$(api_call POST "/api/record/stop" "{}")
+        proj_id=$(printf '%s' "$stop_json" | sed -n 's/.*"id":"\([A-Za-z0-9_-]*\)".*/\1/p')
+        if [ -n "$proj_id" ]; then
+            open_studio --project "$proj_id"
+        fi
         ;;
     studio)
         open_studio "$@"
         ;;
     mcp)
-        mbin="$ROOT/target/release/reaper-mcp"
-        [ -x "$mbin" ] || mbin="$ROOT/target/debug/reaper-mcp"
-        if [ ! -x "$mbin" ]; then
+        if ! mbin=$(resolve_bin reaper-mcp); then
             echo "reaper: reaper-mcp not built (run: cd $ROOT && cargo build --release -p reaper-mcp)" >&2
             exit 1
         fi
@@ -390,7 +515,7 @@ case "$cmd" in
             -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper [pill|shot|pins|last|studio|bridge|bridge-fg|mcp|doctor|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper [pill|shot|pins|last|stop|studio|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac

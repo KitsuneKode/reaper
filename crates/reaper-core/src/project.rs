@@ -374,6 +374,13 @@ pub fn exports_dir() -> PathBuf {
     dir
 }
 
+pub fn screenshots_dir() -> PathBuf {
+    let base = dirs::picture_dir().unwrap_or_else(data_dir);
+    let dir = base.join("Screenshots");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn new_id(prefix: &str) -> String {
     let short = &Uuid::new_v4().simple().to_string()[..10];
     format!("{prefix}-{short}")

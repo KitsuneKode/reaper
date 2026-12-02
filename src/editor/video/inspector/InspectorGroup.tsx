@@ -1,0 +1,49 @@
+import type { ReactNode } from "react";
+import type { VideoProject } from "../../../lib/types";
+import type { VideoView } from "../view";
+import type { LiveCamera } from "../useLiveCamera";
+import type { VideoEdits } from "../useVideoEdits";
+import type { VideoPlayer } from "../useVideoPlayer";
+import type { VideoTasks } from "../useVideoTasks";
+import type { ZoomSelection } from "../useZoomSelection";
+
+export interface InspectorContext {
+  project: VideoProject;
+  view: VideoView;
+  edits: VideoEdits;
+  selection: ZoomSelection;
+  player: VideoPlayer;
+  camera: LiveCamera;
+  tasks: VideoTasks;
+  frames: string[];
+}
+
+export function InspectorGroup({
+  title,
+  aside,
+  children,
+  disabled,
+}: {
+  title: string;
+  aside?: ReactNode;
+  children: ReactNode;
+  disabled?: boolean;
+}) {
+  return (
+    <section
+      className={`insp-group ${disabled ? "is-off" : ""}`}
+      aria-label={title}
+      data-disabled={disabled ? "true" : undefined}
+    >
+      <div className="insp-head">
+        <h3>{title}</h3>
+        {aside}
+      </div>
+      <div className="insp-body">{children}</div>
+    </section>
+  );
+}
+
+export function InspNum({ children, strong }: { children: ReactNode; strong?: boolean }) {
+  return <span className={`insp-num ${strong ? "ink-1" : ""}`}>{children}</span>;
+}

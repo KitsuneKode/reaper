@@ -1,0 +1,75 @@
+import { Crosshair } from "lucide-react";
+import { useEffect } from "react";
+import { Spinner } from "../../components/ui";
+import { useFitBox } from "../../hooks/useFitBox";
+import type { ZoomKeyframe } from "../../lib/types";
+import type { OutputGeometry } from "../composite";
+import { aimViewportStyle } from "./timeline";
+import type { VideoEdits } from "./useVideoEdits";
+import type { VideoPlayer } from "./useVideoPlayer";
+import { useStagePointer } from "./useStagePointer";
+
+interface VideoStageProps {
+  player: VideoPlayer;
+  edits: VideoEdits;
+  geo: OutputGeometry;
+  aimZoom: ZoomKeyframe | null;
+}
+
+function stageInset(el: HTMLElement, width: number): number {
+  if (document.fullscreenElement === el) return 0;
+  return width < 520 ? 20 : 48;
+}
+
+export function VideoStage({ player, edits, geo, aimZoom }: VideoStageProps) {
+  const { stageRef, canvasRef, playheadRef, renderAt } = player;
+  const box = useFitBox(stageRef, geo.outW, geo.outH, stageInset);
+  const pointer = useStagePointer(player, edits);
+  const aim = aimZoom ? aimViewportStyle(aimZoom, geo) : null;
+  const badge = player.holdFast ? "2×" : player.osd;
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c || box.w === 0) return;
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    c.width = Math.min(geo.outW, Math.round(box.w * dpr));
+    c.height = Math.round((c.width * geo.outH) / geo.outW);
+    renderAt(playheadRef.current);
+  }, [box.w, geo.outW, geo.outH, renderAt, canvasRef, playheadRef]);
+
+  return (
+    <div ref={stageRef} className="stage ve-stage">
+      <div className="relative" style={{ width: box.w, height: box.h }}>
+        <canvas
+          ref={canvasRef}
+          aria-label="Preview. Space plays, hold for 2×."
+          className="ve-canvas"
+          style={{ cursor: aim ? "crosshair" : "default", touchAction: "none" }}
+          onPointerDown={pointer.onPointerDown}
+          onPointerMove={pointer.onPointerMove}
+          onPointerUp={pointer.onPointerUp}
+          onPointerCancel={pointer.onPointerCancel}
+          onLostPointerCapture={pointer.onPointerCancel}
+          onDoubleClick={player.toggleFullscreen}
+        />
+        {aim && <div className="ve-aim" style={aim} />}
+      </div>
+      {badge && (
+        <div className="osd" style={{ transform: "translateX(-50%)" }}>
+          {badge}
+        </div>
+      )}
+      {aim && (
+        <div className="osd" style={{ top: "auto", bottom: 14, transform: "translateX(-50%)" }}>
+          <Crosshair className="h-3.5 w-3.5" strokeWidth={2} />
+          Click where the zoom should land
+        </div>
+      )}
+      {player.showSpinner && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">
+          <Spinner className="!h-6 !w-6" />
+        </div>
+      )}
+    </div>
+  );
+}

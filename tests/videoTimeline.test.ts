@@ -1,0 +1,182 @@
+import { describe, expect, test } from "bun:test";
+import {
+  aimViewportStyle,
+  buildRuler,
+  buildWave,
+  clampTimelineZoom,
+  cutsTotalMs,
+  filmTiles,
+  filmTileWidth,
+  filmTimes,
+  isTrimDirty,
+  nextSpeed,
+  pctOf,
+  peakIn,
+  rulerLabel,
+  silenceSummary,
+  tickStep,
+  timelineZoomLabel,
+  trimmedDurationMs,
+} from "../src/editor/video/timeline";
+import type { VideoTrimRange } from "../src/lib/types";
+
+const trim = (over: Partial<VideoTrimRange> = {}): VideoTrimRange => ({
+  start_ms: 0,
+  end_ms: 10_000,
+  cuts: [],
+  speed: 1,
+  ...over,
+});
+
+describe("timeline ruler", () => {
+  test("tick steps stay readable as the track narrows", () => {
+    const wide = tickStep(10_000, 2000);
+    const narrow = tickStep(10_000, 200);
+    expect(wide.minor).toBeLessThan(narrow.minor);
+    expect(wide.major % wide.minor).toBe(0);
+    expect(tickStep(0, 0).minor).toBeGreaterThan(0);
+  });
+
+  test("ruler labels skip the very end and paths are non-empty", () => {
+    const r = buildRuler(10_000, 1000);
+    expect(r.majorD.length).toBeGreaterThan(0);
+    expect(r.labels[0]).toBe(0);
+    expect(r.labels.every((t) => t < 10_000 - 400)).toBe(true);
+  });
+
+  test("ruler label formats minutes and seconds", () => {
+    expect(rulerLabel(0)).toBe("00:00");
+    expect(rulerLabel(65_400)).toBe("01:05");
+  });
+
+  test("percent helper never divides by zero", () => {
+    expect(pctOf(500, 1000)).toBe("50%");
+    expect(pctOf(1, 0)).toBe("100%");
+  });
+});
+
+describe("waveform and filmstrip", () => {
+  test("peakIn returns the loudest bucket in range", () => {
+    expect(peakIn([0.1, 0.9, 0.2, 0.3], 0, 0.5)).toBe(0.9);
+    expect(peakIn([0.1, 0.9, 0.2, 0.3], 0.5, 1)).toBe(0.3);
+    expect(peakIn([], 0, 1)).toBe(0);
+  });
+
+  test("wave is null without peaks and spans the trimmed width", () => {
+    expect(buildWave(null, 300, trim(), 10_000)).toBeNull();
+    expect(buildWave([], 300, trim(), 10_000)).toBeNull();
+    const w = buildWave([0.5, 1, 0.25], 300, trim({ start_ms: 2000, end_ms: 8000 }), 10_000);
+    expect(w?.w).toBe(300);
+    expect(w?.d.startsWith("M0.6")).toBe(true);
+  });
+
+  test("film tiles cover the track and tolerate missing frames", () => {
+    expect(filmTiles(500, 100, [])).toEqual([null, null, null, null, null]);
+    const tiles = filmTiles(300, 100, ["a", "b", "c"]);
+    expect(tiles).toEqual(["a", "b", "c"]);
+    expect(filmTiles(0, 0, ["a"]).length).toBe(1);
+  });
+
+  test("tile width clamps extreme aspect ratios", () => {
+    expect(filmTileWidth(1920, 1080)).toBe(Math.round(52 * (1920 / 1080)));
+    expect(filmTileWidth(10, 10_000)).toBe(24);
+    expect(filmTileWidth(100_000, 10)).toBe(208);
+  });
+
+  test("film times are centred in equal slices", () => {
+    expect(filmTimes(1000, 4)).toEqual([125, 375, 625, 875]);
+    expect(filmTimes(0, 2)).toEqual([0.25, 0.75]);
+  });
+});
+
+describe("trim summaries", () => {
+  test("cuts and trimmed duration", () => {
+    const t = trim({
+      start_ms: 1000,
+      end_ms: 9000,
+      cuts: [
+        [2000, 2500],
+        [4000, 3000],
+      ],
+    });
+    expect(cutsTotalMs(t.cuts)).toBe(500);
+    expect(trimmedDurationMs(t)).toBe(7500);
+    expect(trimmedDurationMs(trim({ end_ms: 100, cuts: [[0, 5000]] }))).toBe(0);
+  });
+
+  test("silence summary pluralises and marks samples", () => {
+    expect(silenceSummary(trim())).toBeNull();
+    expect(silenceSummary(trim({ cuts: [[0, 1500]] }))).toBe("1 pause marked · 1.5s saved");
+    expect(
+      silenceSummary(
+        trim({
+          cuts: [
+            [0, 500],
+            [1000, 1500],
+          ],
+        }),
+        true,
+      ),
+    ).toBe("Sample: 2 pauses marked · 1.0s saved");
+  });
+
+  test("trim dirtiness", () => {
+    expect(isTrimDirty(trim(), 10_000)).toBe(false);
+    expect(isTrimDirty(trim({ start_ms: 1 }), 10_000)).toBe(true);
+    expect(isTrimDirty(trim({ cuts: [[1, 2]] }), 10_000)).toBe(true);
+    expect(isTrimDirty(trim(), 12_000)).toBe(true);
+  });
+
+  test("speed cycles and unknown speeds restart at the first", () => {
+    expect(nextSpeed(1)).toBe(1.25);
+    expect(nextSpeed(2)).toBe(1);
+    expect(nextSpeed(3)).toBe(1);
+  });
+
+  test("timeline zoom snaps to quarters within bounds", () => {
+    expect(clampTimelineZoom(0)).toBe(1);
+    expect(clampTimelineZoom(9)).toBe(4);
+    expect(clampTimelineZoom(2.1)).toBe(2);
+    expect(clampTimelineZoom(2.2)).toBe(2.25);
+    expect(timelineZoomLabel(2)).toBe("2×");
+    expect(timelineZoomLabel(2.25)).toBe("2.25×");
+  });
+});
+
+describe("aim viewport", () => {
+  const geo = { outW: 1000, outH: 600, pad: 100, frameW: 800, frameH: 400 };
+
+  test("viewport stays inside the frame at the corners", () => {
+    const style = aimViewportStyle(
+      {
+        id: "z",
+        start_ms: 0,
+        end_ms: 1000,
+        target_x: 0,
+        target_y: 1,
+        scale: 2,
+        easing: "smooth",
+      },
+      geo,
+    );
+    expect(style.left).toBe("10%");
+    expect(style.width).toBe("40%");
+    expect(style.top).toBe(`${((100 + 200) / 600) * 100}%`);
+  });
+
+  test("scales below 1 are treated as the full frame", () => {
+    const style = aimViewportStyle(
+      {
+        id: "z",
+        start_ms: 0,
+        end_ms: 1,
+        target_x: 0.5,
+        target_y: 0.5,
+        scale: 0.5,
+        easing: "quick",
+      },
+      geo,
+    );
+    expect(style.width).toBe("80%");
+  });
+});

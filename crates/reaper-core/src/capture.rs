@@ -235,10 +235,21 @@ struct ActiveRecording {
     ipc_seq: AtomicU64,
 }
 
+fn marker_project_id(contents: &str) -> &str {
+    contents
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split('\t')
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         if let Ok(contents) = fs::read_to_string(&self.marker_path) {
-            if contents.trim() == self.project_id {
+            if marker_project_id(&contents) == self.project_id {
                 let _ = fs::remove_file(&self.marker_path);
             }
         }
@@ -801,7 +812,7 @@ fn is_gsr_pid_alive(pid: u32) -> bool {
 
 fn clear_marker_if_matches(marker_path: &Path, project_id: &str) {
     if let Ok(contents) = fs::read_to_string(marker_path) {
-        if contents.trim() == project_id {
+        if marker_project_id(&contents) == project_id {
             let _ = fs::remove_file(marker_path);
         }
     }
@@ -845,6 +856,8 @@ fn recover_orphaned_recordings_in(
             continue;
         }
         let Some((w, h, dur_ms)) = probe_video_metadata(&meta.video_path) else {
+            let _ = fs::remove_file(&path);
+            clear_marker_if_matches(marker_path, &meta.project_id);
             continue;
         };
         let proj = VideoProject {
@@ -895,6 +908,16 @@ fn recover_orphaned_recordings_in(
                 spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
             }
             recovered.push(proj.id);
+        }
+    }
+    if let Ok(contents) = fs::read_to_string(marker_path) {
+        let fields: Vec<&str> = contents.lines().next().unwrap_or("").split('\t').collect();
+        let pid_alive = fields
+            .get(3)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(is_gsr_pid_alive);
+        if !pid_alive {
+            let _ = fs::remove_file(marker_path);
         }
     }
     recovered
@@ -1414,7 +1437,33 @@ impl RecorderController {
             return Err("recording already active".into());
         }
         let marker_path = recording_marker_path();
-        let _ = fs::write(&marker_path, format!("{id}\n"));
+        let started_epoch = started_realtime_us / 1_000_000;
+        let target_label = match opts.source {
+            CaptureSource::Region => "an area",
+            CaptureSource::Window => "a window",
+            CaptureSource::Screen => {
+                if opts.follow_monitor && !extra_monitors.is_empty() {
+                    "the active screen"
+                } else if let Some(ref mon) = primary_monitor_name {
+                    if mon.is_empty() {
+                        "the screen"
+                    } else {
+                        mon.as_str()
+                    }
+                } else {
+                    "the screen"
+                }
+            }
+        };
+        let sanitized_target: String = target_label
+            .chars()
+            .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
+            .collect();
+        let marker_content = format!(
+            "{id}\t{started_epoch}\t{sanitized_target}\t{}\n",
+            child.id()
+        );
+        let _ = write_file_durable(&marker_path, marker_content.as_bytes());
         *guard = Some(ActiveRecording {
             project_id: id,
             video_path,
@@ -2505,5 +2554,15 @@ mod tests {
         assert!(validate_and_select_audio(&mut opts, &inv).is_err());
         opts.system_audio_device = Some("alsa_output.live".into());
         assert!(validate_and_select_audio(&mut opts, &inv).is_ok());
+    }
+
+    #[test]
+    fn marker_project_id_parses_legacy_and_extended_formats() {
+        assert_eq!(marker_project_id("vid-123\n"), "vid-123");
+        assert_eq!(
+            marker_project_id("vid-456\t1796215000\tDP-3\t9876\n"),
+            "vid-456"
+        );
+        assert_eq!(marker_project_id("   "), "");
     }
 }
