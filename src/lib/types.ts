@@ -189,6 +189,15 @@ export interface AudioMixConfig {
   music_path?: string | null;
   music_gain: number;
   auto_duck_music: boolean;
+  voiceovers?: VoiceOverClip[];
+}
+
+export interface VoiceOverClip {
+  id: string;
+  path: string;
+  start_ms: number;
+  duration_ms: number;
+  gain: number;
 }
 
 export const DEFAULT_AUDIO_MIX: AudioMixConfig = {

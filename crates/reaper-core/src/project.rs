@@ -361,6 +361,26 @@ pub fn media_dir() -> PathBuf {
     dir
 }
 
+pub fn owned_media_path(raw: &str) -> Option<PathBuf> {
+    owned_media_path_in(&media_dir(), raw)
+}
+
+fn owned_media_path_in(mdir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let canon_mdir = mdir.canonicalize().ok()?;
+    let canon = Path::new(raw).canonicalize().ok()?;
+    (canon.starts_with(&canon_mdir) && canon.is_file()).then_some(canon)
+}
+
+pub fn owned_voiceovers(mix: &reaper_audio::AudioMixConfig) -> reaper_audio::AudioMixConfig {
+    let mut out = mix.clone();
+    out.voiceovers
+        .retain(|v| owned_media_path(&v.path).is_some());
+    out
+}
+
 pub fn projects_dir() -> PathBuf {
     let dir = data_dir().join("projects");
     ensure_private_dir(&dir);

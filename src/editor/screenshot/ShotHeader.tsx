@@ -95,7 +95,7 @@ export function ShotHeader({
             value={project.title}
             placeholder="Untitled"
             onChange={(e) => onTitle(e.target.value)}
-            className="w-full max-w-65 truncate rounded-sm border-0 bg-transparent px-1 text-sm font-semibold outline-none hover:bg-well focus:bg-well"
+            className="w-full max-w-65 truncate rounded-sm border-0 bg-transparent px-1 text-sm font-medium outline-none hover:bg-well focus:bg-well"
             spellCheck={false}
           />
           <span className="truncate px-1 text-2xs ink-3 tnum">

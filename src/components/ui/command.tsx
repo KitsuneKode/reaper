@@ -60,7 +60,7 @@ function CommandInput({
 }: React.ComponentProps<typeof CommandPrimitive.Input>) {
   return (
     <div data-slot="command-input-wrapper" className="p-1 pb-0">
-      <div className="flex h-8 items-center gap-2 rounded-md bg-well px-2.5 text-ink-3 inset-ring inset-ring-line focus-within:inset-ring-line-strong">
+      <div className="flex h-8 items-center gap-2 rounded-md bg-well px-2.5 text-ink-3 focus-within:bg-well-hover">
         <SearchIcon className="size-3.5 shrink-0" aria-hidden="true" />
         <CommandPrimitive.Input
           data-slot="command-input"

@@ -9,6 +9,7 @@ import {
   type TrackGeometry,
   type TrimHandlers,
   VideoTrackRow,
+  VoiceOverTrackRow,
   ZoomTrackRow,
 } from "./TimelineTracks";
 import { TimelineToolbar } from "./TimelineToolbar";
@@ -16,6 +17,7 @@ import { useTimelineHover, useTimelineScrub, useTrackLayout } from "./useTimelin
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
 import type { VideoTasks } from "./useVideoTasks";
+import { useVoiceOver, useVoiceOverPlayback } from "./useVoiceOver";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
 
@@ -47,6 +49,17 @@ export function VideoTimeline({
   videoSrc,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
+  const voice = useVoiceOver({ player, edits });
+  const takes = project.audio_mix?.voiceovers ?? [];
+  useVoiceOverPlayback(takes, player, voice.phase.kind === "idle" && !project.preview_audio_path);
+  const liveTake =
+    voice.phase.kind === "recording"
+      ? {
+          startMs: voice.phase.startMs,
+          lengthMs: voice.elapsed * Math.max(0.25, project.trim.speed),
+        }
+      : null;
+  const showVoiceTrack = takes.length > 0 || voice.phase.kind !== "idle";
   const hover = useTimelineHover(player, layout.msAtClientX);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
   const { trim } = project;
@@ -73,7 +86,12 @@ export function VideoTimeline({
   };
 
   return (
-    <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline">
+    <section
+      ref={hover.panelRef}
+      className="ve-timeline"
+      data-voice={showVoiceTrack ? "true" : undefined}
+      aria-label="Timeline"
+    >
       {videoSrc && (
         <video
           ref={hover.videoRef}
@@ -101,6 +119,7 @@ export function VideoTimeline({
         summary={silenceSummary(trim, Boolean(project.demo_mode))}
         tlZoom={layout.tlZoom}
         onZoom={layout.setTimelineZoom}
+        voice={voice}
       />
 
       <div className="ve-tl-body">
@@ -136,6 +155,9 @@ export function VideoTimeline({
               muted={player.muted}
               cuts={trim.cuts}
             />
+            {showVoiceTrack && (
+              <VoiceOverTrackRow clips={takes} geo={geo} live={liveTake} onRemove={voice.remove} />
+            )}
             <ZoomTrackRow
               zooms={project.zooms}
               geo={geo}
@@ -143,6 +165,7 @@ export function VideoTimeline({
               ducked={view.audioMix.auto_duck_music}
               selectedId={selection.selectedId}
               onSelect={edits.selectZoom}
+              onChange={edits.updateZoom}
               onClear={selection.clearSelection}
             />
             <div ref={player.playheadElRef} className="ve-playhead" />

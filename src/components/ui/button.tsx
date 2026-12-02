@@ -7,10 +7,10 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground hover:bg-primary-hover",
-        secondary:
-          "bg-secondary text-secondary-foreground inset-ring inset-ring-line hover:bg-well-hover hover:inset-ring-line-strong aria-expanded:bg-well-hover",
-        outline: "border-line bg-transparent text-foreground hover:bg-well aria-expanded:bg-well",
+        default: "key key-solid active:not-disabled:scale-100",
+        accent: "key key-accent active:not-disabled:scale-100",
+        secondary: "key key-soft active:not-disabled:scale-100",
+        outline: "key key-line active:not-disabled:scale-100",
         ghost:
           "text-ink-2 hover:bg-well hover:text-foreground aria-expanded:bg-well aria-expanded:text-foreground aria-pressed:bg-well-hover aria-pressed:text-foreground",
         destructive: "text-ink-2 hover:bg-danger-soft hover:text-danger-ink",

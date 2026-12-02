@@ -8,10 +8,10 @@ export const toggleVariants = cva(
         default:
           "bg-transparent hover:bg-well aria-pressed:bg-well-hover aria-pressed:text-foreground",
         outline:
-          "border border-line bg-transparent hover:bg-well aria-pressed:border-primary-line aria-pressed:bg-primary-soft aria-pressed:text-primary-ink",
+          "bg-well hover:bg-well-hover aria-pressed:bg-primary-soft aria-pressed:text-primary-ink",
         segmented:
-          "flex-1 aria-pressed:bg-raised aria-pressed:text-foreground aria-pressed:shadow-raised",
-        pill: "rounded-full border border-line bg-transparent hover:bg-well aria-pressed:border-primary-line aria-pressed:bg-primary-soft aria-pressed:text-primary-ink",
+          "flex-1 aria-pressed:bg-raised aria-pressed:text-foreground aria-pressed:shadow-key-soft",
+        pill: "rounded-full bg-well hover:bg-well-hover aria-pressed:bg-primary-soft aria-pressed:text-primary-ink",
       },
       size: {
         default: "h-7.5 min-w-7.5 px-2.5 text-sm",
