@@ -85,7 +85,11 @@ pub struct AgentVideoPatch {
 
 const FILLER_WORDS: &[&str] = &["um", "uh", "uhh", "umm", "erm", "hmm", "ah", "ahh"];
 
-pub fn parse_silencedetect_stderr(stderr: &str, duration_ms: u64, keep_margin_ms: u64) -> Vec<CutSuggestion> {
+pub fn parse_silencedetect_stderr(
+    stderr: &str,
+    duration_ms: u64,
+    keep_margin_ms: u64,
+) -> Vec<CutSuggestion> {
     let mut raw_spans: Vec<(u64, u64)> = Vec::new();
     let mut open_start: Option<u64> = None;
 
@@ -123,8 +127,16 @@ pub fn parse_silencedetect_stderr(stderr: &str, duration_ms: u64, keep_margin_ms
     for (s, e) in raw_spans {
         let is_edge_start = s <= 150;
         let is_edge_end = duration_ms > 0 && e + 150 >= duration_ms;
-        let cut_s = if is_edge_start { s } else { s.saturating_add(keep_margin_ms) };
-        let cut_e = if is_edge_end { e } else { e.saturating_sub(keep_margin_ms) };
+        let cut_s = if is_edge_start {
+            s
+        } else {
+            s.saturating_add(keep_margin_ms)
+        };
+        let cut_e = if is_edge_end {
+            e
+        } else {
+            e.saturating_sub(keep_margin_ms)
+        };
         if cut_e > cut_s + 220 {
             let secs = (cut_e - cut_s) as f64 / 1000.0;
             let reason = if is_edge_start {
@@ -203,24 +215,57 @@ pub fn suggest_chapters(project: &VideoProject) -> Vec<ChapterMarker> {
     chapters
 }
 
-pub fn analyze_video_project(project: &VideoProject, opts: &AnalyzeOptions) -> Result<AnalysisReport, String> {
+pub fn analyze_video_project(
+    project: &VideoProject,
+    opts: &AnalyzeOptions,
+) -> Result<AnalysisReport, String> {
     let mut cuts = Vec::new();
-    if !project.video_path.is_empty() && Path::new(&project.video_path).exists() {
-        let noise = opts.noise_db.clamp(-60.0, -10.0);
-        let min_d = opts.min_silence_s.clamp(0.2, 5.0);
-        let filter = format!("silencedetect=noise={noise:.1}dB:d={min_d:.2}");
-        let out = Command::new("ffmpeg")
-            .args(["-hide_banner", "-i", &project.video_path, "-af", &filter, "-f", "null", "-"])
-            .output()
-            .map_err(|e| format!("ffmpeg silencedetect failed: {e}"))?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        cuts.extend(parse_silencedetect_stderr(&stderr, project.duration_ms, opts.keep_margin_ms));
+    if project.video_path.is_empty() || !Path::new(&project.video_path).exists() {
+        return Err("source video file does not exist for silence analysis".into());
     }
+    let noise = opts.noise_db.clamp(-60.0, -10.0);
+    let min_d = opts.min_silence_s.clamp(0.2, 5.0);
+    let filter = format!("silencedetect=noise={noise:.1}dB:d={min_d:.2}");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-i",
+            &project.video_path,
+            "-af",
+            &filter,
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map_err(|e| format!("ffmpeg silencedetect failed: {e}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        if stderr.contains("does not contain any stream")
+            || stderr.contains("Output file does not contain any stream")
+        {
+            return Err("recording has no audio track to analyze".into());
+        }
+        let tail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("decode error");
+        return Err(format!("silence analysis failed: {tail}"));
+    }
+    cuts.extend(parse_silencedetect_stderr(
+        &stderr,
+        project.duration_ms,
+        opts.keep_margin_ms,
+    ));
     if !opts.transcript.is_empty() {
         cuts.extend(detect_filler_cuts(&opts.transcript));
     }
     let merged = merge_cut_ranges(cuts);
-    let total_saved_ms = merged.iter().map(|c| c.end_ms.saturating_sub(c.start_ms)).sum();
+    let total_saved_ms = merged
+        .iter()
+        .map(|c| c.end_ms.saturating_sub(c.start_ms))
+        .sum();
     let chapters = suggest_chapters(project);
     Ok(AnalysisReport {
         cuts: merged,
@@ -254,10 +299,7 @@ pub fn apply_agent_patch(project: &mut VideoProject, patch: AgentVideoPatch) {
         project.trim.cuts.clear();
     }
     if let Some(cuts) = patch.cuts {
-        project.trim.cuts = cuts
-            .into_iter()
-            .filter(|[a, b]| b > a)
-            .collect();
+        project.trim.cuts = cuts.into_iter().filter(|[a, b]| b > a).collect();
     }
     if let Some(keep_ms) = patch.keep_pause_near_ms {
         project
@@ -314,9 +356,21 @@ mod tests {
         assert_eq!(sil[1].end_ms, 5920);
 
         let fillers = detect_filler_cuts(&[
-            TranscriptWord { word: "Just".into(), start_ms: 1200, end_ms: 1450 },
-            TranscriptWord { word: "um,".into(), start_ms: 1500, end_ms: 1760 },
-            TranscriptWord { word: "record".into(), start_ms: 1850, end_ms: 2200 },
+            TranscriptWord {
+                word: "Just".into(),
+                start_ms: 1200,
+                end_ms: 1450,
+            },
+            TranscriptWord {
+                word: "um,".into(),
+                start_ms: 1500,
+                end_ms: 1760,
+            },
+            TranscriptWord {
+                word: "record".into(),
+                start_ms: 1850,
+                end_ms: 2200,
+            },
         ]);
         assert_eq!(fillers.len(), 1);
         assert_eq!(fillers[0].reason, "filler");
@@ -326,12 +380,18 @@ mod tests {
     fn agent_patch_can_keep_pause_and_set_transition() {
         let mut proj = VideoProject {
             id: "vid-ai".into(),
+            revision: 1,
             title: "Take".into(),
             created_at: "2026-12-01T00:00:00Z".into(),
             video_path: "".into(),
             proxy_path: None,
+            peaks_path: None,
+            poster_path: None,
             webcam_path: None,
             telemetry_path: None,
+            cursor_baked_in: false,
+            audio_tracks: vec![],
+            first_frame_mono_us: None,
             width: 1920,
             height: 1080,
             fps: 60,
@@ -352,6 +412,11 @@ mod tests {
             show_keystrokes: false,
             cursor_scale: 1.0,
             webcam: WebcamConfig::default(),
+            audio_mix: reaper_audio::AudioMixConfig::default(),
+            preview_audio_path: None,
+            monitor_tracks: vec![],
+            monitor_switches: vec![],
+            monitor_transition_ms: 320,
             telemetry: None,
         };
         apply_agent_patch(

@@ -1,21 +1,24 @@
 use crate::hypr::{
     active_window, cursor_position, find_window_by_address, focused_monitor, list_monitors,
-    list_visible_windows, HyprClient, Rect,
+    list_visible_windows, HyprClient, HyprMonitor, Rect,
 };
 use crate::project::{
-    exports_dir, media_dir, new_id, now_iso, projects_dir, save_project, BackdropConfig,
-    FrameStyle, ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
+    exports_dir, media_dir, new_id, now_iso, projects_dir, save_project, save_project_cas,
+    write_file_durable, BackdropConfig, FrameStyle, MonitorSwitch, MonitorTrack, ReaperProject,
+    ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
-use crate::telemetry::{generate_auto_zooms, CursorSample, TelemetrySidecar};
+use crate::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -43,6 +46,20 @@ pub struct CaptureCapabilities {
     pub has_av1: bool,
     pub monitors: Vec<String>,
     pub bridge_connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AudioInventory {
+    pub outputs: Vec<AudioDeviceInfo>,
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +92,16 @@ pub struct RecordStartOptions {
     pub auto_zoom: bool,
     #[serde(default)]
     pub webcam_enabled: bool,
+    #[serde(default)]
+    pub system_audio_device: Option<String>,
+    #[serde(default)]
+    pub mic_audio_device: Option<String>,
+    #[serde(default)]
+    pub app_audio: Option<String>,
+    #[serde(default)]
+    pub camera_device: Option<String>,
+    #[serde(default)]
+    pub follow_monitor: bool,
 }
 
 fn default_fps() -> u32 {
@@ -120,14 +147,74 @@ pub struct RecordingStatus {
     pub preset: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActiveRecordingSidecar {
+    project_id: String,
+    video_path: PathBuf,
+    telemetry_path: PathBuf,
+    ipc_socket: PathBuf,
+    pid: u32,
+    fps: u32,
+    width: u32,
+    height: u32,
+    cursor_baked_in: bool,
+    audio_tracks: Vec<String>,
+    created_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct TimedCursorSample {
+    realtime_us: u64,
+    paused_offset_ms: u64,
+    x: f64,
+    y: f64,
+    clicked: bool,
+    button: Option<String>,
+    monitor: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TimedKeystroke {
+    realtime_us: u64,
+    paused_offset_ms: u64,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct TimedMonitorSwitch {
+    realtime_us: u64,
+    paused_offset_ms: u64,
+    from_monitor: String,
+    to_monitor: String,
+}
+
+struct ExtraMonitorRecorder {
+    name: String,
+    rect: Rect,
+    width: u32,
+    height: u32,
+    video_path: PathBuf,
+    ipc_socket: PathBuf,
+    log_path: PathBuf,
+    child: Child,
+}
+
 struct ActiveRecording {
     project_id: String,
     video_path: PathBuf,
     telemetry_path: PathBuf,
     log_path: PathBuf,
     marker_path: PathBuf,
+    sidecar_path: PathBuf,
+    ipc_socket: PathBuf,
     child: Child,
+    extra_monitors: Vec<ExtraMonitorRecorder>,
+    primary_monitor_name: Option<String>,
+    primary_monitor_rect: Rect,
+    webcam_child: Option<Child>,
+    webcam_path: Option<PathBuf>,
     started_at: Instant,
+    started_realtime_us: u64,
     paused_at: Option<Instant>,
     paused_total_ms: Arc<AtomicU64>,
     paused_flag: Arc<AtomicBool>,
@@ -139,23 +226,43 @@ struct ActiveRecording {
     logical_bounds: Rect,
     auto_zoom: bool,
     webcam_enabled: bool,
+    cursor_baked_in: bool,
+    audio_tracks: Vec<String>,
     stop_telemetry: Arc<AtomicBool>,
-    samples: Arc<Mutex<Vec<CursorSample>>>,
+    samples: Arc<Mutex<Vec<TimedCursorSample>>>,
+    keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
+    monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
+    ipc_seq: AtomicU64,
 }
 
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.marker_path);
+        if let Ok(contents) = fs::read_to_string(&self.marker_path) {
+            if contents.trim() == self.project_id {
+                let _ = fs::remove_file(&self.marker_path);
+            }
+        }
     }
 }
 
-pub fn recording_marker_path() -> PathBuf {
+fn reaper_runtime_dir() -> PathBuf {
     let base = std::env::var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| crate::project::data_dir());
     let dir = base.join("reaper");
     let _ = fs::create_dir_all(&dir);
-    dir.join("recording.active")
+    dir
+}
+
+pub fn recording_marker_path() -> PathBuf {
+    reaper_runtime_dir().join("recording.active")
+}
+
+fn now_realtime_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
 }
 
 impl ActiveRecording {
@@ -168,17 +275,26 @@ impl ActiveRecording {
             .unwrap_or(0);
         wall.saturating_sub(paused_done + paused_live)
     }
+
+    fn next_ipc_id(&self) -> u64 {
+        self.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
 }
 
 struct ActiveReplay {
     child: Child,
+    ipc_socket: PathBuf,
     output_dir: PathBuf,
+    ipc_seq: AtomicU64,
 }
+
+type CatalogCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct RecorderController {
     starting: AtomicBool,
     active: Mutex<Option<ActiveRecording>>,
     replay: Mutex<Option<ActiveReplay>>,
+    on_catalog_change: Mutex<Option<CatalogCallback>>,
 }
 
 impl Default for RecorderController {
@@ -187,13 +303,628 @@ impl Default for RecorderController {
     }
 }
 
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GsrIpcReply {
+    result: String,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+fn send_gsr_ipc(
+    sock_path: &Path,
+    id: u64,
+    name: &str,
+    data: Option<serde_json::Value>,
+    timeout: Duration,
+) -> Result<GsrIpcReply, String> {
+    let mut stream =
+        UnixStream::connect(sock_path).map_err(|e| format!("gsr ipc connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let payload = match data {
+        Some(d) => serde_json::json!({ "id": id, "name": name, "data": d }),
+        None => serde_json::json!({ "id": id, "name": name }),
+    };
+    let line = format!("{payload}\n");
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("gsr ipc write failed: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    reader
+        .read_line(&mut resp)
+        .map_err(|e| format!("gsr ipc read failed: {e}"))?;
+    let parsed: GsrIpcReply =
+        serde_json::from_str(resp.trim()).map_err(|e| format!("gsr ipc bad json: {e}"))?;
+    if parsed.result != "ok" {
+        let msg = parsed
+            .data
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .unwrap_or("gsr ipc error");
+        return Err(msg.to_string());
+    }
+    Ok(parsed)
+}
+
+pub fn parse_first_frame_ts(path: &Path) -> Option<(u64, u64)> {
+    let raw = fs::read_to_string(path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("monotonic") {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let mono = parts.next()?.parse::<u64>().ok()?;
+        let real = parts.next()?.parse::<u64>().ok()?;
+        return Some((mono, real));
+    }
+    None
+}
+
+pub fn is_software_cursor_active() -> bool {
+    let Ok(out) = Command::new("hyprctl")
+        .args(["getoption", "cursor:no_hardware_cursors", "-j"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v.get("int").and_then(|n| n.as_i64()))
+        .is_some_and(|n| n != 0)
+}
+
+fn pactl_device_roles() -> (HashSet<String>, HashSet<String>) {
+    let mut outputs = HashSet::new();
+    let mut inputs = HashSet::new();
+    if let Ok(out) = Command::new("pactl")
+        .args(["list", "sinks", "short"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(name) = line.split_whitespace().nth(1) {
+                    outputs.insert(name.to_string());
+                    outputs.insert(format!("{name}.monitor"));
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("pactl")
+        .args(["list", "sources", "short"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(name) = line.split_whitespace().nth(1) {
+                    if name.ends_with(".monitor") {
+                        outputs.insert(name.to_string());
+                    } else {
+                        inputs.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (outputs, inputs)
+}
+
+pub fn classify_audio_device_is_output(
+    id: &str,
+    known_outputs: &HashSet<String>,
+    known_inputs: &HashSet<String>,
+) -> bool {
+    if id == "default_output" || id.ends_with(".monitor") {
+        return true;
+    }
+    if id == "default_input" {
+        return false;
+    }
+    if known_outputs.contains(id) {
+        return true;
+    }
+    if known_inputs.contains(id) {
+        return false;
+    }
+    id.starts_with("alsa_output.")
+        || id.starts_with("bluez_output.")
+        || id.starts_with("easyeffects_sink")
+}
+
+pub fn list_audio_inventory() -> AudioInventory {
+    let mut inv = AudioInventory::default();
+    let (known_outputs, known_inputs) = pactl_device_roles();
+    if let Ok(out) = Command::new("gpu-screen-recorder")
+        .arg("--list-audio-devices")
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let Some((id, label)) = line.trim().split_once('|') else {
+                    continue;
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let is_output = classify_audio_device_is_output(id, &known_outputs, &known_inputs);
+                let info = AudioDeviceInfo {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    kind: if is_output { "output" } else { "input" }.into(),
+                };
+                if is_output {
+                    inv.outputs.push(info);
+                } else {
+                    inv.inputs.push(info);
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("gpu-screen-recorder")
+        .arg("--list-application-audio")
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let app = line.trim();
+                if !app.is_empty() {
+                    inv.apps.push(app.to_string());
+                }
+            }
+        }
+    }
+    inv
+}
+
+fn validate_and_select_audio(
+    opts: &mut RecordStartOptions,
+    inv: &AudioInventory,
+) -> Result<(), String> {
+    let needs_sys = matches!(opts.audio.as_str(), "system" | "both");
+    let needs_mic = matches!(opts.audio.as_str(), "mic" | "both");
+
+    if needs_sys && opts.app_audio.as_deref().unwrap_or("").is_empty() {
+        if let Some(sys_id) = opts
+            .system_audio_device
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if sys_id != "default_output"
+                && !inv.outputs.is_empty()
+                && !inv.outputs.iter().any(|d| d.id == sys_id)
+            {
+                return Err(format!(
+                    "selected system audio device '{sys_id}' is no longer available"
+                ));
+            }
+        }
+    }
+
+    if needs_mic {
+        if let Some(mic_id) = opts.mic_audio_device.as_deref().filter(|s| !s.is_empty()) {
+            if mic_id != "default_input"
+                && !inv.inputs.is_empty()
+                && !inv.inputs.iter().any(|d| d.id == mic_id)
+            {
+                return Err(format!(
+                    "selected microphone '{mic_id}' is no longer available"
+                ));
+            }
+        } else {
+            let default_is_bt = Command::new("pactl")
+                .args(["get-default-source"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .is_some_and(|s| s.starts_with("bluez_input."));
+            if default_is_bt {
+                if let Some(local_mic) = inv.inputs.iter().find(|d| {
+                    d.id != "default_input"
+                        && !d.id.starts_with("bluez_input.")
+                        && !d.id.ends_with(".monitor")
+                }) {
+                    opts.mic_audio_device = Some(local_mic.id.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_systemd_user_active() -> bool {
+    let Ok(out) = Command::new("systemctl")
+        .args(["--user", "is-system-running"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let state = String::from_utf8_lossy(&out.stdout);
+    matches!(state.trim(), "running" | "degraded")
+}
+
+fn spawn_gsr_process(unit_name: &str, args: &[String], stderr_file: File) -> Result<Child, String> {
+    if is_systemd_user_active() {
+        if let Ok(mut child) = Command::new("systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                &format!("--unit={unit_name}"),
+                "--description=Reaper Screen Recording",
+                "--",
+                "gpu-screen-recorder",
+            ])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(
+                stderr_file
+                    .try_clone()
+                    .map_err(|e| format!("clone stderr failed: {e}"))?,
+            ))
+            .spawn()
+        {
+            thread::sleep(Duration::from_millis(60));
+            match child.try_wait() {
+                Ok(None) => return Ok(child),
+                Ok(Some(st)) if st.success() => return Ok(child),
+                _ => {}
+            }
+        }
+    }
+    Command::new("gpu-screen-recorder")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|e| format!("failed to start gpu-screen-recorder: {e}"))
+}
+
+fn spawn_v4l2_webcam(device: &str, out_path: &Path) -> Option<Child> {
+    if !Path::new(device).exists() {
+        return None;
+    }
+    Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-f",
+            "v4l2",
+            "-input_format",
+            "mjpeg",
+            "-video_size",
+            "1280x720",
+            "-framerate",
+            "30",
+            "-i",
+            device,
+            "-fps_mode",
+            "cfr",
+            "-r",
+            "30",
+            "-g",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+hybrid_fragmented+frag_keyframe",
+        ])
+        .arg(out_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn hypr_socket2_path() -> Option<PathBuf> {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let path = PathBuf::from(runtime)
+        .join("hypr")
+        .join(sig)
+        .join(".socket2.sock");
+    path.exists().then_some(path)
+}
+
+fn monitor_for_point(monitors: &[(String, Rect)], px: f64, py: f64) -> Option<&(String, Rect)> {
+    monitors.iter().find(|(_, r)| {
+        let bx = r.x as f64;
+        let by = r.y as f64;
+        let bw = r.width.max(1) as f64;
+        let bh = r.height.max(1) as f64;
+        px >= bx && px <= bx + bw && py >= by && py <= by + bh
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_hypr_event_listener(
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    paused_total_ms: Arc<AtomicU64>,
+    bounds: Rect,
+    tracked_monitors: Vec<(String, Rect)>,
+    initial_monitor: Option<String>,
+    samples: Arc<Mutex<Vec<TimedCursorSample>>>,
+    keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
+    monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
+) {
+    let Some(sock_path) = hypr_socket2_path() else {
+        return;
+    };
+    thread::spawn(move || {
+        let mut current_monitor = initial_monitor;
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(stream) = UnixStream::connect(&sock_path) else {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while !stop.load(Ordering::Relaxed) {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed.strip_prefix("focusedmon>>") {
+                            if let Some(mon_name) = rest.split(',').next().map(str::trim) {
+                                if !mon_name.is_empty()
+                                    && tracked_monitors.iter().any(|(n, _)| n == mon_name)
+                                {
+                                    let changed = current_monitor.as_deref() != Some(mon_name);
+                                    if changed {
+                                        if let Some(prev) =
+                                            current_monitor.replace(mon_name.to_string())
+                                        {
+                                            if let Ok(mut list) = monitor_switches.lock() {
+                                                list.push(TimedMonitorSwitch {
+                                                    realtime_us: now_realtime_us(),
+                                                    paused_offset_ms: paused_total_ms
+                                                        .load(Ordering::Relaxed),
+                                                    from_monitor: prev,
+                                                    to_monitor: mon_name.to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let click_payload = trimmed
+                            .strip_prefix("custom>>reaperclick:")
+                            .or_else(|| trimmed.strip_prefix("reaperclick>>"));
+                        let key_payload = trimmed
+                            .strip_prefix("custom>>reaperkey:")
+                            .or_else(|| trimmed.strip_prefix("reaperkey>>"));
+                        if let Some(rest) = click_payload {
+                            let parts: Vec<&str> = rest.split(',').collect();
+                            let button = parts.first().copied().unwrap_or("left").to_string();
+                            let pos = if parts.len() >= 3 {
+                                parts[1]
+                                    .parse::<f64>()
+                                    .ok()
+                                    .zip(parts[2].parse::<f64>().ok())
+                            } else {
+                                cursor_position()
+                            };
+                            if let Some((px, py)) = pos {
+                                let (active_bounds, active_mon) = if tracked_monitors.len() > 1 {
+                                    match monitor_for_point(&tracked_monitors, px, py) {
+                                        Some((name, r)) => (*r, Some(name.clone())),
+                                        None => continue,
+                                    }
+                                } else {
+                                    (bounds, current_monitor.clone())
+                                };
+                                let bx = active_bounds.x as f64;
+                                let by = active_bounds.y as f64;
+                                let bw = active_bounds.width.max(1) as f64;
+                                let bh = active_bounds.height.max(1) as f64;
+                                if px < bx || px > bx + bw || py < by || py > by + bh {
+                                    continue;
+                                }
+                                let nx = ((px - bx) / bw).clamp(0.0, 1.0);
+                                let ny = ((py - by) / bh).clamp(0.0, 1.0);
+                                if let Ok(mut list) = samples.lock() {
+                                    list.push(TimedCursorSample {
+                                        realtime_us: now_realtime_us(),
+                                        paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
+                                        x: nx,
+                                        y: ny,
+                                        clicked: true,
+                                        button: Some(button),
+                                        monitor: active_mon,
+                                    });
+                                }
+                            }
+                        } else if let Some(label) = key_payload {
+                            let clean = label.trim();
+                            if !clean.is_empty() {
+                                if let Ok(mut list) = keystrokes.lock() {
+                                    list.push(TimedKeystroke {
+                                        realtime_us: now_realtime_us(),
+                                        paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
+                                        label: clean.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    });
+}
+
+fn is_gsr_pid_alive(pid: u32) -> bool {
+    let cmdline_path = PathBuf::from(format!("/proc/{pid}/cmdline"));
+    let Ok(bytes) = fs::read(&cmdline_path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("gpu-screen-recorder")
+}
+
+fn clear_marker_if_matches(marker_path: &Path, project_id: &str) {
+    if let Ok(contents) = fs::read_to_string(marker_path) {
+        if contents.trim() == project_id {
+            let _ = fs::remove_file(marker_path);
+        }
+    }
+}
+
+fn recover_orphaned_recordings_in(
+    mdir: &Path,
+    pdir: &Path,
+    marker_path: &Path,
+    spawn_jobs: bool,
+) -> Vec<String> {
+    let mut recovered = Vec::new();
+    let Ok(entries) = fs::read_dir(mdir) else {
+        return recovered;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_sidecar = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".active.json"));
+        if !is_sidecar {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<ActiveRecordingSidecar>(&raw) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        if is_gsr_pid_alive(meta.pid) {
+            continue;
+        }
+        let _ = fs::remove_file(&meta.ipc_socket);
+        if !meta.video_path.exists()
+            || fs::metadata(&meta.video_path).map(|m| m.len()).unwrap_or(0) == 0
+        {
+            let _ = fs::remove_file(&path);
+            clear_marker_if_matches(marker_path, &meta.project_id);
+            continue;
+        }
+        let Some((w, h, dur_ms)) = probe_video_metadata(&meta.video_path) else {
+            continue;
+        };
+        let proj = VideoProject {
+            id: meta.project_id.clone(),
+            revision: 1,
+            title: format!("Recovered Take {}", chrono::Local::now().format("%H:%M")),
+            created_at: meta.created_at,
+            video_path: meta.video_path.to_string_lossy().into_owned(),
+            proxy_path: None,
+            peaks_path: None,
+            poster_path: None,
+            webcam_path: None,
+            telemetry_path: None,
+            cursor_baked_in: meta.cursor_baked_in,
+            audio_tracks: meta.audio_tracks,
+            first_frame_mono_us: None,
+            width: w,
+            height: h,
+            fps: meta.fps,
+            duration_ms: dur_ms.max(500),
+            backdrop: BackdropConfig::default(),
+            frame: FrameStyle::default(),
+            trim: VideoTrimRange {
+                start_ms: 0,
+                end_ms: dur_ms.max(500),
+                cuts: Vec::new(),
+                speed: 1.0,
+            },
+            zooms: Vec::new(),
+            chapters: Vec::new(),
+            transition: "cut".into(),
+            smooth_cursor: true,
+            click_ripples: true,
+            show_keystrokes: false,
+            cursor_scale: 1.15,
+            webcam: WebcamConfig::default(),
+            audio_mix: reaper_audio::AudioMixConfig::default(),
+            preview_audio_path: None,
+            monitor_tracks: Vec::new(),
+            monitor_switches: Vec::new(),
+            monitor_transition_ms: 320,
+            telemetry: None,
+        };
+        if save_project(pdir, &ReaperProject::Video(proj.clone())).is_ok() {
+            let _ = fs::remove_file(&path);
+            clear_marker_if_matches(marker_path, &meta.project_id);
+            if spawn_jobs {
+                spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
+            }
+            recovered.push(proj.id);
+        }
+    }
+    recovered
+}
+
 impl RecorderController {
     pub fn new() -> Self {
         Self {
             starting: AtomicBool::new(false),
             active: Mutex::new(None),
             replay: Mutex::new(None),
+            on_catalog_change: Mutex::new(None),
         }
+    }
+
+    pub fn set_on_catalog_change(&self, cb: CatalogCallback) {
+        *lock_unpoison(&self.on_catalog_change) = Some(cb);
+    }
+
+    fn catalog_callback(&self) -> Option<CatalogCallback> {
+        lock_unpoison(&self.on_catalog_change).clone()
+    }
+
+    pub fn recover_orphaned_recordings(&self) -> Vec<String> {
+        recover_orphaned_recordings_in(
+            &media_dir(),
+            &projects_dir(),
+            &recording_marker_path(),
+            true,
+        )
     }
 
     pub fn capabilities(&self) -> CaptureCapabilities {
@@ -228,22 +959,28 @@ impl RecorderController {
         list_visible_windows()
     }
 
+    pub fn audio_inventory(&self) -> AudioInventory {
+        list_audio_inventory()
+    }
+
     pub fn status(&self) -> RecordingStatus {
-        let mut guard = self.active.lock().unwrap();
+        let mut crashed = false;
+        let mut guard = lock_unpoison(&self.active);
         if let Some(rec) = guard.as_mut() {
             if let Ok(Some(_)) = rec.child.try_wait() {
                 rec.stop_telemetry.store(true, Ordering::Relaxed);
                 *guard = None;
+                crashed = true;
             }
         }
-        let mut rguard = self.replay.lock().unwrap();
+        let mut rguard = lock_unpoison(&self.replay);
         if let Some(rp) = rguard.as_mut() {
             if let Ok(Some(_)) = rp.child.try_wait() {
                 *rguard = None;
             }
         }
         let replay_active = rguard.is_some();
-        match guard.as_ref() {
+        let status = match guard.as_ref() {
             Some(rec) => RecordingStatus {
                 recording: true,
                 paused: rec.paused_at.is_some(),
@@ -264,7 +1001,13 @@ impl RecorderController {
                 fps: 60,
                 preset: "sharp".into(),
             },
+        };
+        drop(rguard);
+        drop(guard);
+        if crashed {
+            let _ = self.recover_orphaned_recordings();
         }
+        status
     }
 
     pub fn take_screenshot(&self, opts: ScreenshotOptions) -> Result<ScreenshotProject, String> {
@@ -273,7 +1016,12 @@ impl RecorderController {
         let img_path = mdir.join(format!("{id}.png"));
 
         let mut cmd = Command::new("grim");
-        let mut rect = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let mut rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
         match opts.source {
             CaptureSource::Region => {
                 let out = Command::new("slurp")
@@ -289,12 +1037,13 @@ impl RecorderController {
                 cmd.args(["-g", &geom]);
             }
             CaptureSource::Window => {
-                let win = opts
-                    .window_address
-                    .as_deref()
-                    .and_then(find_window_by_address)
-                    .or_else(active_window)
-                    .ok_or_else(|| "no target window found".to_string())?;
+                let win =
+                    if let Some(addr) = opts.window_address.as_deref().filter(|s| !s.is_empty()) {
+                        find_window_by_address(addr)
+                            .ok_or_else(|| "selected window is no longer available".to_string())?
+                    } else {
+                        active_window().ok_or_else(|| "no target window found".to_string())?
+                    };
                 rect = win.rect();
                 cmd.args(["-g", &rect.to_slurp_geometry()]);
             }
@@ -331,22 +1080,26 @@ impl RecorderController {
             .unwrap_or((rect.width.max(1) as u32, rect.height.max(1) as u32));
         let proj = ScreenshotProject {
             id: id.clone(),
+            revision: 1,
             title: format!("Capture {}", chrono::Local::now().format("%H:%M")),
             created_at: now_iso(),
             image_path: img_path.to_string_lossy().into_owned(),
+            picture_path: None,
+            ocr_text: None,
             width: w,
             height: h,
             backdrop: BackdropConfig::default(),
             frame: FrameStyle::default(),
             annotations: Vec::new(),
+            crop: None,
         };
         save_project(&projects_dir(), &ReaperProject::Screenshot(proj.clone()))
             .map_err(|e| e.to_string())?;
         Ok(proj)
     }
 
-    pub fn start_recording(&self, opts: RecordStartOptions) -> Result<RecordingStatus, String> {
-        if self.active.lock().unwrap().is_some() {
+    pub fn start_recording(&self, mut opts: RecordStartOptions) -> Result<RecordingStatus, String> {
+        if lock_unpoison(&self.active).is_some() {
             return Err("recording already active".into());
         }
         if self
@@ -364,24 +1117,39 @@ impl RecorderController {
         }
         let _reset = ResetGuard(&self.starting);
 
+        let inv = list_audio_inventory();
+        validate_and_select_audio(&mut opts, &inv)?;
+
         let mdir = media_dir();
         let id = new_id("vid");
         let video_path = mdir.join(format!("{id}.mp4"));
         let telemetry_path = mdir.join(format!("{id}.kcap.json"));
         let log_path = mdir.join(format!("{id}.gsr.log"));
+        let sidecar_path = mdir.join(format!("{id}.active.json"));
+        let ipc_socket = reaper_runtime_dir().join(format!("gsr-{id}.sock"));
+        let _ = fs::remove_file(&ipc_socket);
 
         let mons = list_monitors();
-        let selected_mon = opts
-            .display
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|name| mons.iter().find(|m| m.name == name).cloned())
-            .or_else(focused_monitor);
+        let selected_mon: Option<HyprMonitor> =
+            if let Some(name) = opts.display.as_deref().filter(|s| !s.is_empty()) {
+                let found = mons.iter().find(|m| m.name == name).cloned();
+                if found.is_none() {
+                    return Err(format!("selected display '{name}' is no longer connected"));
+                }
+                found
+            } else {
+                focused_monitor()
+            };
 
         let mut logical_bounds = selected_mon
             .as_ref()
             .map(|m| m.logical_rect())
-            .unwrap_or(Rect { x: 0, y: 0, width: 1920, height: 1080 });
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            });
         let mut capture_dims = selected_mon
             .as_ref()
             .map(|m| (m.width.max(2) as u32, m.height.max(2) as u32))
@@ -393,14 +1161,19 @@ impl RecorderController {
                 .map(|m| m.name.clone())
                 .ok_or_else(|| "no Hyprland monitor found".to_string())?,
             CaptureSource::Window => {
-                let win = opts
-                    .window_address
-                    .as_deref()
-                    .and_then(find_window_by_address)
-                    .or_else(active_window)
-                    .ok_or_else(|| "no target window found for capture".to_string())?;
+                let win =
+                    if let Some(addr) = opts.window_address.as_deref().filter(|s| !s.is_empty()) {
+                        find_window_by_address(addr)
+                            .ok_or_else(|| "selected window is no longer available".to_string())?
+                    } else {
+                        active_window()
+                            .ok_or_else(|| "no target window found for capture".to_string())?
+                    };
                 logical_bounds = win.rect();
-                capture_dims = (logical_bounds.width.max(2) as u32, logical_bounds.height.max(2) as u32);
+                capture_dims = (
+                    logical_bounds.width.max(2) as u32,
+                    logical_bounds.height.max(2) as u32,
+                );
                 "region".into()
             }
             CaptureSource::Region => {
@@ -419,18 +1192,35 @@ impl RecorderController {
             }
         };
 
-        let args = build_gsr_args(&window_arg, &opts, &video_path, logical_bounds);
-        let stderr_file = File::create(&log_path)
-            .map_err(|e| format!("cannot open recorder log: {e}"))?;
-        let mut child = Command::new("gpu-screen-recorder")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .map_err(|e| format!("failed to start gpu-screen-recorder: {e}"))?;
+        let cursor_baked_in = is_software_cursor_active();
+        let (args, audio_tracks) = build_gsr_args_with_ipc(
+            &window_arg,
+            &opts,
+            &video_path,
+            logical_bounds,
+            Some(&ipc_socket),
+        );
 
-        thread::sleep(Duration::from_millis(420));
+        let stderr_file =
+            File::create(&log_path).map_err(|e| format!("cannot open recorder log: {e}"))?;
+        let unit_name = format!("reaper-rec-{id}");
+        let mut child = spawn_gsr_process(&unit_name, &args, stderr_file)?;
+
+        let ready_deadline = Instant::now() + Duration::from_millis(2500);
+        while !ipc_socket.exists() && Instant::now() < ready_deadline {
+            if let Ok(Some(exit_st)) = child.try_wait() {
+                let log_msg = fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("exited immediately")
+                    .to_string();
+                let _ = fs::remove_file(&log_path);
+                return Err(format!("gpu-screen-recorder failed ({exit_st}): {log_msg}"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         if let Ok(Some(exit_st)) = child.try_wait() {
             let log_msg = fs::read_to_string(&log_path)
                 .unwrap_or_default()
@@ -443,11 +1233,100 @@ impl RecorderController {
             return Err(format!("gpu-screen-recorder failed ({exit_st}): {log_msg}"));
         }
 
+        let (webcam_child, webcam_path) = if opts.webcam_enabled {
+            let cam_dev = opts.camera_device.as_deref().unwrap_or("/dev/video0");
+            let wpath = mdir.join(format!("{id}.cam.mp4"));
+            match spawn_v4l2_webcam(cam_dev, &wpath) {
+                Some(c) => (Some(c), Some(wpath)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let primary_monitor_name = selected_mon.as_ref().map(|m| m.name.clone());
+        let primary_monitor_rect = logical_bounds;
+        let mut extra_monitors = Vec::<ExtraMonitorRecorder>::new();
+        if opts.source == CaptureSource::Screen && opts.follow_monitor && mons.len() > 1 {
+            let mut silent_opts = opts.clone();
+            silent_opts.audio = "none".into();
+            for mon in &mons {
+                if primary_monitor_name.as_deref() == Some(mon.name.as_str()) {
+                    continue;
+                }
+                let safe_mon: String = mon
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let extra_video = mdir.join(format!("{id}.mon-{safe_mon}.mp4"));
+                let extra_log = mdir.join(format!("{id}.mon-{safe_mon}.gsr.log"));
+                let extra_sock = reaper_runtime_dir().join(format!("gsr-{id}-mon-{safe_mon}.sock"));
+                let _ = fs::remove_file(&extra_sock);
+                let (extra_args, _) = build_gsr_args_with_ipc(
+                    &mon.name,
+                    &silent_opts,
+                    &extra_video,
+                    mon.logical_rect(),
+                    Some(&extra_sock),
+                );
+                if let Ok(sf) = File::create(&extra_log) {
+                    let unit = format!("reaper-rec-{id}-mon-{safe_mon}");
+                    if let Ok(extra_child) = spawn_gsr_process(&unit, &extra_args, sf) {
+                        extra_monitors.push(ExtraMonitorRecorder {
+                            name: mon.name.clone(),
+                            rect: mon.logical_rect(),
+                            width: mon.width.max(2) as u32,
+                            height: mon.height.max(2) as u32,
+                            video_path: extra_video,
+                            ipc_socket: extra_sock,
+                            log_path: extra_log,
+                            child: extra_child,
+                        });
+                    }
+                }
+            }
+        }
+
+        let sidecar_meta = ActiveRecordingSidecar {
+            project_id: id.clone(),
+            video_path: video_path.clone(),
+            telemetry_path: telemetry_path.clone(),
+            ipc_socket: ipc_socket.clone(),
+            pid: child.id(),
+            fps: opts.fps,
+            width: capture_dims.0,
+            height: capture_dims.1,
+            cursor_baked_in,
+            audio_tracks: audio_tracks.clone(),
+            created_at: now_iso(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&sidecar_meta) {
+            let _ = write_file_durable(&sidecar_path, json.as_bytes());
+        }
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let paused_total_ms = Arc::new(AtomicU64::new(0));
-        let samples = Arc::new(Mutex::new(Vec::<CursorSample>::new()));
+        let samples = Arc::new(Mutex::new(Vec::<TimedCursorSample>::new()));
+        let keystrokes = Arc::new(Mutex::new(Vec::<TimedKeystroke>::new()));
+        let monitor_switches = Arc::new(Mutex::new(Vec::<TimedMonitorSwitch>::new()));
         let started_at = Instant::now();
+        let started_realtime_us = now_realtime_us();
+
+        let mut tracked_monitors: Vec<(String, Rect)> = Vec::new();
+        if let Some(ref pname) = primary_monitor_name {
+            tracked_monitors.push((pname.clone(), primary_monitor_rect));
+        }
+        for em in &extra_monitors {
+            tracked_monitors.push((em.name.clone(), em.rect));
+        }
 
         if opts.track_cursor {
             let stop_c = Arc::clone(&stop_flag);
@@ -455,18 +1334,32 @@ impl RecorderController {
             let paused_tot_c = Arc::clone(&paused_total_ms);
             let samples_c = Arc::clone(&samples);
             let bounds = logical_bounds;
+            let tracked_c = tracked_monitors.clone();
+            let primary_c = primary_monitor_name.clone();
             thread::spawn(move || {
                 let mut last_pos: Option<(f64, f64)> = None;
                 let mut dwell_ticks: u32 = 0;
                 while !stop_c.load(Ordering::Relaxed) {
                     if !paused_c.load(Ordering::Relaxed) {
                         if let Some((px, py)) = cursor_position() {
-                            let nx = ((px - bounds.x as f64) / bounds.width.max(1) as f64)
+                            let (active_bounds, active_mon) = if tracked_c.len() > 1 {
+                                match monitor_for_point(&tracked_c, px, py) {
+                                    Some((name, r)) => (*r, Some(name.clone())),
+                                    None => (bounds, primary_c.clone()),
+                                }
+                            } else {
+                                (bounds, primary_c.clone())
+                            };
+                            let nx = ((px - active_bounds.x as f64)
+                                / active_bounds.width.max(1) as f64)
                                 .clamp(0.0, 1.0);
-                            let ny = ((py - bounds.y as f64) / bounds.height.max(1) as f64)
+                            let ny = ((py - active_bounds.y as f64)
+                                / active_bounds.height.max(1) as f64)
                                 .clamp(0.0, 1.0);
                             let moved = last_pos
-                                .map(|(lx, ly)| ((lx - nx).powi(2) + (ly - ny).powi(2)).sqrt() > 0.004)
+                                .map(|(lx, ly)| {
+                                    ((lx - nx).powi(2) + (ly - ny).powi(2)).sqrt() > 0.004
+                                })
                                 .unwrap_or(true);
                             if moved {
                                 dwell_ticks = 0;
@@ -475,15 +1368,19 @@ impl RecorderController {
                             }
                             let dwell_focus = dwell_ticks == 42;
                             last_pos = Some((nx, ny));
-                            let t_ms = (started_at.elapsed().as_millis() as u64)
-                                .saturating_sub(paused_tot_c.load(Ordering::Relaxed));
                             if let Ok(mut list) = samples_c.lock() {
-                                list.push(CursorSample {
-                                    t_ms,
+                                list.push(TimedCursorSample {
+                                    realtime_us: now_realtime_us(),
+                                    paused_offset_ms: paused_tot_c.load(Ordering::Relaxed),
                                     x: nx,
                                     y: ny,
                                     clicked: dwell_focus,
-                                    button: if dwell_focus { Some("dwell".into()) } else { None },
+                                    button: if dwell_focus {
+                                        Some("dwell".into())
+                                    } else {
+                                        None
+                                    },
+                                    monitor: active_mon,
                                 });
                             }
                         }
@@ -491,25 +1388,49 @@ impl RecorderController {
                     thread::sleep(Duration::from_millis(16));
                 }
             });
+
+            spawn_hypr_event_listener(
+                Arc::clone(&stop_flag),
+                Arc::clone(&paused_flag),
+                Arc::clone(&paused_total_ms),
+                logical_bounds,
+                tracked_monitors,
+                primary_monitor_name.clone(),
+                Arc::clone(&samples),
+                Arc::clone(&keystrokes),
+                Arc::clone(&monitor_switches),
+            );
         }
 
-        let mut guard = self.active.lock().unwrap();
+        let mut guard = lock_unpoison(&self.active);
         if guard.is_some() {
             stop_flag.store(true, Ordering::Relaxed);
             let _ = child.kill();
             let _ = child.wait();
+            for mut em in extra_monitors {
+                let _ = em.child.kill();
+                let _ = em.child.wait();
+            }
             return Err("recording already active".into());
         }
         let marker_path = recording_marker_path();
-        let _ = fs::write(&marker_path, format!("{}\n", id));
+        let _ = fs::write(&marker_path, format!("{id}\n"));
         *guard = Some(ActiveRecording {
             project_id: id,
             video_path,
             telemetry_path,
             log_path,
             marker_path,
+            sidecar_path,
+            ipc_socket,
             child,
+            extra_monitors,
+            primary_monitor_name,
+            primary_monitor_rect,
+            webcam_child,
+            webcam_path,
             started_at,
+            started_realtime_us,
             paused_at: None,
             paused_total_ms,
             paused_flag,
@@ -521,66 +1442,153 @@ impl RecorderController {
             logical_bounds,
             auto_zoom: opts.auto_zoom,
             webcam_enabled: opts.webcam_enabled,
+            cursor_baked_in,
+            audio_tracks,
             stop_telemetry: stop_flag,
             samples,
+            keystrokes,
+            monitor_switches,
+            ipc_seq: AtomicU64::new(0),
         });
         drop(guard);
         Ok(self.status())
     }
 
     pub fn record_click(&self, button: Option<String>) -> Result<(), String> {
-        let guard = self.active.lock().unwrap();
-        let rec = guard.as_ref().ok_or_else(|| "no active recording".to_string())?;
+        let guard = lock_unpoison(&self.active);
+        let rec = guard
+            .as_ref()
+            .ok_or_else(|| "no active recording".to_string())?;
         if rec.paused_at.is_some() {
             return Ok(());
         }
-        let (px, py) = cursor_position().ok_or_else(|| "cannot read cursor position".to_string())?;
+        let (px, py) =
+            cursor_position().ok_or_else(|| "cannot read cursor position".to_string())?;
         let nx = ((px - rec.logical_bounds.x as f64) / rec.logical_bounds.width.max(1) as f64)
             .clamp(0.0, 1.0);
         let ny = ((py - rec.logical_bounds.y as f64) / rec.logical_bounds.height.max(1) as f64)
             .clamp(0.0, 1.0);
-        let t_ms = rec.current_elapsed_ms();
         if let Ok(mut list) = rec.samples.lock() {
-            list.push(CursorSample {
-                t_ms,
+            list.push(TimedCursorSample {
+                realtime_us: now_realtime_us(),
+                paused_offset_ms: rec.paused_total_ms.load(Ordering::Relaxed),
                 x: nx,
                 y: ny,
                 clicked: true,
                 button: Some(button.unwrap_or_else(|| "left".into())),
+                monitor: rec.primary_monitor_name.clone(),
             });
         }
         Ok(())
     }
 
     pub fn stop_recording(&self) -> Result<VideoProject, String> {
-        let mut rec = self
-            .active
-            .lock()
-            .unwrap()
+        let mut rec = lock_unpoison(&self.active)
             .take()
             .ok_or_else(|| "no active recording".to_string())?;
         rec.stop_telemetry.store(true, Ordering::Relaxed);
         let elapsed_ms = rec.current_elapsed_ms();
-        let pid = rec.child.id();
-        let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+
+        // Stop native V4L2 webcam if running
+        if let Some(mut wc) = rec.webcam_child.take() {
+            let pid = wc.id();
+            let _ = Command::new("kill")
+                .args(["-INT", &pid.to_string()])
+                .status();
+            for _ in 0..20 {
+                if let Ok(Some(_)) = wc.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = wc.kill();
+            let _ = wc.wait();
+        }
+
+        // Stop any synchronized secondary monitor recorders in lockstep
+        let mut saved_extra_tracks = Vec::<MonitorTrack>::new();
+        for mut em in std::mem::take(&mut rec.extra_monitors) {
+            let em_ipc_ok = em.ipc_socket.exists()
+                && send_gsr_ipc(
+                    &em.ipc_socket,
+                    rec.next_ipc_id(),
+                    "stop",
+                    None,
+                    Duration::from_secs(5),
+                )
+                .is_ok();
+            if !em_ipc_ok {
+                let pid = em.child.id();
+                let _ = Command::new("kill")
+                    .args(["-INT", &pid.to_string()])
+                    .status();
+            }
+            for _ in 0..40 {
+                if let Ok(Some(_)) = em.child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            let _ = em.child.kill();
+            let _ = em.child.wait();
+            let _ = fs::remove_file(&em.ipc_socket);
+            let _ = fs::remove_file(&em.log_path);
+            let _ = fs::remove_file(PathBuf::from(format!("{}.ts", em.video_path.display())));
+            if em.video_path.exists()
+                && fs::metadata(&em.video_path).map(|m| m.len()).unwrap_or(0) > 1024
+            {
+                saved_extra_tracks.push(MonitorTrack {
+                    name: em.name,
+                    x: em.rect.x,
+                    y: em.rect.y,
+                    width: em.width,
+                    height: em.height,
+                    video_path: em.video_path.to_string_lossy().into_owned(),
+                    proxy_path: None,
+                });
+            } else {
+                let _ = fs::remove_file(&em.video_path);
+            }
+        }
+
+        // Primary: deterministic GSR JSON IPC stop (< 200 ms)
+        let ipc_ok = rec.ipc_socket.exists()
+            && send_gsr_ipc(
+                &rec.ipc_socket,
+                rec.next_ipc_id(),
+                "stop",
+                None,
+                Duration::from_secs(5),
+            )
+            .is_ok();
+
+        if !ipc_ok {
+            let pid = rec.child.id();
+            let _ = Command::new("kill")
+                .args(["-INT", &pid.to_string()])
+                .status();
+        }
+
         let mut exited = false;
         for _ in 0..50 {
             if let Ok(Some(_)) = rec.child.try_wait() {
                 exited = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(50));
         }
         if !exited {
             let _ = rec.child.kill();
             let _ = rec.child.wait();
         }
+        let _ = fs::remove_file(&rec.ipc_socket);
 
         if !rec.video_path.exists()
             || fs::metadata(&rec.video_path).map(|m| m.len()).unwrap_or(0) == 0
         {
             let log_tail = fs::read_to_string(&rec.log_path).unwrap_or_default();
             let _ = fs::remove_file(&rec.log_path);
+            let _ = fs::remove_file(&rec.sidecar_path);
             let reason = log_tail
                 .lines()
                 .rev()
@@ -590,13 +1598,36 @@ impl RecorderController {
         }
         let _ = fs::remove_file(&rec.log_path);
 
-        let (probed_w, probed_h, probed_ms) = probe_video_metadata(&rec.video_path)
-            .unwrap_or((rec.width, rec.height, elapsed_ms.max(500)));
+        let ts_path = PathBuf::from(format!("{}.ts", rec.video_path.display()));
+        let first_frame_ts = parse_first_frame_ts(&ts_path);
+        let _ = fs::remove_file(&ts_path);
+        let anchor_realtime_us = first_frame_ts
+            .map(|(_, real)| real)
+            .unwrap_or(rec.started_realtime_us);
+        let first_frame_mono_us = first_frame_ts.map(|(mono, _)| mono);
+
+        let (probed_w, probed_h, probed_ms) = probe_video_metadata(&rec.video_path).unwrap_or((
+            rec.width,
+            rec.height,
+            elapsed_ms.max(500),
+        ));
         let duration_ms = probed_ms.max(500);
 
-        let proxy_path = generate_preview_proxy(&rec.video_path, &rec.project_id);
-
-        let mut samples = rec.samples.lock().unwrap().clone();
+        let raw_samples = lock_unpoison(&rec.samples).clone();
+        let mut samples: Vec<CursorSample> = raw_samples
+            .into_iter()
+            .map(|s| {
+                let rel_ms = s.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                CursorSample {
+                    t_ms: rel_ms.saturating_sub(s.paused_offset_ms).min(duration_ms),
+                    x: s.x,
+                    y: s.y,
+                    clicked: s.clicked,
+                    button: s.button,
+                    monitor: s.monitor,
+                }
+            })
+            .collect();
         let has_real_clicks = samples
             .iter()
             .any(|s| s.clicked && s.button.as_deref() != Some("dwell"));
@@ -610,6 +1641,19 @@ impl RecorderController {
         }
         samples.sort_by_key(|s| s.t_ms);
 
+        let raw_keys = lock_unpoison(&rec.keystrokes).clone();
+        let mut keystrokes: Vec<KeystrokeEvent> = raw_keys
+            .into_iter()
+            .map(|k| {
+                let rel_ms = k.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                KeystrokeEvent {
+                    t_ms: rel_ms.saturating_sub(k.paused_offset_ms).min(duration_ms),
+                    label: k.label,
+                }
+            })
+            .collect();
+        keystrokes.sort_by_key(|k| k.t_ms);
+
         let sidecar = TelemetrySidecar {
             version: 1,
             width: probed_w,
@@ -617,10 +1661,10 @@ impl RecorderController {
             fps: rec.fps,
             duration_ms,
             samples: samples.clone(),
-            keystrokes: Vec::new(),
+            keystrokes: keystrokes.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
-            let _ = fs::write(&rec.telemetry_path, json);
+            let _ = write_file_durable(&rec.telemetry_path, json.as_bytes());
         }
         let zooms = if rec.auto_zoom {
             generate_auto_zooms(&samples, duration_ms, 1.65)
@@ -628,17 +1672,62 @@ impl RecorderController {
             Vec::new()
         };
 
-        let mut webcam = WebcamConfig::default();
-        webcam.enabled = rec.webcam_enabled;
+        let saved_webcam = rec.webcam_path.as_ref().and_then(|p| {
+            if p.exists() && fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 1024 {
+                Some(p.to_string_lossy().into_owned())
+            } else {
+                let _ = fs::remove_file(p);
+                None
+            }
+        });
+        let webcam = WebcamConfig {
+            enabled: rec.webcam_enabled || saved_webcam.is_some(),
+            ..WebcamConfig::default()
+        };
+
+        let mut monitor_tracks = Vec::new();
+        if !saved_extra_tracks.is_empty() {
+            if let Some(ref pname) = rec.primary_monitor_name {
+                monitor_tracks.push(MonitorTrack {
+                    name: pname.clone(),
+                    x: rec.primary_monitor_rect.x,
+                    y: rec.primary_monitor_rect.y,
+                    width: probed_w,
+                    height: probed_h,
+                    video_path: rec.video_path.to_string_lossy().into_owned(),
+                    proxy_path: None,
+                });
+            }
+            monitor_tracks.extend(saved_extra_tracks);
+        }
+        let raw_switches = lock_unpoison(&rec.monitor_switches).clone();
+        let mut monitor_switches: Vec<MonitorSwitch> = raw_switches
+            .into_iter()
+            .map(|sw| {
+                let rel_ms = sw.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                MonitorSwitch {
+                    t_ms: rel_ms.saturating_sub(sw.paused_offset_ms).min(duration_ms),
+                    from_monitor: sw.from_monitor,
+                    to_monitor: sw.to_monitor,
+                }
+            })
+            .collect();
+        monitor_switches.sort_by_key(|sw| sw.t_ms);
 
         let proj = VideoProject {
             id: rec.project_id.clone(),
+            revision: 1,
             title: format!("Launch Take {}", chrono::Local::now().format("%H:%M")),
             created_at: now_iso(),
             video_path: rec.video_path.to_string_lossy().into_owned(),
-            proxy_path: proxy_path.map(|p| p.to_string_lossy().into_owned()),
-            webcam_path: None,
+            proxy_path: None,
+            peaks_path: None,
+            poster_path: None,
+            webcam_path: saved_webcam,
             telemetry_path: Some(rec.telemetry_path.to_string_lossy().into_owned()),
+            cursor_baked_in: rec.cursor_baked_in,
+            audio_tracks: rec.audio_tracks.clone(),
+            first_frame_mono_us,
             width: probed_w,
             height: probed_h,
             fps: rec.fps,
@@ -656,26 +1745,63 @@ impl RecorderController {
             transition: "cut".into(),
             smooth_cursor: true,
             click_ripples: true,
-            show_keystrokes: false,
+            show_keystrokes: !keystrokes.is_empty(),
             cursor_scale: 1.15,
             webcam,
+            audio_mix: reaper_audio::AudioMixConfig::default(),
+            preview_audio_path: None,
+            monitor_tracks,
+            monitor_switches,
+            monitor_transition_ms: 320,
             telemetry: Some(sidecar),
         };
         save_project(&projects_dir(), &ReaperProject::Video(proj.clone()))
             .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&rec.sidecar_path);
+
+        // Kick off non-blocking background proxy + peaks + poster generation
+        spawn_post_capture_jobs(
+            rec.project_id.clone(),
+            rec.video_path.clone(),
+            self.catalog_callback(),
+        );
+
         Ok(proj)
     }
 
     pub fn toggle_pause(&self) -> Result<RecordingStatus, String> {
-        let mut guard = self.active.lock().unwrap();
-        let rec = guard.as_mut().ok_or_else(|| "no active recording".to_string())?;
-        let pid = rec.child.id();
-        let st = Command::new("kill")
-            .args(["-USR2", &pid.to_string()])
-            .status()
-            .map_err(|e| format!("failed to signal pause: {e}"))?;
-        if !st.success() {
-            return Err("recorder process is no longer running".into());
+        let mut guard = lock_unpoison(&self.active);
+        let rec = guard
+            .as_mut()
+            .ok_or_else(|| "no active recording".to_string())?;
+        let next_paused = rec.paused_at.is_none();
+        let ipc_ok = rec.ipc_socket.exists()
+            && send_gsr_ipc(
+                &rec.ipc_socket,
+                rec.next_ipc_id(),
+                "set-paused",
+                Some(serde_json::json!(next_paused)),
+                Duration::from_secs(2),
+            )
+            .is_ok();
+        if !ipc_ok {
+            let pid = rec.child.id();
+            let st = Command::new("kill")
+                .args(["-USR2", &pid.to_string()])
+                .status()
+                .map_err(|e| format!("failed to signal pause: {e}"))?;
+            if !st.success() {
+                return Err("recorder process is no longer running".into());
+            }
+        }
+        for em in &rec.extra_monitors {
+            let _ = send_gsr_ipc(
+                &em.ipc_socket,
+                rec.next_ipc_id(),
+                "set-paused",
+                Some(serde_json::json!(next_paused)),
+                Duration::from_secs(2),
+            );
         }
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
@@ -690,7 +1816,7 @@ impl RecorderController {
     }
 
     pub fn start_replay(&self, opts: ReplayOptions) -> Result<RecordingStatus, String> {
-        let mut guard = self.replay.lock().unwrap();
+        let mut guard = lock_unpoison(&self.replay);
         if guard.is_some() {
             return Err("replay buffer already running".into());
         }
@@ -702,6 +1828,9 @@ impl RecorderController {
             .ok_or_else(|| "no Hyprland monitor found for replay".to_string())?;
         let rdir = exports_dir().join("Replays");
         fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
+        let ipc_socket = reaper_runtime_dir().join("gsr-replay.sock");
+        let _ = fs::remove_file(&ipc_socket);
+
         let secs = opts.seconds.clamp(10, 600);
         let mut args = vec![
             "-w".into(),
@@ -712,20 +1841,22 @@ impl RecorderController {
             secs.to_string(),
             "-replay-storage".into(),
             "ram".into(),
-            "-bm".into(),
-            "qp".into(),
+            "-k".into(),
+            "hevc".into(),
             "-q".into(),
             "very_high".into(),
             "-cr".into(),
-            "full".into(),
+            "limited".into(),
             "-fm".into(),
-            "vfr".into(),
+            "cfr".into(),
             "-c".into(),
             "mp4".into(),
+            "-ipc".into(),
+            ipc_socket.to_string_lossy().into_owned(),
         ];
-        if let Some(a) = audio_flag_value(&opts.audio) {
+        for (track_arg, _) in resolve_audio_tracks(&opts.audio, None, None, None) {
             args.push("-a".into());
-            args.push(a);
+            args.push(track_arg);
         }
         args.push("-o".into());
         args.push(rdir.to_string_lossy().into_owned());
@@ -738,18 +1869,46 @@ impl RecorderController {
             .spawn()
             .map_err(|e| format!("failed to start replay buffer: {e}"))?;
 
-        thread::sleep(Duration::from_millis(350));
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while !ipc_socket.exists() && Instant::now() < deadline {
+            if let Ok(Some(st)) = child.try_wait() {
+                return Err(format!("replay buffer exited immediately ({st})"));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         if let Ok(Some(st)) = child.try_wait() {
             return Err(format!("replay buffer exited immediately ({st})"));
         }
-        *guard = Some(ActiveReplay { child, output_dir: rdir });
+        *guard = Some(ActiveReplay {
+            child,
+            ipc_socket,
+            output_dir: rdir,
+            ipc_seq: AtomicU64::new(0),
+        });
         drop(guard);
         Ok(self.status())
     }
 
     pub fn save_replay(&self) -> Result<String, String> {
-        let guard = self.replay.lock().unwrap();
-        let rp = guard.as_ref().ok_or_else(|| "replay buffer is not running".to_string())?;
+        let guard = lock_unpoison(&self.replay);
+        let rp = guard
+            .as_ref()
+            .ok_or_else(|| "replay buffer is not running".to_string())?;
+        let seq = rp.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if rp.ipc_socket.exists() {
+            if let Ok(reply) = send_gsr_ipc(
+                &rp.ipc_socket,
+                seq,
+                "save-replay",
+                None,
+                Duration::from_secs(5),
+            ) {
+                if let Some(saved) = reply.data.as_ref().and_then(|v| v.as_str()) {
+                    return Ok(saved.to_string());
+                }
+                return Ok(rp.output_dir.to_string_lossy().into_owned());
+            }
+        }
         let pid = rp.child.id();
         let st = Command::new("kill")
             .args(["-USR1", &pid.to_string()])
@@ -762,31 +1921,59 @@ impl RecorderController {
     }
 
     pub fn stop_replay(&self) -> Result<RecordingStatus, String> {
-        let mut guard = self.replay.lock().unwrap();
+        let mut guard = lock_unpoison(&self.replay);
         if let Some(mut rp) = guard.take() {
-            let pid = rp.child.id();
-            let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+            let seq = rp.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let ipc_ok = rp.ipc_socket.exists()
+                && send_gsr_ipc(&rp.ipc_socket, seq, "stop", None, Duration::from_secs(3)).is_ok();
+            if !ipc_ok {
+                let pid = rp.child.id();
+                let _ = Command::new("kill")
+                    .args(["-INT", &pid.to_string()])
+                    .status();
+            }
             for _ in 0..30 {
                 if let Ok(Some(_)) = rp.child.try_wait() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(50));
             }
             let _ = rp.child.kill();
             let _ = rp.child.wait();
+            let _ = fs::remove_file(&rp.ipc_socket);
         }
         drop(guard);
         Ok(self.status())
     }
 }
 
-pub fn audio_flag_value(audio: &str) -> Option<String> {
+pub fn resolve_audio_tracks(
+    audio: &str,
+    system_device: Option<&str>,
+    mic_device: Option<&str>,
+    app_audio: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let sys = app_audio
+        .filter(|s| !s.is_empty())
+        .map(|a| format!("app:{a}"))
+        .or_else(|| system_device.filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "default_output".to_string());
+    let mic = mic_device
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "default_input".to_string());
+
     match audio {
-        "system" => Some("default_output".into()),
-        "mic" => Some("default_input".into()),
-        "both" => Some("default_output|default_input".into()),
-        _ => None,
+        "system" => out.push((sys, "system".into())),
+        "mic" => out.push((mic, "mic".into())),
+        "both" => {
+            out.push((sys, "system".into()));
+            out.push((mic, "mic".into()));
+        }
+        _ => {}
     }
+    out
 }
 
 pub fn build_gsr_args(
@@ -795,11 +1982,21 @@ pub fn build_gsr_args(
     out_path: &Path,
     rect: Rect,
 ) -> Vec<String> {
-    let (codec, cr, quality) = match opts.preset.as_str() {
-        "share" => ("h264", "limited", "very_high"),
-        "showcase" => ("av1_10bit", "full", "ultra"),
-        "hdr" => ("hevc_hdr", "full", "ultra"),
-        _ => ("hevc_10bit", "full", "ultra"),
+    build_gsr_args_with_ipc(window_arg, opts, out_path, rect, None).0
+}
+
+pub fn build_gsr_args_with_ipc(
+    window_arg: &str,
+    opts: &RecordStartOptions,
+    out_path: &Path,
+    rect: Rect,
+    ipc_socket: Option<&Path>,
+) -> (Vec<String>, Vec<String>) {
+    let (codec, pixfmt, quality) = match opts.preset.as_str() {
+        "share" => ("h264", "yuv420", "very_high"),
+        "showcase" => ("av1", "yuv420", "very_high"),
+        "hdr" => ("hevc_hdr", "yuv420", "very_high"),
+        _ => ("hevc", "yuv444", "very_high"),
     };
     let mut args = vec![
         "-w".into(),
@@ -808,15 +2005,29 @@ pub fn build_gsr_args(
         opts.fps.clamp(24, 120).to_string(),
         "-k".into(),
         codec.into(),
+        "-pixfmt".into(),
+        pixfmt.into(),
         "-q".into(),
         quality.into(),
         "-cr".into(),
-        cr.into(),
+        "limited".into(),
         "-fm".into(),
-        "vfr".into(),
+        "cfr".into(),
+        "-keyint".into(),
+        "1".into(),
+        "-c".into(),
+        "mp4".into(),
+        "-ffmpeg-opts".into(),
+        "movflags=+hybrid_fragmented+frag_keyframe".into(),
+        "-write-first-frame-ts".into(),
+        "yes".into(),
         "-cursor".into(),
-        if opts.track_cursor { "no".into() } else { "yes".into() },
+        "no".into(),
     ];
+    if let Some(sock) = ipc_socket {
+        args.push("-ipc".into());
+        args.push(sock.to_string_lossy().into_owned());
+    }
     if window_arg == "region" {
         args.push("-region".into());
         args.push(format!(
@@ -827,13 +2038,21 @@ pub fn build_gsr_args(
             rect.y
         ));
     }
-    if let Some(a) = audio_flag_value(&opts.audio) {
+    let resolved = resolve_audio_tracks(
+        &opts.audio,
+        opts.system_audio_device.as_deref(),
+        opts.mic_audio_device.as_deref(),
+        opts.app_audio.as_deref(),
+    );
+    let mut track_names = Vec::new();
+    for (flag_val, label) in resolved {
         args.push("-a".into());
-        args.push(a);
+        args.push(flag_val);
+        track_names.push(label);
     }
     args.push("-o".into());
     args.push(out_path.to_string_lossy().into_owned());
-    args
+    (args, track_names)
 }
 
 fn probe_video_metadata(path: &Path) -> Option<(u32, u32, u64)> {
@@ -864,17 +2083,130 @@ fn probe_video_metadata(path: &Path) -> Option<(u32, u32, u64)> {
     Some((w.max(2), h.max(2), (dur_s * 1000.0).round() as u64))
 }
 
+fn spawn_post_capture_jobs(
+    project_id: String,
+    video_path: PathBuf,
+    on_change: Option<CatalogCallback>,
+) {
+    thread::spawn(move || {
+        let proxy = generate_preview_proxy(&video_path, &project_id);
+        let peaks = generate_audio_peaks(&video_path, &project_id, 600);
+        let poster = generate_poster_frame(&video_path, &project_id);
+
+        if proxy.is_none() && peaks.is_none() && poster.is_none() {
+            return;
+        }
+        let pdir = projects_dir();
+        for _ in 0..4 {
+            let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, &project_id)
+            else {
+                return;
+            };
+            let expected = Some(vp.revision);
+            if let Some(ref p) = proxy {
+                let ps = p.to_string_lossy().into_owned();
+                vp.proxy_path = Some(ps.clone());
+                for tr in &mut vp.monitor_tracks {
+                    if tr.video_path == vp.video_path {
+                        tr.proxy_path = Some(ps.clone());
+                    }
+                }
+            }
+            if let Some(ref p) = peaks {
+                vp.peaks_path = Some(p.to_string_lossy().into_owned());
+            }
+            if let Some(ref p) = poster {
+                vp.poster_path = Some(p.to_string_lossy().into_owned());
+            }
+            match save_project_cas(&pdir, &ReaperProject::Video(vp), expected) {
+                Ok(_) => {
+                    if let Some(ref cb) = on_change {
+                        cb();
+                    }
+                    return;
+                }
+                Err(crate::project::SaveError::Conflict { .. }) => {
+                    thread::sleep(Duration::from_millis(80));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+}
+
+fn generate_poster_frame(video_path: &Path, project_id: &str) -> Option<PathBuf> {
+    let poster_path = media_dir().join(format!("{project_id}.poster.jpg"));
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-ss", "0.25", "-i"])
+        .arg(video_path)
+        .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
+        .arg(&poster_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    (ok && poster_path.exists()).then_some(poster_path)
+}
+
+fn generate_audio_peaks(video_path: &Path, project_id: &str, buckets: usize) -> Option<PathBuf> {
+    let mut child = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i"])
+        .arg(video_path)
+        .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut raw = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut raw);
+    }
+    let _ = child.wait();
+    let sample_count = raw.len() / 2;
+    if sample_count < 64 {
+        return None;
+    }
+    let n = buckets.clamp(64, 1200);
+    let step = (sample_count / n).max(1);
+    let mut peaks = Vec::with_capacity(n);
+    let mut max_val = 0.0f32;
+    for i in 0..n {
+        let start = i * step;
+        let end = ((i + 1) * step).min(sample_count);
+        let mut peak = 0.0f32;
+        for s_idx in start..end {
+            let b0 = raw[s_idx * 2];
+            let b1 = raw[s_idx * 2 + 1];
+            let v = (i16::from_le_bytes([b0, b1]) as f32 / 32768.0).abs();
+            if v > peak {
+                peak = v;
+            }
+        }
+        peaks.push(peak);
+        if peak > max_val {
+            max_val = peak;
+        }
+    }
+    if max_val > 0.0 {
+        for p in &mut peaks {
+            *p = ((*p / max_val).sqrt() * 1000.0).round() / 1000.0;
+        }
+    }
+    let peaks_path = media_dir().join(format!("{project_id}.peaks.json"));
+    let json = serde_json::to_string(&peaks).ok()?;
+    write_file_durable(&peaks_path, json.as_bytes()).ok()?;
+    Some(peaks_path)
+}
+
 fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf> {
     let proxy_path = media_dir().join(format!("{project_id}.proxy.mp4"));
     let nvenc_ok = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-        ])
+        .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
             "-vf",
             "scale=-2:min(ih\\,1080),format=yuv420p",
             "-c:v",
@@ -899,14 +2231,13 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
         return Some(proxy_path);
     }
     let sw_ok = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-        ])
+        .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
             "-vf",
             "scale=-2:min(ih\\,1080),format=yuv420p",
             "-c:v",
@@ -984,24 +2315,195 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_slurp_geometry_and_builds_merged_audio_gsr_args() {
+    fn builds_separate_audio_tracks_hybrid_mp4_and_first_frame_ts_gsr_args() {
         let r = parse_slurp_rect("120,240 1280x720").unwrap();
-        assert_eq!(r, Rect { x: 120, y: 240, width: 1280, height: 720 });
+        assert_eq!(
+            r,
+            Rect {
+                x: 120,
+                y: 240,
+                width: 1280,
+                height: 720
+            }
+        );
         let opts = RecordStartOptions {
             source: CaptureSource::Region,
             fps: 60,
             audio: "both".into(),
-            preset: "showcase".into(),
+            preset: "sharp".into(),
             display: None,
             window_address: None,
             track_cursor: true,
             auto_zoom: true,
             webcam_enabled: false,
+            system_audio_device: None,
+            mic_audio_device: None,
+            app_audio: Some("firefox".into()),
+            camera_device: None,
+            follow_monitor: false,
         };
-        let args = build_gsr_args("region", &opts, Path::new("/tmp/out.mp4"), r);
-        assert!(args.contains(&"av1_10bit".to_string()));
-        assert!(args.contains(&"1280x720+120+240".to_string()));
-        assert!(args.contains(&"default_output|default_input".to_string()));
-        assert_eq!(args.iter().filter(|a| *a == "-a").count(), 1);
+        let (args, tracks) = build_gsr_args_with_ipc(
+            "region",
+            &opts,
+            Path::new("/tmp/out.mp4"),
+            r,
+            Some(Path::new("/tmp/gsr.sock")),
+        );
+        assert!(args.contains(&"hevc".to_string()));
+        assert!(args.contains(&"yuv444".to_string()));
+        assert!(args.contains(&"limited".to_string()));
+        assert!(args.contains(&"cfr".to_string()));
+        assert!(args.contains(&"movflags=+hybrid_fragmented+frag_keyframe".to_string()));
+        assert!(args.contains(&"-write-first-frame-ts".to_string()));
+        assert!(args.contains(&"/tmp/gsr.sock".to_string()));
+        assert!(args.contains(&"app:firefox".to_string()));
+        assert!(args.contains(&"default_input".to_string()));
+        assert_eq!(args.iter().filter(|a| *a == "-a").count(), 2);
+        assert_eq!(tracks, vec!["system".to_string(), "mic".to_string()]);
+    }
+
+    #[test]
+    fn parses_gsr_first_frame_ts_sidecar() {
+        let tmp = std::env::temp_dir().join("reaper-test-first-frame.ts");
+        fs::write(
+            &tmp,
+            "monotonic_microsec\trealtime_microsec\n984460807891\t1796150795789020\n",
+        )
+        .unwrap();
+        let parsed = parse_first_frame_ts(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(parsed, Some((984460807891, 1796150795789020)));
+    }
+
+    #[test]
+    fn crash_recovery_salvages_mp4_and_clears_sidecar_and_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "reaper-recover-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mdir = base.join("media");
+        let pdir = base.join("projects");
+        let marker = base.join("recording.active");
+        fs::create_dir_all(&mdir).unwrap();
+        fs::create_dir_all(&pdir).unwrap();
+
+        let video_path = mdir.join("vid-crash-1.mp4");
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video_path)
+            .status();
+        assert!(gen.is_ok_and(|s| s.success()));
+
+        let sidecar_path = mdir.join("vid-crash-1.active.json");
+        let sidecar = ActiveRecordingSidecar {
+            project_id: "vid-crash-1".into(),
+            video_path: video_path.clone(),
+            telemetry_path: mdir.join("vid-crash-1.kcap.json"),
+            ipc_socket: base.join("gsr-vid-crash-1.sock"),
+            pid: 999_999_999,
+            fps: 30,
+            width: 320,
+            height: 180,
+            cursor_baked_in: false,
+            audio_tracks: vec!["system".into()],
+            created_at: now_iso(),
+        };
+        fs::write(&sidecar_path, serde_json::to_string(&sidecar).unwrap()).unwrap();
+        fs::write(&marker, "vid-crash-1\n").unwrap();
+
+        let recovered = recover_orphaned_recordings_in(&mdir, &pdir, &marker, false);
+        assert_eq!(recovered, vec!["vid-crash-1".to_string()]);
+        assert!(
+            !sidecar_path.exists(),
+            "sidecar must be removed after durable recovery"
+        );
+        assert!(
+            !marker.exists(),
+            "matching recording.active marker must be removed"
+        );
+        let loaded = crate::project::load_project(&pdir, "vid-crash-1").unwrap();
+        match loaded {
+            ReaperProject::Video(v) => {
+                assert_eq!(v.width, 320);
+                assert_eq!(v.height, 180);
+                assert_eq!(v.audio_tracks, vec!["system".to_string()]);
+            }
+            _ => unreachable!("expected recovered video project"),
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audio_classification_uses_roles_not_output_substring() {
+        let mut outputs = HashSet::new();
+        outputs.insert("alsa_output.pci-0000.analog-stereo".into());
+        let mut inputs = HashSet::new();
+        inputs.insert("usb_mic_with_output_monitor_in_name".into());
+
+        assert!(classify_audio_device_is_output(
+            "alsa_output.pci-0000.analog-stereo",
+            &outputs,
+            &inputs
+        ));
+        assert!(classify_audio_device_is_output(
+            "foo.monitor",
+            &outputs,
+            &inputs
+        ));
+        assert!(!classify_audio_device_is_output(
+            "usb_mic_with_output_monitor_in_name",
+            &outputs,
+            &inputs
+        ));
+    }
+
+    #[test]
+    fn audio_validation_rejects_stale_explicit_device() {
+        let inv = AudioInventory {
+            outputs: vec![AudioDeviceInfo {
+                id: "alsa_output.live".into(),
+                label: "Live".into(),
+                kind: "output".into(),
+            }],
+            inputs: vec![AudioDeviceInfo {
+                id: "alsa_input.mic".into(),
+                label: "Mic".into(),
+                kind: "input".into(),
+            }],
+            apps: vec![],
+        };
+        let mut opts = RecordStartOptions {
+            source: CaptureSource::Screen,
+            fps: 60,
+            audio: "both".into(),
+            preset: "sharp".into(),
+            display: None,
+            window_address: None,
+            track_cursor: false,
+            auto_zoom: false,
+            webcam_enabled: false,
+            system_audio_device: Some("alsa_output.gone".into()),
+            mic_audio_device: None,
+            app_audio: None,
+            camera_device: None,
+            follow_monitor: false,
+        };
+        assert!(validate_and_select_audio(&mut opts, &inv).is_err());
+        opts.system_audio_device = Some("alsa_output.live".into());
+        assert!(validate_and_select_audio(&mut opts, &inv).is_ok());
     }
 }

@@ -1,22 +1,32 @@
-import { useState } from "react";
-import { motion } from "motion/react";
 import {
-  Sparkles,
-  Film,
-  Image as ImageIcon,
-  Layers,
-  History,
-  Settings,
-  Sun,
-  Moon,
-  Search,
-  Trash2,
-  ArrowUpRight,
-  Cpu,
-  Plus,
-  Save,
   AppWindow,
+  Camera,
+  ChevronDown,
+  Copy,
+  Mic,
+  Monitor,
+  Moon,
+  Pause,
+  Play,
+  ScanText,
+  Search,
+  Settings2,
+  Sparkles,
+  SquareDashed,
+  SquarePen,
+  Sun,
+  Trash2,
+  Upload,
+  Video,
+  X,
 } from "lucide-react";
+import { AnimatePresence, m } from "motion/react";
+import { type DragEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { shotGeometry } from "../editor/annotations";
+import { mediaUrl, ocrImageRemote } from "../lib/bridge";
+import { ACCENTS, isSampleProject } from "../lib/presets";
+import { copyScreenshot, matchesQuery, shotFilePath } from "../lib/shotActions";
+import { formatDuration, formatPillTimer } from "../lib/spring";
 import type {
   AccentId,
   CaptureCapabilities,
@@ -24,30 +34,44 @@ import type {
   HyprWindow,
   ReaperProject,
   RecordingStatus,
+  ScreenshotProject,
   ThemeMode,
+  VideoProject,
 } from "../lib/types";
-import { ACCENTS, backdropCss } from "../lib/presets";
-import { formatTimecode } from "../lib/spring";
-import { mediaUrl } from "../lib/bridge";
+import { BrandMark } from "./Brand";
+import { ProjectThumb } from "./ProjectThumb";
+import { Segmented, Spinner, Switch } from "./ui";
 
-type SidebarSection = "all" | "video" | "screenshot" | "replay" | "settings";
+type Space = "video" | "screenshot";
 
 interface DashboardProps {
   projects: ReaperProject[];
   capabilities: CaptureCapabilities;
   status: RecordingStatus;
+  busy: boolean;
   windows: HyprWindow[];
   source: CaptureSource;
   selectedWindow: string | null;
+  micEnabled: boolean;
+  webcamEnabled: boolean;
+  autoZoom: boolean;
   theme: ThemeMode;
   accent: AccentId;
   onThemeChange: (t: ThemeMode) => void;
   onAccentChange: (a: AccentId) => void;
+  onSourceChange: (s: CaptureSource) => void;
   onSelectWindow: (addr: string | null) => void;
+  onToggleMic: () => void;
+  onToggleWebcam: () => void;
+  onToggleAutoZoom: () => void;
   onOpenProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
+  onUpdateProject: (p: ReaperProject) => void;
+  onExportProject: (id: string) => void;
+  onToast: (text: string, opts?: { error?: boolean }) => void;
   onQuickScreenshot: () => void;
   onQuickRecord: () => void;
+  onTogglePause: () => void;
   onStartReplay: (seconds: number) => void;
   onSaveReplay: () => void;
   onStopReplay: () => void;
@@ -55,445 +79,1074 @@ interface DashboardProps {
   onOpenSampleScreenshot: () => void;
 }
 
-const NAV_ITEMS: { id: SidebarSection; label: string; Icon: typeof Layers }[] = [
-  { id: "all", label: "All Captures", Icon: Layers },
-  { id: "video", label: "Launch Videos", Icon: Film },
-  { id: "screenshot", label: "Screenshots", Icon: ImageIcon },
-  { id: "replay", label: "Instant Replay", Icon: History },
-  { id: "settings", label: "Studio Taste", Icon: Settings },
-];
+const SPACE_KEY = "reaper:space";
+const SPACE_PATH: Record<Space, string> = {
+  video: "~/Videos/Reaper",
+  screenshot: "~/Pictures/Screenshots",
+};
 
-export function Dashboard({
-  projects,
-  capabilities,
-  status,
-  windows,
-  source,
-  selectedWindow,
-  theme,
-  accent,
-  onThemeChange,
-  onAccentChange,
-  onSelectWindow,
-  onOpenProject,
-  onDeleteProject,
-  onQuickScreenshot,
-  onQuickRecord,
-  onStartReplay,
-  onSaveReplay,
-  onStopReplay,
-  onOpenSampleVideo,
-  onOpenSampleScreenshot,
-}: DashboardProps) {
-  const [section, setSection] = useState<SidebarSection>("all");
+function readSpace(): Space {
+  try {
+    return window.localStorage.getItem(SPACE_KEY) === "screenshot" ? "screenshot" : "video";
+  } catch {
+    return "video";
+  }
+}
+
+function relativeTime(iso: string): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "";
+  const diff = Math.max(0, Date.now() - t);
+  const min = Math.round(diff / 60000);
+  if (min < 1) return "Just now";
+  if (min < 60) return `${min} min ago`;
+  const hr = Math.round(min / 60);
+  if (hr < 24) return `${hr} h ago`;
+  const d = Math.round(hr / 24);
+  if (d < 7) return `${d} d ago`;
+  return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function isTyping(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return (
+    el.tagName === "INPUT" ||
+    el.tagName === "TEXTAREA" ||
+    el.tagName === "SELECT" ||
+    el.isContentEditable
+  );
+}
+
+export function Dashboard(props: DashboardProps) {
+  const { projects, capabilities, status, busy, theme, onThemeChange } = props;
+  const [space, setSpace] = useState<Space>(readSpace);
   const [query, setQuery] = useState("");
-  const [replaySeconds, setReplaySeconds] = useState(60);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
 
-  const filtered = projects.filter((p) => {
-    if (section === "video" && p.kind !== "video") return false;
-    if (section === "screenshot" && p.kind !== "screenshot") return false;
-    if (query.trim() && !p.title.toLowerCase().includes(query.trim().toLowerCase())) return false;
-    return true;
-  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SPACE_KEY, space);
+    } catch {
+      return;
+    }
+  }, [space]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      if ((k === "k" && (e.ctrlKey || e.metaKey)) || (e.key === "/" && !isTyping(e.target))) {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const recordings = useMemo(
+    () => projects.filter((p): p is VideoProject => p.kind === "video"),
+    [projects],
+  );
+  const shots = useMemo(
+    () => projects.filter((p): p is ScreenshotProject => p.kind === "screenshot"),
+    [projects],
+  );
+  const visibleRecordings = useMemo(
+    () => recordings.filter((p) => matchesQuery(p, query)),
+    [recordings, query],
+  );
+  const visibleShots = useMemo(() => shots.filter((p) => matchesQuery(p, query)), [shots, query]);
+  const scoped = space === "video" ? visibleRecordings : visibleShots;
+  const total = space === "video" ? recordings.length : shots.length;
 
   return (
-    <div className="concentric-shell flex h-full w-full gap-1.5 overflow-hidden">
-      <aside className="concentric-card flex w-56 shrink-0 flex-col justify-between p-3">
-        <div className="space-y-4">
-          <div className="flex items-center justify-between px-1.5 pt-0.5">
-            <div className="flex items-center gap-2">
-              <div
-                className="flex h-7 w-7 items-center justify-center rounded-[10px]"
-                style={{
-                  background: "var(--accent)",
-                  color: "var(--accent-fg)",
-                  boxShadow: "0 6px 16px -4px var(--accent-ring)",
-                }}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-              </div>
-              <div>
-                <div className="text-sm font-semibold tracking-tight leading-none">Reaper</div>
-                <div className="text-[10px] font-medium mt-0.5" style={{ color: "var(--text-muted)" }}>
-                  v0.0.3-alpha
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => onThemeChange(theme === "dark" ? "light" : "dark")}
-              title="Switch dark / light studio"
-              className="flex h-7 w-7 items-center justify-center rounded-[9px] cursor-pointer transition-colors"
-              style={{ background: "var(--bg-well)", color: "var(--text-secondary)" }}
-            >
-              {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            </button>
-          </div>
-
-          <nav className="space-y-1">
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
-              const active = section === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setSection(id)}
-                  className="relative flex w-full items-center gap-2.5 rounded-[11px] px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer"
-                  style={{
-                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                    background: active ? "var(--bg-well)" : "transparent",
-                  }}
-                >
-                  <Icon
-                    className="h-3.5 w-3.5"
-                    style={{ color: active ? "var(--accent)" : "var(--text-muted)" }}
-                  />
-                  <span>{label}</span>
-                  {id === "all" && (
-                    <span
-                      className="ml-auto rounded-full px-1.5 py-0.5 text-[10px] tabular-nums"
-                      style={{ background: "var(--bg-card)", color: "var(--text-muted)" }}
-                    >
-                      {projects.length}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+    <div className="lib">
+      <header className="lib-header">
+        <div className="lib-brand">
+          <BrandMark size={24} />
+          <span className="lib-word">Reaper</span>
+          <span
+            className="lib-engine"
+            data-ok={capabilities.bridge_connected ? "true" : "false"}
+            title={
+              capabilities.bridge_connected ? "Engine ready" : "Engine offline — run reaper bridge"
+            }
+          >
+            <span className="sr-only">
+              {capabilities.bridge_connected ? "Engine ready" : "Engine offline"}
+            </span>
+          </span>
         </div>
 
-        <div className="space-y-2.5">
-          <div className="concentric-well p-2.5 space-y-2">
-            <div className="flex items-center justify-between text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-              <span>Accent</span>
-              <span className="capitalize" style={{ color: "var(--text-muted)" }}>{accent}</span>
-            </div>
-            <div className="flex items-center justify-between gap-1.5">
-              {ACCENTS.map((a) => (
+        <nav className="lib-spaces" aria-label="Library">
+          <Segmented<Space>
+            label="Library space"
+            value={space}
+            onChange={setSpace}
+            options={[
+              {
+                value: "video",
+                label: (
+                  <>
+                    Recordings<span className="lib-count tnum">{recordings.length}</span>
+                  </>
+                ),
+              },
+              {
+                value: "screenshot",
+                label: (
+                  <>
+                    Screenshots<span className="lib-count tnum">{shots.length}</span>
+                  </>
+                ),
+              },
+            ]}
+          />
+          <span className="lib-path mono" title={`Saved to ${SPACE_PATH[space]}`}>
+            {SPACE_PATH[space]}
+          </span>
+        </nav>
+
+        <div className="lib-actions">
+          <label className="lib-search">
+            <Search strokeWidth={1.75} aria-hidden="true" />
+            <span className="sr-only">
+              Search {space === "video" ? "recordings" : "screenshots and their text"}
+            </span>
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setQuery("");
+                  e.currentTarget.blur();
+                }
+              }}
+              placeholder={space === "video" ? "Search recordings" : "Search titles and text"}
+              spellCheck={false}
+            />
+            {query ? (
+              <button
+                type="button"
+                className="lib-search-clear"
+                aria-label="Clear search"
+                onClick={() => setQuery("")}
+              >
+                <X strokeWidth={2} />
+              </button>
+            ) : (
+              <span className="kbd lib-search-kbd" aria-hidden="true">
+                /
+              </span>
+            )}
+          </label>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon pressable lib-hide-sm"
+            aria-label={theme === "dark" ? "Use light appearance" : "Use dark appearance"}
+            title={theme === "dark" ? "Light appearance" : "Dark appearance"}
+            onClick={() => onThemeChange(theme === "dark" ? "light" : "dark")}
+          >
+            {theme === "dark" ? <Sun strokeWidth={1.75} /> : <Moon strokeWidth={1.75} />}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon pressable"
+            aria-label="Settings"
+            title="Settings"
+            aria-haspopup="dialog"
+            aria-expanded={settingsOpen}
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings2 strokeWidth={1.75} />
+          </button>
+          <span className="lib-sep" aria-hidden="true" />
+          <CaptureControls {...props} space={space} />
+        </div>
+      </header>
+
+      <main className="lib-main scroll-y">
+        {status.replay_active && (
+          <ReplayStrip onSave={props.onSaveReplay} onStop={props.onStopReplay} />
+        )}
+        {scoped.length === 0 ? (
+          query.trim() ? (
+            <Empty
+              title="No matches"
+              body={
+                space === "screenshot"
+                  ? `No screenshot title or recognised text contains “${query.trim()}”.`
+                  : `No recording is called “${query.trim()}”.`
+              }
+              actions={
                 <button
-                  key={a.id}
                   type="button"
-                  onClick={() => onAccentChange(a.id)}
-                  title={a.label}
-                  className="h-5 w-5 rounded-full cursor-pointer transition-transform hover:scale-110"
-                  style={{
-                    background: a.swatch,
-                    boxShadow: accent === a.id ? `0 0 0 2px var(--bg-well), 0 0 0 4px ${a.swatch}` : "none",
-                  }}
+                  className="btn btn-secondary pressable"
+                  onClick={() => setQuery("")}
+                >
+                  Clear search
+                </button>
+              }
+            />
+          ) : (
+            <Empty
+              title={space === "video" ? "No recordings yet" : "No screenshots yet"}
+              body={
+                space === "video"
+                  ? "Record from the header or the desktop pill. Each take lands here, ready to edit."
+                  : "Capture from the header or the desktop pill. Click a shot to copy it."
+              }
+              actions={
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary pressable"
+                    disabled={busy || (space === "screenshot" && status.recording)}
+                    onClick={space === "video" ? props.onQuickRecord : props.onQuickScreenshot}
+                  >
+                    {space === "video" ? (
+                      <span className="rec-dot" />
+                    ) : (
+                      <Camera strokeWidth={1.75} />
+                    )}
+                    {space === "video" ? "Record" : "Capture"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary pressable"
+                    onClick={
+                      space === "video" ? props.onOpenSampleVideo : props.onOpenSampleScreenshot
+                    }
+                  >
+                    Open a sample
+                  </button>
+                </>
+              }
+            />
+          )
+        ) : space === "video" ? (
+          <>
+            <SpaceHeading count={scoped.length} total={total} noun="recording" />
+            <ul className="rec-grid">
+              {visibleRecordings.map((p) => (
+                <RecordingCard
+                  key={p.id}
+                  project={p}
+                  onOpen={() => props.onOpenProject(p.id)}
+                  onExport={() => props.onExportProject(p.id)}
+                  onDelete={() => props.onDeleteProject(p.id)}
                 />
               ))}
-            </div>
-          </div>
-
-          <div className="concentric-well p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-              <span className="flex items-center gap-1.5">
-                <Cpu className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-                <span>Hyprland Engine</span>
-              </span>
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{ background: capabilities.bridge_connected ? "#10b981" : "#f59e0b" }}
-                title={capabilities.bridge_connected ? "Bridge Connected" : "Bridge Offline"}
-              />
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {capabilities.bridge_connected ? (
-                <>
-                  {capabilities.has_nvenc && (
-                    <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
-                      NVENC
-                    </span>
-                  )}
-                  {capabilities.has_av1 && (
-                    <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: "var(--bg-card)", color: "var(--text-secondary)" }}>
-                      AV1 10-bit
-                    </span>
-                  )}
-                  <span className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: "var(--bg-card)", color: "var(--text-secondary)" }}>
-                    {capabilities.monitors.length || 1} display{capabilities.monitors.length === 1 ? "" : "s"}
-                  </span>
-                </>
-              ) : (
-                <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  Engine offline · run <code className="font-mono">bin/reaper</code>
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      <main className="concentric-card flex flex-1 flex-col overflow-hidden">
-        <header
-          className="flex items-center justify-between gap-3 px-5 py-3.5"
-          style={{ borderBottom: "1px solid var(--border-subtle)" }}
-        >
-          <div>
-            <h1 className="text-base font-semibold tracking-tight">
-              {NAV_ITEMS.find((n) => n.id === section)?.label}
-            </h1>
-            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              Non-destructive captures, auto-zoom launch videos, webcam PiP, and instant vector annotations
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            {source === "window" && windows.length > 0 && (
-              <div
-                className="flex items-center gap-1.5 rounded-[11px] px-2.5 py-1.5 text-xs"
-                style={{ background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}
-                title="Target window for Window capture"
-              >
-                <AppWindow className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                <select
-                  value={selectedWindow || ""}
-                  onChange={(e) => onSelectWindow(e.target.value || null)}
-                  className="max-w-36 bg-transparent text-xs outline-none cursor-pointer"
-                >
-                  <option value="">Active window</option>
-                  {windows.map((w) => (
-                    <option key={w.address} value={w.address}>
-                      {w.class}: {w.title.slice(0, 26)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            <div
-              className="flex items-center gap-2 rounded-[11px] px-2.5 py-1.5 text-xs"
-              style={{ background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}
-            >
-              <Search className="h-3.5 w-3.5" style={{ color: "var(--text-muted)" }} />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search captures..."
-                className="w-32 bg-transparent outline-none placeholder:opacity-50"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={onQuickScreenshot}
-              className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[11px] px-3 py-1.5 text-xs font-medium cursor-pointer hover:opacity-90"
-              style={{ background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Screenshot</span>
-            </button>
-            <button
-              type="button"
-              onClick={onQuickRecord}
-              className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[11px] px-3 py-1.5 text-xs font-semibold cursor-pointer hover:opacity-90"
-              style={{
-                background: "var(--accent)",
-                color: "var(--accent-fg)",
-                boxShadow: "0 8px 20px -6px var(--accent-ring)",
-              }}
-            >
-              <Film className="h-3.5 w-3.5" />
-              <span>{status.recording ? "Stop Recording" : "Record Demo"}</span>
-            </button>
-          </div>
-        </header>
-
-        <div className="flex-1 overflow-y-auto p-5 pb-24">
-          {section === "replay" ? (
-            <div className="concentric-well p-5 max-w-xl space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-sm font-semibold">RAM Instant Replay Buffer</h2>
-                  <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                    Continuously buffers your screen in RAM with zero SSD wear using QP NVENC. Save the last 30s–180s instantly.
-                  </p>
-                </div>
-                <span
-                  className="rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                  style={{
-                    background: status.replay_active ? "rgba(16,185,129,0.16)" : "var(--bg-card)",
-                    color: status.replay_active ? "#10b981" : "var(--text-muted)",
-                  }}
-                >
-                  {status.replay_active ? `Buffering ${replaySeconds}s` : "Standby"}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                {[30, 60, 120, 180].map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => setReplaySeconds(s)}
-                    className="rounded-[10px] px-3 py-1.5 text-xs font-medium cursor-pointer"
-                    style={{
-                      background: replaySeconds === s ? "var(--accent)" : "var(--bg-card)",
-                      color: replaySeconds === s ? "var(--accent-fg)" : "var(--text-secondary)",
-                    }}
-                  >
-                    {s}s
-                  </button>
-                ))}
-                {status.replay_active ? (
-                  <div className="ml-auto flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={onSaveReplay}
-                      className="flex items-center gap-1.5 rounded-[10px] px-3.5 py-1.5 text-xs font-semibold cursor-pointer"
-                      style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
-                    >
-                      <Save className="h-3.5 w-3.5" />
-                      <span>Save Clip</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onStopReplay}
-                      className="rounded-[10px] px-3.5 py-1.5 text-xs font-semibold cursor-pointer"
-                      style={{ background: "#ef4444", color: "#ffffff" }}
-                    >
-                      Stop
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => onStartReplay(replaySeconds)}
-                    className="ml-auto rounded-[10px] px-4 py-1.5 text-xs font-semibold cursor-pointer"
-                    style={{ background: "var(--text-primary)", color: "var(--bg-card)" }}
-                  >
-                    Start Buffer
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : section === "settings" ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl">
-              <div className="concentric-well p-4 space-y-2.5">
-                <h3 className="text-sm font-semibold">Hybrid Architecture</h3>
-                <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  Native <code className="font-mono">gtk4-layer-shell</code> floating pill (&lt;20 MB RAM, 0 MiB dGPU), Rust NVENC capture + WYSIWYG FFmpeg compositor daemon, and on-demand Studio UI.
-                </p>
-              </div>
-              <div className="concentric-well p-4 space-y-2.5">
-                <h3 className="text-sm font-semibold">Interactive Studio Sandbox</h3>
-                <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  Want to test Auto-Zoom, Webcam Face Bubble auto-shrink, or vector screenshot callouts without recording first?
-                </p>
-                <div className="flex gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={onOpenSampleVideo}
-                    className="rounded-[9px] px-3 py-1.5 text-xs font-semibold cursor-pointer"
-                    style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
-                  >
-                    Try Video Studio
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onOpenSampleScreenshot}
-                    className="rounded-[9px] px-3 py-1.5 text-xs font-medium cursor-pointer"
-                    style={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)" }}
-                  >
-                    Try Screenshot Studio
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {filtered.map((proj) => {
-                const shotThumb = proj.kind === "screenshot" ? mediaUrl(proj.image_path) : null;
-                return (
-                  <motion.div
-                    key={proj.id}
-                    layout
-                    whileHover={{ y: -2 }}
-                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
-                    className="concentric-well group flex flex-col overflow-hidden p-2 cursor-pointer"
-                    onClick={() => onOpenProject(proj.id)}
-                  >
-                    <div
-                      className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-[10px] p-4"
-                      style={{ background: backdropCss(proj.backdrop) }}
-                    >
-                      {shotThumb ? (
-                        <img
-                          src={shotThumb}
-                          alt={proj.title}
-                          className="h-full w-full object-cover shadow-2xl border border-white/15"
-                          style={{ borderRadius: Math.min(12, proj.frame.radius * 0.6) }}
-                        />
-                      ) : (
-                        <div
-                          className="h-full w-full overflow-hidden border border-white/15 bg-slate-950/90 shadow-2xl flex flex-col"
-                          style={{ borderRadius: Math.min(12, proj.frame.radius * 0.6) }}
-                        >
-                          <div className="flex items-center gap-1 px-2.5 py-1.5 border-b border-white/10">
-                            <span className="h-1.5 w-1.5 rounded-full bg-rose-400/90" />
-                            <span className="h-1.5 w-1.5 rounded-full bg-amber-400/90" />
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400/90" />
-                            <span className="ml-auto text-[9px] text-white/40 font-mono">
-                              {proj.width}×{proj.height}
-                            </span>
-                          </div>
-                          <div className="flex-1 p-3 flex flex-col justify-between">
-                            <div className="flex items-center gap-2">
-                              <div className="h-2.5 w-16 rounded-full bg-white/20" />
-                              <div className="h-2.5 w-8 rounded-full" style={{ background: "var(--accent)" }} />
-                            </div>
-                            <div className="grid grid-cols-3 gap-1.5">
-                              <div className="h-8 rounded-md bg-white/8" />
-                              <div className="h-8 rounded-md bg-white/12" />
-                              <div className="h-8 rounded-md bg-white/8" />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      <span className="absolute top-2.5 left-2.5 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
-                        {proj.kind === "video"
-                          ? `${formatTimecode(proj.duration_ms)} · ${proj.zooms.length} zooms`
-                          : `${proj.annotations.length} annotations`}
-                      </span>
-                      {(proj.kind === "video" ? proj.demo_mode : !proj.image_path) && (
-                        <span className="absolute bottom-2.5 right-2.5 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-md">
-                          Sample
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 px-1.5 pt-2.5 pb-1">
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold">{proj.title}</div>
-                        <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                          {proj.kind === "video" ? "Launch Video Project" : "Editable Screenshot"}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteProject(proj.id);
-                          }}
-                          className="flex h-7 w-7 items-center justify-center rounded-[9px] opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer hover:bg-red-500/15 hover:text-red-400"
-                          title="Delete capture"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                        <span
-                          className="flex h-7 w-7 items-center justify-center rounded-[9px]"
-                          style={{ background: "var(--bg-card)", color: "var(--accent)" }}
-                        >
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                        </span>
-                      </div>
-                    </div>
-                  </motion.div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+            </ul>
+          </>
+        ) : (
+          <>
+            <SpaceHeading
+              count={scoped.length}
+              total={total}
+              noun="screenshot"
+              hint="Click to copy · double-click to edit · drag out to share"
+            />
+            <ul className="shot-sheet">
+              {visibleShots.map((p) => (
+                <ShotCard
+                  key={p.id}
+                  project={p}
+                  onOpen={() => props.onOpenProject(p.id)}
+                  onDelete={() => props.onDeleteProject(p.id)}
+                  onUpdate={props.onUpdateProject}
+                  onToast={props.onToast}
+                />
+              ))}
+            </ul>
+          </>
+        )}
       </main>
+
+      <AnimatePresence>
+        {settingsOpen && <SettingsSheet {...props} onClose={() => setSettingsOpen(false)} />}
+      </AnimatePresence>
     </div>
+  );
+}
+
+function SpaceHeading({
+  count,
+  total,
+  noun,
+  hint,
+}: {
+  count: number;
+  total: number;
+  noun: string;
+  hint?: string;
+}) {
+  return (
+    <div className="space-heading">
+      <span className="tnum">
+        {count === total
+          ? `${total} ${noun}${total === 1 ? "" : "s"}`
+          : `${count} of ${total} ${noun}s`}
+      </span>
+      {hint && <span className="space-hint">{hint}</span>}
+    </div>
+  );
+}
+
+function CaptureControls(props: DashboardProps & { space: Space }) {
+  const { status, busy, space, onQuickRecord, onQuickScreenshot, onTogglePause } = props;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  if (status.recording) {
+    return (
+      <div className="capture">
+        <button
+          type="button"
+          className="btn btn-ghost btn-icon pressable"
+          aria-label={status.paused ? "Resume recording" : "Pause recording"}
+          title={status.paused ? "Resume" : "Pause"}
+          onClick={onTogglePause}
+        >
+          {status.paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
+        </button>
+        <button
+          type="button"
+          className="btn btn-recording pressable"
+          disabled={busy}
+          onClick={onQuickRecord}
+        >
+          {busy ? <Spinner /> : <span className="stop-glyph" />}
+          <span>Stop</span>
+          <span className="mono tnum">{formatPillTimer(status.elapsed_ms)}</span>
+        </button>
+      </div>
+    );
+  }
+
+  const primaryIsRecord = space === "video";
+  return (
+    <div ref={wrapRef} className="capture">
+      <button
+        type="button"
+        className="btn btn-ghost btn-icon pressable"
+        disabled={busy}
+        aria-label={primaryIsRecord ? "Take a screenshot" : "Start recording"}
+        title={primaryIsRecord ? "Screenshot" : "Record"}
+        onClick={primaryIsRecord ? onQuickScreenshot : onQuickRecord}
+      >
+        {primaryIsRecord ? <Camera strokeWidth={1.75} /> : <Video strokeWidth={1.75} />}
+      </button>
+      <div className="capture-split">
+        <button
+          type="button"
+          className="btn btn-primary pressable capture-main"
+          disabled={busy}
+          onClick={primaryIsRecord ? onQuickRecord : onQuickScreenshot}
+        >
+          {busy ? (
+            <Spinner />
+          ) : primaryIsRecord ? (
+            <span className="rec-dot" />
+          ) : (
+            <Camera strokeWidth={1.9} />
+          )}
+          {primaryIsRecord ? "Record" : "Capture"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary pressable capture-more"
+          aria-label="Capture options"
+          aria-haspopup="dialog"
+          aria-expanded={menuOpen}
+          onClick={() => setMenuOpen((o) => !o)}
+        >
+          <ChevronDown strokeWidth={2} />
+        </button>
+      </div>
+      <AnimatePresence>
+        {menuOpen && (
+          <m.div
+            className="capture-menu"
+            role="dialog"
+            aria-label="Capture options"
+            initial={{ opacity: 0, y: -4, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -4, scale: 0.98, transition: { duration: 0.12 } }}
+            transition={{ type: "spring", stiffness: 560, damping: 40 }}
+          >
+            <CaptureMenu {...props} />
+          </m.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+const REPLAY_OPTIONS = [
+  { value: 30, label: "30s" },
+  { value: 60, label: "1m" },
+  { value: 120, label: "2m" },
+  { value: 180, label: "3m" },
+];
+
+function CaptureMenu(props: DashboardProps) {
+  const { source, windows, selectedWindow, micEnabled, webcamEnabled, autoZoom, status, busy } =
+    props;
+  const [seconds, setSeconds] = useState(60);
+  return (
+    <>
+      <div className="menu-group">
+        <span className="menu-label">Source</span>
+        <Segmented<CaptureSource>
+          label="Capture source"
+          full
+          value={source}
+          onChange={props.onSourceChange}
+          options={[
+            {
+              value: "screen",
+              label: (
+                <>
+                  <Monitor strokeWidth={1.75} />
+                  Screen
+                </>
+              ),
+            },
+            {
+              value: "window",
+              label: (
+                <>
+                  <AppWindow strokeWidth={1.75} />
+                  Window
+                </>
+              ),
+            },
+            {
+              value: "region",
+              label: (
+                <>
+                  <SquareDashed strokeWidth={1.75} />
+                  Region
+                </>
+              ),
+            },
+          ]}
+        />
+        {source === "window" && (
+          <>
+            <label className="sr-only" htmlFor="capture-window">
+              Window to capture
+            </label>
+            <select
+              id="capture-window"
+              className="select w-full"
+              value={selectedWindow || ""}
+              onChange={(e) => props.onSelectWindow(e.target.value || null)}
+            >
+              <option value="">Active window</option>
+              {windows.map((w) => (
+                <option key={w.address} value={w.address}>
+                  {w.class} — {w.title.slice(0, 48)}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
+      </div>
+      <div className="menu-group">
+        <MenuSwitch
+          icon={<Mic strokeWidth={1.75} />}
+          label="Microphone"
+          checked={micEnabled}
+          onChange={props.onToggleMic}
+        />
+        <MenuSwitch
+          icon={<Video strokeWidth={1.75} />}
+          label="Camera"
+          checked={webcamEnabled}
+          onChange={props.onToggleWebcam}
+        />
+        <MenuSwitch
+          icon={<Sparkles strokeWidth={1.75} />}
+          label="Auto-zoom on clicks"
+          checked={autoZoom}
+          onChange={props.onToggleAutoZoom}
+        />
+      </div>
+      <div className="menu-group">
+        <span className="menu-label">Replay buffer</span>
+        {status.replay_active ? (
+          <div className="menu-row">
+            <span className="menu-live">Buffering</span>
+            <span className="flex gap-1.5">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm pressable"
+                onClick={props.onStopReplay}
+              >
+                Stop
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm pressable"
+                onClick={props.onSaveReplay}
+              >
+                Save clip
+              </button>
+            </span>
+          </div>
+        ) : (
+          <div className="menu-row">
+            <Segmented
+              label="Buffer length"
+              size="sm"
+              value={seconds}
+              options={REPLAY_OPTIONS}
+              onChange={setSeconds}
+            />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm pressable"
+              disabled={busy || status.recording}
+              onClick={() => props.onStartReplay(seconds)}
+            >
+              Start
+            </button>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+function MenuSwitch({
+  icon,
+  label,
+  checked,
+  onChange,
+}: {
+  icon: ReactNode;
+  label: string;
+  checked: boolean;
+  onChange: () => void;
+}) {
+  return (
+    <div className="menu-row">
+      <span className="menu-row-label">
+        {icon}
+        {label}
+      </span>
+      <Switch checked={checked} onChange={onChange} label={label} />
+    </div>
+  );
+}
+
+function ReplayStrip({ onSave, onStop }: { onSave: () => void; onStop: () => void }) {
+  return (
+    <div className="replay-strip" role="status">
+      <span className="replay-dot" aria-hidden="true" />
+      <span className="flex-1">Replay buffer is recording the last few minutes.</span>
+      <button type="button" className="btn btn-ghost btn-sm pressable" onClick={onStop}>
+        Stop
+      </button>
+      <button type="button" className="btn btn-secondary btn-sm pressable" onClick={onSave}>
+        Save clip
+      </button>
+    </div>
+  );
+}
+
+function RecordingCard({
+  project,
+  onOpen,
+  onExport,
+  onDelete,
+}: {
+  project: VideoProject;
+  onOpen: () => void;
+  onExport: () => void;
+  onDelete: () => void;
+}) {
+  const [scrub, setScrub] = useState<number | null>(null);
+  const rafRef = useRef(0);
+  const nextRef = useRef<number | null>(null);
+  const sample = isSampleProject(project);
+
+  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
+
+  const onMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType !== "mouse") return;
+    const r = e.currentTarget.getBoundingClientRect();
+    nextRef.current = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0;
+      setScrub(nextRef.current);
+    });
+  };
+
+  const meta = [relativeTime(project.created_at)];
+  if (project.zooms.length)
+    meta.push(`${project.zooms.length} zoom${project.zooms.length === 1 ? "" : "s"}`);
+  if (sample) meta.unshift("Sample");
+
+  return (
+    <li className="rec-card">
+      <button
+        type="button"
+        className="rec-poster"
+        aria-label={`Open ${project.title || "recording"}`}
+        onClick={onOpen}
+        onPointerMove={onMove}
+        onPointerLeave={() => setScrub(null)}
+      >
+        <ProjectThumb project={project} scrub={scrub} />
+        <span className="poster-pill tnum">{formatDuration(project.duration_ms)}</span>
+        <span className="poster-pill is-right mono tnum">
+          {project.width}×{project.height}
+        </span>
+        <span
+          className="poster-scrub"
+          style={{ transform: `scaleX(${scrub ?? 0})`, opacity: scrub === null ? 0 : 1 }}
+          aria-hidden="true"
+        />
+      </button>
+      <div className="card-meta">
+        <button type="button" className="card-title" onClick={onOpen}>
+          {project.title || "Untitled"}
+        </button>
+        <span className="card-sub tnum">{meta.join(" · ")}</span>
+      </div>
+      <div className="card-actions">
+        <IconAction label="Open in editor" onClick={onOpen}>
+          <SquarePen strokeWidth={1.75} />
+        </IconAction>
+        <IconAction label="Export" onClick={onExport} disabled={sample}>
+          <Upload strokeWidth={1.75} />
+        </IconAction>
+        <IconAction label="Delete" danger onClick={onDelete}>
+          <Trash2 strokeWidth={1.75} />
+        </IconAction>
+      </div>
+    </li>
+  );
+}
+
+function ShotCard({
+  project,
+  onOpen,
+  onDelete,
+  onUpdate,
+  onToast,
+}: {
+  project: ScreenshotProject;
+  onOpen: () => void;
+  onDelete: () => void;
+  onUpdate: (p: ReaperProject) => void;
+  onToast: (text: string, opts?: { error?: boolean }) => void;
+}) {
+  const [busy, setBusy] = useState<"copy" | "ocr" | null>(null);
+  const [copied, setCopied] = useState(false);
+  const copiedTimer = useRef<number | null>(null);
+  const geo = shotGeometry(project);
+  const sample = isSampleProject(project);
+
+  useEffect(
+    () => () => {
+      if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
+    },
+    [],
+  );
+
+  const copy = async () => {
+    if (busy) return;
+    setBusy("copy");
+    try {
+      const res = await copyScreenshot(project);
+      if (!res.copied) throw new Error("Clipboard unavailable");
+      setCopied(true);
+      if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => setCopied(false), 1400);
+      onToast("Copied to clipboard");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Couldn’t copy", { error: true });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const ocr = async () => {
+    if (busy) return;
+    if (!project.image_path) {
+      onToast("Text recognition runs on captured screenshots", { error: true });
+      return;
+    }
+    setBusy("ocr");
+    try {
+      const res = await ocrImageRemote(project.image_path, true);
+      if (!res.text) {
+        onToast("No text found in this shot");
+        return;
+      }
+      if (res.text !== project.ocr_text) onUpdate({ ...project, ocr_text: res.text });
+      onToast(`Copied ${res.text.length.toLocaleString()} characters of text`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Text recognition failed", { error: true });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const filePath = shotFilePath(project);
+  const onDragStart = (e: DragEvent<HTMLButtonElement>) => {
+    if (!filePath) {
+      e.preventDefault();
+      return;
+    }
+    const fileUrl = `file://${filePath.split("/").map(encodeURIComponent).join("/")}`;
+    const name = filePath.split("/").pop() ?? "screenshot.png";
+    e.dataTransfer.effectAllowed = "copy";
+    e.dataTransfer.setData("text/uri-list", fileUrl);
+    e.dataTransfer.setData("text/plain", filePath);
+    const http = mediaUrl(filePath);
+    if (http)
+      e.dataTransfer.setData(
+        "DownloadURL",
+        `image/png:${name}:${new URL(http, window.location.href).href}`,
+      );
+  };
+
+  return (
+    <li className="shot-card">
+      <button
+        type="button"
+        className="shot-frame"
+        style={{ aspectRatio: `${geo.outW} / ${geo.outH}` }}
+        aria-label={`Copy ${project.title || "screenshot"} to the clipboard`}
+        title="Click to copy · double-click to edit"
+        draggable={Boolean(filePath)}
+        onDragStart={onDragStart}
+        onClick={() => void copy()}
+        onDoubleClick={onOpen}
+      >
+        <ProjectThumb project={project} />
+        <AnimatePresence>
+          {(copied || busy) && (
+            <m.span
+              className="shot-flash"
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, transition: { duration: 0.16 } }}
+              transition={{ type: "spring", stiffness: 600, damping: 40 }}
+            >
+              {busy ? <Spinner /> : <Copy strokeWidth={2} />}
+              {busy === "ocr" ? "Reading text" : busy ? "Copying" : "Copied"}
+            </m.span>
+          )}
+        </AnimatePresence>
+      </button>
+      <div className="card-meta">
+        <button type="button" className="card-title" onClick={onOpen}>
+          {project.title || "Untitled"}
+        </button>
+        <span className="card-sub tnum">
+          {sample ? "Sample · " : ""}
+          <span className="mono">
+            {project.width}×{project.height}
+          </span>
+          {" · "}
+          {relativeTime(project.created_at)}
+          {project.ocr_text ? " · text" : ""}
+        </span>
+      </div>
+      <div className="card-actions">
+        <IconAction label="Open in editor" onClick={onOpen}>
+          <SquarePen strokeWidth={1.75} />
+        </IconAction>
+        <IconAction label="Copy" onClick={() => void copy()}>
+          <Copy strokeWidth={1.75} />
+        </IconAction>
+        <IconAction label="Copy text (OCR)" onClick={() => void ocr()} disabled={sample}>
+          <ScanText strokeWidth={1.75} />
+        </IconAction>
+        <IconAction label="Delete" danger onClick={onDelete}>
+          <Trash2 strokeWidth={1.75} />
+        </IconAction>
+      </div>
+    </li>
+  );
+}
+
+function IconAction({
+  label,
+  onClick,
+  children,
+  danger,
+  disabled,
+}: {
+  label: string;
+  onClick: () => void;
+  children: ReactNode;
+  danger?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      className={`card-action pressable ${danger ? "is-danger" : ""}`}
+      aria-label={label}
+      title={label}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Empty({ title, body, actions }: { title: string; body: string; actions: ReactNode }) {
+  return (
+    <div className="lib-empty">
+      <BrandMark size={40} />
+      <p className="lib-empty-title">{title}</p>
+      <p className="lib-empty-body">{body}</p>
+      <div className="lib-empty-actions">{actions}</div>
+    </div>
+  );
+}
+
+function SettingsSheet({
+  theme,
+  accent,
+  capabilities,
+  onThemeChange,
+  onAccentChange,
+  onOpenSampleVideo,
+  onOpenSampleScreenshot,
+  onClose,
+}: DashboardProps & { onClose: () => void }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    panelRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      prev?.focus?.();
+    };
+  }, [onClose]);
+
+  const caps: [string, boolean][] = [
+    ["Screen capture", capabilities.has_grim && capabilities.has_slurp],
+    ["Recorder", capabilities.has_gsr],
+    ["Encoder", capabilities.has_ffmpeg],
+    ["Hardware encode (NVENC)", capabilities.has_nvenc],
+    ["AV1", capabilities.has_av1],
+    ["Clipboard", capabilities.has_wl_copy],
+  ];
+
+  return (
+    <>
+      <m.div
+        className="sheet-scrim"
+        role="presentation"
+        aria-hidden="true"
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        transition={{ duration: 0.18 }}
+        onClick={onClose}
+      />
+      <m.div
+        ref={panelRef}
+        className="sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        tabIndex={-1}
+        initial={{ x: 24, opacity: 0 }}
+        animate={{ x: 0, opacity: 1 }}
+        exit={{ x: 24, opacity: 0, transition: { duration: 0.16 } }}
+        transition={{ type: "spring", stiffness: 480, damping: 42 }}
+      >
+        <div className="sheet-head">
+          <span className="sheet-title">Settings</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon pressable"
+            aria-label="Close settings"
+            onClick={onClose}
+          >
+            <X strokeWidth={1.75} />
+          </button>
+        </div>
+        <div className="sheet-body scroll-y">
+          <SheetSection title="Appearance">
+            <div className="row">
+              <span>Theme</span>
+              <Segmented
+                label="Theme"
+                value={theme}
+                onChange={onThemeChange}
+                options={[
+                  {
+                    value: "dark",
+                    label: (
+                      <>
+                        <Moon strokeWidth={1.75} />
+                        Dark
+                      </>
+                    ),
+                  },
+                  {
+                    value: "light",
+                    label: (
+                      <>
+                        <Sun strokeWidth={1.75} />
+                        Light
+                      </>
+                    ),
+                  },
+                ]}
+              />
+            </div>
+            <div className="row">
+              <span>Accent</span>
+              <div className="flex items-center gap-2.5" role="radiogroup" aria-label="Accent">
+                {ACCENTS.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={accent === a.id}
+                    aria-label={a.label}
+                    title={a.label}
+                    className="dot-swatch"
+                    style={{ background: a.swatch }}
+                    onClick={() => onAccentChange(a.id)}
+                  />
+                ))}
+              </div>
+            </div>
+          </SheetSection>
+          <SheetSection
+            title="Engine"
+            aside={
+              <span className="row-value">
+                {capabilities.bridge_connected
+                  ? `${capabilities.monitors.length || 1} display${capabilities.monitors.length === 1 ? "" : "s"}`
+                  : "Not running"}
+              </span>
+            }
+          >
+            {capabilities.bridge_connected ? (
+              caps.map(([label, ok]) => (
+                <div key={label} className="row">
+                  <span>{label}</span>
+                  <span className="row-value" data-ok={ok ? "true" : "false"}>
+                    {ok ? "Available" : "Missing"}
+                  </span>
+                </div>
+              ))
+            ) : (
+              <p className="sheet-note">
+                Start it with <code className="mono">reaper bridge</code>, then reopen this window.
+              </p>
+            )}
+          </SheetSection>
+          <SheetSection title="Samples">
+            <div className="row">
+              <span>Try the editors</span>
+              <span className="flex gap-1.5">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm pressable"
+                  onClick={onOpenSampleVideo}
+                >
+                  Recording
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm pressable"
+                  onClick={onOpenSampleScreenshot}
+                >
+                  Screenshot
+                </button>
+              </span>
+            </div>
+          </SheetSection>
+          <SheetSection title="Shortcuts">
+            {(
+              [
+                ["Search", ["/"]],
+                ["Play / pause", ["Space"]],
+                ["Play at 2×", ["Hold Space"]],
+                ["Skip 5 seconds", ["←", "→"]],
+                ["Add zoom", ["Z"]],
+                ["Cut at playhead", ["S"]],
+                ["Set in / out", ["I", "O"]],
+                ["Undo", ["Ctrl", "Z"]],
+              ] as [string, string[]][]
+            ).map(([label, keys]) => (
+              <div key={label} className="row">
+                <span>{label}</span>
+                <span className="flex gap-1">
+                  {keys.map((k) => (
+                    <kbd key={k} className="kbd">
+                      {k}
+                    </kbd>
+                  ))}
+                </span>
+              </div>
+            ))}
+          </SheetSection>
+          <p className="sheet-foot mono tnum">Reaper {__APP_VERSION__}</p>
+        </div>
+      </m.div>
+    </>
+  );
+}
+
+function SheetSection({
+  title,
+  aside,
+  children,
+}: {
+  title: string;
+  aside?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="sheet-section" aria-label={title}>
+      <div className="sheet-section-head">
+        <h3>{title}</h3>
+        {aside}
+      </div>
+      {children}
+    </section>
   );
 }

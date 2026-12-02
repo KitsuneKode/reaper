@@ -1,0 +1,493 @@
+{
+  "version": 2,
+  "description": "Golden vectors shared by reaper-scene (Rust) and src/lib/spring.ts: zoom easing, overlap winner, cut skipping, cursor click scale and idle fade.",
+  "zooms": [
+    {
+      "id": "z-golden-1",
+      "start_ms": 1000,
+      "end_ms": 3000,
+      "target_x": 0.72,
+      "target_y": 0.34,
+      "scale": 1.8,
+      "easing": "smooth",
+      "auto": false
+    }
+  ],
+  "cuts": [
+    [1500, 2200],
+    [4000, 4600]
+  ],
+  "probes": [
+    {
+      "t_ms": 0,
+      "expected_scale": 1,
+      "expected_cx": 0.5,
+      "expected_cy": 0.5,
+      "skip_ms": 0
+    },
+    {
+      "t_ms": 1100,
+      "expected_scale": 1.3076499255038039,
+      "expected_cx": 0.6003951778408604,
+      "expected_cy": 0.426985325206647,
+      "skip_ms": 1100
+    },
+    {
+      "t_ms": 1200,
+      "expected_scale": 1.6140680690467093,
+      "expected_cx": 0.6791920602641104,
+      "expected_cy": 0.3696785016261016,
+      "skip_ms": 1200
+    },
+    {
+      "t_ms": 1350,
+      "expected_scale": 1.7723422345649513,
+      "expected_cx": 0.7142043032182355,
+      "expected_cy": 0.34421505220491966,
+      "skip_ms": 1350
+    },
+    {
+      "t_ms": 1600,
+      "expected_scale": 1.8,
+      "expected_cx": 0.72,
+      "expected_cy": 0.34,
+      "skip_ms": 2200
+    },
+    {
+      "t_ms": 2700,
+      "expected_scale": 1.7450734903554643,
+      "expected_cx": 0.7084008954660144,
+      "expected_cy": 0.34843571238835325,
+      "skip_ms": 2700
+    },
+    {
+      "t_ms": 2900,
+      "expected_scale": 1.3076499255038039,
+      "expected_cx": 0.6003951778408604,
+      "expected_cy": 0.426985325206647,
+      "skip_ms": 2900
+    },
+    {
+      "t_ms": 4200,
+      "expected_scale": 1,
+      "expected_cx": 0.5,
+      "expected_cy": 0.5,
+      "skip_ms": 4600
+    }
+  ],
+  "easing_curves": [
+    {
+      "easing": "quick",
+      "probes": [
+        {
+          "t_ms": 1000,
+          "expected_scale": 1,
+          "expected_cx": 0.5,
+          "expected_cy": 0.5
+        },
+        {
+          "t_ms": 1100,
+          "expected_scale": 1.443461028197062,
+          "expected_cx": 0.6373791267804724,
+          "expected_cy": 0.4000879077960201
+        },
+        {
+          "t_ms": 1200,
+          "expected_scale": 1.721485357728156,
+          "expected_cx": 0.703307180557269,
+          "expected_cy": 0.3521402323219862
+        },
+        {
+          "t_ms": 1350,
+          "expected_scale": 1.7948044860773789,
+          "expected_cx": 0.7189181015768387,
+          "expected_cy": 0.3407868352168446
+        },
+        {
+          "t_ms": 1520,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 1600,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 2480,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 2700,
+          "expected_scale": 1.786630611583138,
+          "expected_cx": 0.717209642497048,
+          "expected_cy": 0.34202935091123776
+        },
+        {
+          "t_ms": 2900,
+          "expected_scale": 1.443461028197062,
+          "expected_cx": 0.6373791267804724,
+          "expected_cy": 0.4000879077960201
+        },
+        {
+          "t_ms": 3000,
+          "expected_scale": 1,
+          "expected_cx": 0.5,
+          "expected_cy": 0.5
+        }
+      ]
+    },
+    {
+      "easing": "smooth",
+      "probes": [
+        {
+          "t_ms": 1000,
+          "expected_scale": 1,
+          "expected_cx": 0.5,
+          "expected_cy": 0.5
+        },
+        {
+          "t_ms": 1100,
+          "expected_scale": 1.3076499255038039,
+          "expected_cx": 0.6003951778408604,
+          "expected_cy": 0.426985325206647
+        },
+        {
+          "t_ms": 1200,
+          "expected_scale": 1.6140680690467093,
+          "expected_cx": 0.6791920602641104,
+          "expected_cy": 0.3696785016261016
+        },
+        {
+          "t_ms": 1350,
+          "expected_scale": 1.7723422345649513,
+          "expected_cx": 0.7142043032182355,
+          "expected_cy": 0.34421505220491966
+        },
+        {
+          "t_ms": 1520,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 1600,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 2480,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 2700,
+          "expected_scale": 1.7450734903554643,
+          "expected_cx": 0.7084008954660144,
+          "expected_cy": 0.34843571238835325
+        },
+        {
+          "t_ms": 2900,
+          "expected_scale": 1.3076499255038039,
+          "expected_cx": 0.6003951778408604,
+          "expected_cy": 0.426985325206647
+        },
+        {
+          "t_ms": 3000,
+          "expected_scale": 1,
+          "expected_cx": 0.5,
+          "expected_cy": 0.5
+        }
+      ]
+    },
+    {
+      "easing": "mellow",
+      "probes": [
+        {
+          "t_ms": 1000,
+          "expected_scale": 1,
+          "expected_cx": 0.5,
+          "expected_cy": 0.5
+        },
+        {
+          "t_ms": 1100,
+          "expected_scale": 1.1881107584384232,
+          "expected_cx": 0.5645135058977251,
+          "expected_cy": 0.4530810866198363
+        },
+        {
+          "t_ms": 1200,
+          "expected_scale": 1.4578815326684689,
+          "expected_cx": 0.6410997695014492,
+          "expected_cy": 0.3973819858171279
+        },
+        {
+          "t_ms": 1350,
+          "expected_scale": 1.7053457282884354,
+          "expected_cx": 0.6997815482269218,
+          "expected_cy": 0.35470432856223866
+        },
+        {
+          "t_ms": 1520,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 1600,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 2480,
+          "expected_scale": 1.8,
+          "expected_cx": 0.72,
+          "expected_cy": 0.34
+        },
+        {
+          "t_ms": 2700,
+          "expected_scale": 1.6459382392563933,
+          "expected_cx": 0.686510402685067,
+          "expected_cy": 0.3643560707744967
+        },
+        {
+          "t_ms": 2900,
+          "expected_scale": 1.1881107584384232,
+          "expected_cx": 0.5645135058977251,
+          "expected_cy": 0.4530810866198363
+        },
+        {
+          "t_ms": 3000,
+          "expected_scale": 1,
+          "expected_cx": 0.5,
+          "expected_cy": 0.5
+        }
+      ]
+    }
+  ],
+  "overlap": {
+    "zooms": [
+      {
+        "id": "z-wide",
+        "start_ms": 1000,
+        "end_ms": 4000,
+        "target_x": 0.3,
+        "target_y": 0.6,
+        "scale": 1.5,
+        "easing": "smooth",
+        "auto": false
+      },
+      {
+        "id": "z-tight",
+        "start_ms": 1900,
+        "end_ms": 3000,
+        "target_x": 0.8,
+        "target_y": 0.2,
+        "scale": 3,
+        "easing": "quick",
+        "auto": false
+      },
+      {
+        "id": "z-clamped",
+        "start_ms": 5000,
+        "end_ms": 6000,
+        "target_x": 1.4,
+        "target_y": -0.2,
+        "scale": 6,
+        "easing": "mellow",
+        "auto": false
+      }
+    ],
+    "probes": [
+      {
+        "t_ms": 1950,
+        "expected_scale": 1.662990535068611,
+        "expected_cx": 0.6388890823343478,
+        "expected_cy": 0.3611109176656523
+      },
+      {
+        "t_ms": 2000,
+        "expected_scale": 2.458816840835333,
+        "expected_cx": 0.7456772833827696,
+        "expected_cy": 0.25432271661723044
+      },
+      {
+        "t_ms": 2100,
+        "expected_scale": 2.9548665386205495,
+        "expected_cx": 0.795860558748039,
+        "expected_cy": 0.20413944125196115
+      },
+      {
+        "t_ms": 2400,
+        "expected_scale": 3.0000000000000004,
+        "expected_cx": 0.8,
+        "expected_cy": 0.2
+      },
+      {
+        "t_ms": 2900,
+        "expected_scale": 2.458816840835333,
+        "expected_cx": 0.7456772833827696,
+        "expected_cy": 0.25432271661723044
+      },
+      {
+        "t_ms": 3500,
+        "expected_scale": 1.4994221940213501,
+        "expected_cx": 0.3001900425896953,
+        "expected_cy": 0.5999049787051524
+      },
+      {
+        "t_ms": 5100,
+        "expected_scale": 2.074960842443513,
+        "expected_cx": 0.7632710277359025,
+        "expected_cy": 0.23672897226409745
+      },
+      {
+        "t_ms": 5500,
+        "expected_scale": 4,
+        "expected_cx": 1,
+        "expected_cy": 0
+      }
+    ]
+  },
+  "cursor": {
+    "samples": [
+      {
+        "t_ms": 0,
+        "x": 0.2,
+        "y": 0.2,
+        "clicked": false
+      },
+      {
+        "t_ms": 100,
+        "x": 0.25,
+        "y": 0.22,
+        "clicked": false
+      },
+      {
+        "t_ms": 500,
+        "x": 0.3,
+        "y": 0.3,
+        "clicked": true
+      },
+      {
+        "t_ms": 600,
+        "x": 0.3,
+        "y": 0.3,
+        "clicked": false
+      },
+      {
+        "t_ms": 700,
+        "x": 0.3,
+        "y": 0.3,
+        "clicked": true
+      },
+      {
+        "t_ms": 1000,
+        "x": 0.301,
+        "y": 0.3,
+        "clicked": false
+      },
+      {
+        "t_ms": 4000,
+        "x": 0.3,
+        "y": 0.3,
+        "clicked": false
+      },
+      {
+        "t_ms": 5000,
+        "x": 0.6,
+        "y": 0.6,
+        "clicked": false
+      }
+    ],
+    "probes": [
+      {
+        "t_ms": 0,
+        "expected_click_scale": 1,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 370,
+        "expected_click_scale": 1,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 435,
+        "expected_click_scale": 0.9,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 500,
+        "expected_click_scale": 0.8,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 565,
+        "expected_click_scale": 0.8500000000000001,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 630,
+        "expected_click_scale": 0.9,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 700,
+        "expected_click_scale": 0.8,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 830,
+        "expected_click_scale": 0.9,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 960,
+        "expected_click_scale": 1,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 2000,
+        "expected_click_scale": 1,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 3200,
+        "expected_click_scale": 1,
+        "expected_opacity": 1
+      },
+      {
+        "t_ms": 3425,
+        "expected_click_scale": 1,
+        "expected_opacity": 0.5
+      },
+      {
+        "t_ms": 3650,
+        "expected_click_scale": 1,
+        "expected_opacity": 0
+      },
+      {
+        "t_ms": 3700,
+        "expected_click_scale": 1,
+        "expected_opacity": 0
+      },
+      {
+        "t_ms": 4500,
+        "expected_click_scale": 1,
+        "expected_opacity": 0
+      },
+      {
+        "t_ms": 5000,
+        "expected_click_scale": 1,
+        "expected_opacity": 1
+      }
+    ]
+  }
+}

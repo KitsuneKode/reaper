@@ -1,0 +1,1459 @@
+use crate::provenance::{self, Source};
+use crate::sfx::{self, Sound};
+use crate::{quick_annotate, show_corner_screenshot_toast, show_shot_status, BridgeClient};
+use anyhow::{anyhow, bail, Context, Result};
+use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
+use gtk4::prelude::*;
+use gtk4::{
+    cairo, gdk, gio, glib, pango, Align, Application, ApplicationWindow, DrawingArea,
+    EventControllerKey, EventControllerMotion, Fixed, GestureDrag, Label, Overlay,
+};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use serde::Deserialize;
+use std::cell::{Cell, RefCell};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const NATIVE_CAPTURE_BUDGET: Duration = Duration::from_millis(1500);
+/// How long `grim` may take once the native path gave up. A stalled compositor blocks it
+/// too, and the capture worker is joined, so this is what keeps a freeze-shot bounded.
+const GRIM_BUDGET: Duration = Duration::from_secs(4);
+const CHILD_POLL: Duration = Duration::from_millis(20);
+
+const DRAG_THRESHOLD: f64 = 8.0;
+type Point = (f64, f64);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Rect {
+    fn between(a: Point, b: Point) -> Self {
+        Self {
+            left: a.0.min(b.0),
+            top: a.1.min(b.1),
+            right: a.0.max(b.0),
+            bottom: a.1.max(b.1),
+        }
+    }
+
+    fn width(self) -> f64 {
+        self.right - self.left
+    }
+
+    fn height(self) -> f64 {
+        self.bottom - self.top
+    }
+
+    fn within(self, bounds: Self) -> Option<Self> {
+        let clipped = Self {
+            left: self.left.max(bounds.left),
+            top: self.top.max(bounds.top),
+            right: self.right.min(bounds.right),
+            bottom: self.bottom.min(bounds.bottom),
+        };
+        (clipped.width() > 0.0 && clipped.height() > 0.0).then_some(clipped)
+    }
+
+    fn contains(self, (x, y): Point) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    fn pixel_crop(self, bounds: Self, (width, height): (i32, i32)) -> Option<[i32; 4]> {
+        let rect = self.within(bounds)?;
+        let sx = f64::from(width) / bounds.width();
+        let sy = f64::from(height) / bounds.height();
+        let left = ((rect.left - bounds.left) * sx).floor() as i32;
+        let top = ((rect.top - bounds.top) * sy).floor() as i32;
+        let right = (((rect.right - bounds.left) * sx).ceil() as i32).min(width);
+        let bottom = (((rect.bottom - bounds.top) * sy).ceil() as i32).min(height);
+        Some([left, top, right - left, bottom - top])
+    }
+}
+
+#[derive(Deserialize)]
+struct Workspace {
+    #[serde(default)]
+    id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Monitor {
+    id: i64,
+    name: String,
+    focused: bool,
+    x: i32,
+    y: i32,
+    active_workspace: Workspace,
+    special_workspace: Workspace,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Client {
+    monitor: i64,
+    workspace: Workspace,
+    at: [i32; 2],
+    size: [i32; 2],
+    mapped: bool,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    fullscreen: i32,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default = "unknown_focus", rename = "focusHistoryID")]
+    focus_history_id: i32,
+    class: String,
+    title: String,
+}
+
+fn unknown_focus() -> i32 {
+    -1
+}
+
+struct SnapWindow {
+    /// The visible part, clipped to the output.
+    rect: Rect,
+    /// The client's full bounds before clipping.
+    full: Rect,
+    fullscreen: bool,
+    title: String,
+}
+
+impl SnapWindow {
+    /// Which of the crop's corners `[top-left, top-right, bottom-right, bottom-left]` are the
+    /// window's own rounded corners: none for a fullscreen window, and never one the output
+    /// edge or a drag has cut through.
+    fn rounded_corners(&self, crop: Rect) -> [bool; 4] {
+        if self.fullscreen {
+            return [false; 4];
+        }
+        let same = |a: f64, b: f64| (a - b).abs() < 0.5;
+        let (l, t) = (
+            same(crop.left, self.full.left),
+            same(crop.top, self.full.top),
+        );
+        let (r, b) = (
+            same(crop.right, self.full.right),
+            same(crop.bottom, self.full.bottom),
+        );
+        [l && t, r && t, r && b, l && b]
+    }
+}
+
+fn visible_windows(monitor: &Monitor, bounds: Rect, mut clients: Vec<Client>) -> Vec<SnapWindow> {
+    let special = monitor.special_workspace.id;
+    clients.retain(|client| {
+        client.monitor == monitor.id
+            && client.mapped
+            && !client.hidden
+            && client.size[0] > 0
+            && client.size[1] > 0
+            && (client.pinned
+                || client.workspace.id == monitor.active_workspace.id
+                || (special != 0 && client.workspace.id == special))
+    });
+    let fullscreen = clients
+        .iter()
+        .any(|c| c.fullscreen != 0 && c.workspace.id == monitor.active_workspace.id);
+    if fullscreen {
+        clients.retain(|c| {
+            c.fullscreen != 0 || c.pinned || (special != 0 && c.workspace.id == special)
+        });
+    }
+    clients.sort_by_key(|client| {
+        (
+            !(special != 0 && client.workspace.id == special),
+            !client.pinned,
+            !client.floating,
+            u32::try_from(client.focus_history_id).unwrap_or(u32::MAX),
+        )
+    });
+    clients
+        .into_iter()
+        .filter_map(|client| {
+            let left = f64::from(client.at[0]) - f64::from(monitor.x);
+            let top = f64::from(client.at[1]) - f64::from(monitor.y);
+            let full = Rect {
+                left,
+                top,
+                right: left + f64::from(client.size[0]),
+                bottom: top + f64::from(client.size[1]),
+            };
+            let rect = full.within(bounds)?;
+            let title = if client.title.is_empty() {
+                client.class
+            } else {
+                client.title
+            };
+            Some(SnapWindow {
+                rect,
+                full,
+                fullscreen: client.fullscreen != 0,
+                title,
+            })
+        })
+        .collect()
+}
+
+fn hit_window(windows: &[SnapWindow], point: Point) -> Option<&SnapWindow> {
+    windows.iter().find(|window| window.rect.contains(point))
+}
+
+#[derive(Clone)]
+struct Pixels {
+    bytes: glib::Bytes,
+    width: i32,
+    height: i32,
+    rowstride: i32,
+    alpha: bool,
+}
+
+impl Pixels {
+    fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
+        let width = i32::try_from(width)?;
+        let height = i32::try_from(height)?;
+        Ok(Self {
+            bytes: glib::Bytes::from_owned(rgba),
+            width,
+            height,
+            rowstride: width.checked_mul(4).context("capture too wide")?,
+            alpha: true,
+        })
+    }
+
+    fn load(path: &Path) -> Result<Self> {
+        let pixbuf = Pixbuf::from_file(path).context("load frozen PNG")?;
+        Ok(Self {
+            bytes: pixbuf.read_pixel_bytes(),
+            width: pixbuf.width(),
+            height: pixbuf.height(),
+            rowstride: pixbuf.rowstride(),
+            alpha: pixbuf.has_alpha(),
+        })
+    }
+
+    fn pixbuf(&self) -> Pixbuf {
+        Pixbuf::from_bytes(
+            &self.bytes,
+            Colorspace::Rgb,
+            self.alpha,
+            8,
+            self.width,
+            self.height,
+            self.rowstride,
+        )
+    }
+}
+
+struct FrozenFrame {
+    bounds: Rect,
+    windows: Vec<SnapWindow>,
+    pixels: Pixels,
+    rounding: Rounding,
+}
+
+/// Hyprland's window corners in captured pixels: `decoration:rounding` scaled to the
+/// output, and `decoration:rounding_power` (2 = circle, 4 = squircle).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rounding {
+    px: f64,
+    power: f64,
+}
+
+struct TempCapture(PathBuf);
+
+impl TempCapture {
+    fn new() -> io::Result<Self> {
+        let dir = crate::bridge_client::runtime_dir()
+            .join(format!("freeze-{}", glib::uuid_string_random()));
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempCapture {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("frame.png"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn hypr_json<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
+    let bytes =
+        crate::hypr::json_bytes(command).with_context(|| format!("hyprctl {command} failed"))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse hyprctl {command}"))
+}
+
+fn hypr_option(name: &str, key: &str) -> Option<f64> {
+    let output = Command::new("hyprctl")
+        .args(["getoption", name, "-j"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()?
+        .get(key)?
+        .as_f64()
+}
+
+fn hypr_rounding_logical() -> Rounding {
+    Rounding {
+        px: hypr_option("decoration:rounding", "int")
+            .unwrap_or(0.0)
+            .clamp(0.0, 48.0),
+        power: hypr_option("decoration:rounding_power", "float")
+            .unwrap_or(2.0)
+            .clamp(1.0, 10.0),
+    }
+}
+
+/// Runs `command` to completion within `budget`. A child still running at the deadline is
+/// killed and reaped, so nothing that joins the caller can hang on it.
+fn status_within(command: &mut Command, budget: Duration) -> Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("timed out after {} ms", budget.as_millis());
+        }
+        std::thread::sleep(CHILD_POLL);
+    }
+}
+
+/// One output's pixels: straight from the compositor over `ext_image_copy_capture_v1`
+/// into shared memory, or through `grim` when the compositor doesn't offer it.
+fn capture_output(name: &str) -> Result<Pixels> {
+    match reaper_capture::shm_capture::capture_output_rgba_within(
+        name,
+        false,
+        NATIVE_CAPTURE_BUDGET,
+    ) {
+        Ok(frame) => Pixels::from_rgba(frame.width, frame.height, frame.pixels),
+        Err(native) => {
+            eprintln!("reaper-overlay: native capture unavailable ({native:#}); using grim");
+            let temp = TempCapture::new()?;
+            let path = temp.0.join("frame.png");
+            let status = status_within(
+                Command::new("grim")
+                    .args(["-o", name, "-l", "1"])
+                    .arg(&path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null()),
+                GRIM_BUDGET,
+            )
+            .context("run grim")?;
+            if !status.success() {
+                bail!("grim couldn't capture {name}");
+            }
+            Pixels::load(&path)
+        }
+    }
+}
+
+impl FrozenFrame {
+    fn capture(monitor: Monitor, logical_size: (i32, i32)) -> Result<Self> {
+        let (width, height) = logical_size;
+        let bounds = Rect::between((0.0, 0.0), (f64::from(width), f64::from(height)));
+        let name = monitor.name.clone();
+        let shot = std::thread::spawn(move || capture_output(&name));
+        let clients = hypr_json("clients");
+        let rounding = hypr_rounding_logical();
+        let pixels = shot
+            .join()
+            .map_err(|_| anyhow!("capture worker stopped"))??;
+        let scale = f64::from(pixels.width) / f64::from(width.max(1));
+        let windows = visible_windows(&monitor, bounds, clients?);
+        Ok(Self {
+            bounds,
+            windows,
+            pixels,
+            rounding: Rounding {
+                px: rounding.px * scale,
+                power: rounding.power,
+            },
+        })
+    }
+
+    fn crop(&self, rect: Rect) -> Option<[i32; 4]> {
+        rect.pixel_crop(self.bounds, (self.pixels.width, self.pixels.height))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Save, copy and show the corner thumbnail.
+    Screenshot,
+    /// Copy the words only; the pixels never reach disk history.
+    Ocr,
+    /// A private draft for Quick-Annotate; nothing is saved or copied until the user commits.
+    Annotate,
+    /// Copy to the clipboard with a shutter sound, nothing else.
+    Quick,
+}
+
+/// What the selector hands back: the pixel crop and which corners are a window's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pick {
+    crop: [i32; 4],
+    corners: [bool; 4],
+}
+
+#[derive(Default)]
+struct Selection {
+    point: Option<Point>,
+    drag: Option<Drag>,
+}
+
+struct Drag {
+    start: Point,
+    crossed_threshold: bool,
+}
+
+impl Selection {
+    fn update(&mut self, point: Point) {
+        self.point = Some(point);
+        if let Some(drag) = &mut self.drag {
+            let dx = point.0 - drag.start.0;
+            let dy = point.1 - drag.start.1;
+            drag.crossed_threshold |= dx.hypot(dy) >= DRAG_THRESHOLD;
+        }
+    }
+
+    fn preview<'a>(&self, frame: &'a FrozenFrame) -> Option<(Rect, Option<&'a SnapWindow>)> {
+        let mut point = self.point?;
+        if let Some(drag) = &self.drag {
+            if drag.crossed_threshold {
+                return Rect::between(drag.start, point)
+                    .within(frame.bounds)
+                    .map(|rect| (rect, None));
+            }
+            point = drag.start;
+        }
+        hit_window(&frame.windows, point).map(|window| (window.rect, Some(window)))
+    }
+
+    fn pick(&self, frame: &FrozenFrame) -> Option<Pick> {
+        let (rect, window) = self.preview(frame)?;
+        Some(Pick {
+            crop: frame.crop(rect)?,
+            corners: window.map_or([false; 4], |w| w.rounded_corners(rect)),
+        })
+    }
+}
+
+fn draw_selection(
+    cr: &cairo::Context,
+    background: &cairo::Pattern,
+    frame: &FrozenFrame,
+    selection: &Selection,
+) -> Result<()> {
+    cr.save()?;
+    cr.scale(
+        frame.bounds.width() / f64::from(frame.pixels.width),
+        frame.bounds.height() / f64::from(frame.pixels.height),
+    );
+    cr.set_source(background)?;
+    cr.paint()?;
+    cr.restore()?;
+
+    let preview = selection.preview(frame);
+    cr.save()?;
+    cr.rectangle(0.0, 0.0, frame.bounds.width(), frame.bounds.height());
+    if let Some((rect, _)) = preview {
+        cr.rectangle(rect.left, rect.top, rect.width(), rect.height());
+    }
+    cr.set_fill_rule(cairo::FillRule::EvenOdd);
+    cr.clip();
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.42);
+    cr.paint()?;
+    let dragging = selection
+        .drag
+        .as_ref()
+        .is_some_and(|drag| drag.crossed_threshold);
+    if dragging {
+        if let Some((x, y)) = selection.point {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
+            cr.set_line_width(1.0);
+            cr.set_dash(&[4.0, 5.0], 0.0);
+            cr.move_to(x, 0.0);
+            cr.line_to(x, frame.bounds.height());
+            cr.move_to(0.0, y);
+            cr.line_to(frame.bounds.width(), y);
+            cr.stroke()?;
+        }
+    }
+    cr.restore()?;
+
+    if let Some((rect, _)) = preview {
+        cr.set_source_rgb(0.98, 0.98, 1.0);
+        cr.set_line_width(2.0);
+        cr.rectangle(
+            rect.left + 1.0,
+            rect.top + 1.0,
+            (rect.width() - 2.0).max(0.0),
+            (rect.height() - 2.0).max(0.0),
+        );
+        cr.stroke()?;
+        if dragging {
+            for x in [rect.left, rect.right] {
+                for y in [rect.top, rect.bottom] {
+                    cr.rectangle(x - 3.0, y - 3.0, 6.0, 6.0);
+                }
+            }
+            cr.fill()?;
+        }
+    }
+    Ok(())
+}
+
+fn update_preview(
+    area: &DrawingArea,
+    badges: &Fixed,
+    badge: &Label,
+    frame: &FrozenFrame,
+    selection: &Selection,
+) {
+    area.queue_draw();
+    let Some((rect, title)) = selection.preview(frame) else {
+        badge.set_visible(false);
+        return;
+    };
+    let label = match title.map(|w| w.title.as_str()) {
+        Some(title) => {
+            let dimensions = format!("{:.0} × {:.0}", rect.width(), rect.height());
+            if title.is_empty() {
+                dimensions
+            } else {
+                let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some((end, _)) = title.char_indices().nth(40) {
+                    title.truncate(end);
+                    title.push('…');
+                }
+                format!("{title} · {dimensions}")
+            }
+        }
+        None => {
+            let Some([_, _, width, height]) = frame.crop(rect) else {
+                badge.set_visible(false);
+                return;
+            };
+            format!("{width} × {height}")
+        }
+    };
+    badge.set_text(&label);
+    badge.set_visible(true);
+    let (_, badge_width, _, _) = badge.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, badge_height, _, _) = badge.measure(gtk4::Orientation::Vertical, badge_width);
+    let width = f64::from(area.width());
+    let height = f64::from(area.height());
+    let left = rect.left * width / frame.bounds.width();
+    let top = rect.top * height / frame.bounds.height();
+    let x = (left + 8.0).min((width - f64::from(badge_width) - 8.0).max(0.0));
+    let above = top - f64::from(badge_height) - 8.0;
+    let y = if above >= 8.0 { above } else { top + 8.0 };
+    badges.move_(
+        badge,
+        x.round(),
+        y.min((height - f64::from(badge_height)).max(0.0)).round(),
+    );
+}
+
+fn show_selector(
+    app: &Application,
+    monitor: &gdk::Monitor,
+    frame: FrozenFrame,
+    complete: impl FnOnce(Option<Pick>) + 'static,
+) -> Result<()> {
+    let surface = cairo::RecordingSurface::create(cairo::Content::Color, None)?;
+    let cr = cairo::Context::new(&surface)?;
+    cr.set_source_pixbuf(&frame.pixels.pixbuf(), 0.0, 0.0);
+    let background = cr.source();
+    background.set_extend(cairo::Extend::Pad);
+    let one_to_one = (frame.bounds.width().round() as i32 - frame.pixels.width).abs() <= 1
+        && (frame.bounds.height().round() as i32 - frame.pixels.height).abs() <= 1;
+    background.set_filter(if one_to_one {
+        cairo::Filter::Nearest
+    } else {
+        cairo::Filter::Best
+    });
+
+    let win = ApplicationWindow::builder()
+        .application(app)
+        .title("Reaper screenshot selector")
+        .decorated(false)
+        .build();
+    win.add_css_class("reaper-window");
+    win.add_css_class("reaper-freeze-window");
+    crate::current_theme().apply_class(&win);
+    win.init_layer_shell();
+    win.set_monitor(Some(monitor));
+    win.set_layer(Layer::Overlay);
+    win.set_namespace(Some("reaper-freeze"));
+    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        win.set_anchor(edge, true);
+    }
+    win.set_exclusive_zone(-1);
+    win.set_keyboard_mode(KeyboardMode::Exclusive);
+
+    let area = DrawingArea::new();
+    area.set_focusable(true);
+    area.set_cursor_from_name(Some("crosshair"));
+    let badge = Label::builder()
+        .halign(Align::Start)
+        .valign(Align::Start)
+        .can_target(false)
+        .ellipsize(pango::EllipsizeMode::End)
+        .max_width_chars(52)
+        .visible(false)
+        .build();
+    badge.add_css_class("shot-selection-badge");
+
+    let layers = Overlay::new();
+    layers.set_child(Some(&area));
+    let badges = Fixed::new();
+    badges.set_can_target(false);
+    badges.put(&badge, 0.0, 0.0);
+    layers.add_overlay(&badges);
+    layers.set_clip_overlay(&badges, true);
+    win.set_child(Some(&layers));
+
+    let frame = Rc::new(frame);
+    let selection = Rc::new(RefCell::new(Selection::default()));
+    let update = {
+        let area = area.downgrade();
+        let badge = badge.downgrade();
+        let badges = badges.downgrade();
+        let frame = Rc::clone(&frame);
+        let selection = Rc::clone(&selection);
+        Rc::new(move || {
+            if let (Some(area), Some(badges), Some(badge)) =
+                (area.upgrade(), badges.upgrade(), badge.upgrade())
+            {
+                update_preview(&area, &badges, &badge, &frame, &selection.borrow());
+            }
+        })
+    };
+
+    {
+        let frame = Rc::clone(&frame);
+        let selection = Rc::clone(&selection);
+        area.set_draw_func(move |_, cr, width, height| {
+            cr.scale(
+                f64::from(width) / frame.bounds.width(),
+                f64::from(height) / frame.bounds.height(),
+            );
+            let _ = draw_selection(cr, &background, &frame, &selection.borrow());
+        });
+    }
+
+    let result = Rc::new(Cell::new(None));
+    let complete = RefCell::new(Some(complete));
+    {
+        let result = Rc::clone(&result);
+        win.connect_close_request(move |win| {
+            let complete = complete.take();
+            let crop = result.take();
+            win.set_visible(false);
+            if let Some(complete) = complete {
+                complete(crop);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    let to_logical = {
+        let area = area.downgrade();
+        let bounds = frame.bounds;
+        move |x, y| {
+            area.upgrade().map_or((x, y), |area| {
+                (
+                    x * bounds.width() / f64::from(area.width().max(1)),
+                    y * bounds.height() / f64::from(area.height().max(1)),
+                )
+            })
+        }
+    };
+    let motion = EventControllerMotion::new();
+    {
+        let state = Rc::clone(&selection);
+        let update = Rc::clone(&update);
+        let to_logical = to_logical.clone();
+        motion.connect_motion(move |_, x, y| {
+            if state.borrow().drag.is_none() {
+                state.borrow_mut().update(to_logical(x, y));
+                update();
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&selection);
+        let update = Rc::clone(&update);
+        motion.connect_leave(move |_| {
+            if state.borrow().drag.is_none() {
+                state.borrow_mut().point = None;
+                update();
+            }
+        });
+    }
+    area.add_controller(motion);
+
+    let drag = GestureDrag::new();
+    drag.set_button(gdk::BUTTON_PRIMARY);
+    {
+        let state = Rc::clone(&selection);
+        let update = Rc::clone(&update);
+        let to_logical = to_logical.clone();
+        drag.connect_drag_begin(move |_, x, y| {
+            let start = to_logical(x, y);
+            let mut selection = state.borrow_mut();
+            selection.point = Some(start);
+            selection.drag = Some(Drag {
+                start,
+                crossed_threshold: false,
+            });
+            drop(selection);
+            update();
+        });
+    }
+    let translate_offset = move |selection: &mut Selection, dx, dy| {
+        if let Some((x, y)) = selection.drag.as_ref().map(|drag| drag.start) {
+            let (dx, dy) = to_logical(dx, dy);
+            selection.update((x + dx, y + dy));
+        }
+    };
+    {
+        let state = Rc::clone(&selection);
+        let update = Rc::clone(&update);
+        let translate_offset = translate_offset.clone();
+        drag.connect_drag_update(move |_, dx, dy| {
+            translate_offset(&mut state.borrow_mut(), dx, dy);
+            update();
+        });
+    }
+    {
+        let win = win.downgrade();
+        let frame = Rc::clone(&frame);
+        let state = Rc::clone(&selection);
+        let update = Rc::clone(&update);
+        let result = Rc::clone(&result);
+        drag.connect_drag_end(move |gesture, dx, dy| {
+            let released = gesture.current_event().is_some_and(|event| {
+                matches!(
+                    event.event_type(),
+                    gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
+                )
+            });
+            if !released {
+                return;
+            }
+            let mut selection = state.borrow_mut();
+            translate_offset(&mut selection, dx, dy);
+            let pick = selection.pick(&frame);
+            selection.drag = None;
+            drop(selection);
+            if let (Some(pick), Some(win)) = (pick, win.upgrade()) {
+                result.set(Some(pick));
+                win.close();
+            } else {
+                update();
+            }
+        });
+    }
+    drag.connect_cancel(move |_, _| {
+        selection.borrow_mut().drag = None;
+        update();
+    });
+    area.add_controller(drag);
+
+    let keys = EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let win = win.downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            match key {
+                gdk::Key::space => result.set(frame.crop(frame.bounds).map(|crop| Pick {
+                    crop,
+                    corners: [false; 4],
+                })),
+                gdk::Key::Escape => result.set(None),
+                _ => return glib::Propagation::Proceed,
+            }
+            if let Some(win) = win.upgrade() {
+                win.close();
+            }
+            glib::Propagation::Stop
+        });
+    }
+    win.add_controller(keys);
+    RootExt::set_focus(&win, Some(&area));
+    win.present();
+    Ok(())
+}
+
+fn write_new_png(path: &Path, png: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(error) = file.write_all(png) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn save_picture(png: &[u8], stamp: &str) -> Result<PathBuf> {
+    let dir = crate::pins_tray::pictures_dir();
+    fs::create_dir_all(&dir)?;
+    for index in 1..1000 {
+        let name = if index == 1 {
+            format!("Reaper_{stamp}.png")
+        } else {
+            format!("Reaper_{stamp}-{index}.png")
+        };
+        let path = dir.join(name);
+        match write_new_png(&path, png) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result.map(|()| path).context("save picture"),
+        }
+    }
+    bail!("couldn't choose a screenshot filename")
+}
+
+fn copy_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
+    let mut child = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start wl-copy")?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("wl-copy has no input pipe"))
+        .and_then(|mut stdin| stdin.write_all(bytes).context("write wl-copy input"));
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        bail!("wl-copy failed");
+    }
+    Ok(())
+}
+
+/// Reads the words in `png` from a private temporary file that is gone when this returns.
+fn ocr_png(png: &[u8]) -> Result<&'static str> {
+    let temp = TempCapture::new()?;
+    let path = temp.0.join("frame.png");
+    write_new_png(&path, png)?;
+    let output = Command::new("tesseract")
+        .arg(&path)
+        .args(["stdout", "--psm", "3"])
+        .stdin(Stdio::null())
+        .output()
+        .context("start tesseract")?;
+    drop(temp);
+    if !output.status.success() {
+        bail!(
+            "tesseract failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8(output.stdout)?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok("No text detected");
+    }
+    copy_bytes("text/plain;charset=utf-8", text.as_bytes())?;
+    Ok("Text copied to clipboard")
+}
+
+enum ShotResult {
+    Screenshot {
+        source: Source,
+        status: &'static str,
+    },
+    Draft(PathBuf),
+    Copied,
+    Ocr(&'static str),
+}
+
+/// Traces the crop outline with Hyprland's own corner (`r` px, superellipse `power`) on
+/// the corners `[top-left, top-right, bottom-right, bottom-left]` flagged, square elsewhere.
+fn window_outline(cr: &cairo::Context, w: f64, h: f64, r: f64, power: f64, corners: [bool; 4]) {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let k = 2.0 / power.max(1.0);
+    let steps = 24;
+    let corner = |cx: f64, cy: f64, a0: f64, on: bool, sx: f64, sy: f64| {
+        if !on || r <= 0.0 {
+            cr.line_to(cx + sx * r, cy + sy * r);
+            return;
+        }
+        for i in 0..=steps {
+            let a = a0 + std::f64::consts::FRAC_PI_2 * f64::from(i) / f64::from(steps);
+            let (c, s) = (a.cos(), a.sin());
+            cr.line_to(
+                cx + r * c.signum() * c.abs().powf(k),
+                cy + r * s.signum() * s.abs().powf(k),
+            );
+        }
+    };
+    use std::f64::consts::{FRAC_PI_2, PI};
+    cr.new_sub_path();
+    corner(w - r, r, -FRAC_PI_2, corners[1], 1.0, -1.0);
+    corner(w - r, h - r, 0.0, corners[2], 1.0, 1.0);
+    corner(r, h - r, FRAC_PI_2, corners[3], -1.0, 1.0);
+    corner(r, r, PI, corners[0], -1.0, -1.0);
+    cr.close_path();
+}
+
+fn encode_crop_png(
+    pixbuf: &Pixbuf,
+    [x, y, width, height]: [i32; 4],
+    rounding: Rounding,
+    corners: [bool; 4],
+) -> Result<Vec<u8>> {
+    let sub = pixbuf.new_subpixbuf(x, y, width, height);
+    if rounding.px <= 0.5 || width <= 2 || height <= 2 || !corners.contains(&true) {
+        return sub
+            .save_to_bufferv("png", &[])
+            .context("encode selected PNG");
+    }
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
+        .context("create rounded crop surface")?;
+    {
+        let cr = cairo::Context::new(&surface).context("create rounded crop context")?;
+        cr.set_operator(cairo::Operator::Clear);
+        cr.paint().context("clear rounded crop surface")?;
+        cr.set_operator(cairo::Operator::Over);
+        window_outline(
+            &cr,
+            f64::from(width),
+            f64::from(height),
+            rounding.px,
+            rounding.power,
+            corners,
+        );
+        cr.clip();
+        cr.set_source_pixbuf(&sub, 0.0, 0.0);
+        cr.paint().context("paint rounded crop")?;
+    }
+    let mut png = Vec::new();
+    surface
+        .write_to_png(&mut png)
+        .context("encode rounded PNG")?;
+    Ok(png)
+}
+
+fn png_size(png: &[u8]) -> Option<(i32, i32)> {
+    let w = i32::try_from(u32::from_be_bytes(png.get(16..20)?.try_into().ok()?)).ok()?;
+    let h = i32::try_from(u32::from_be_bytes(png.get(20..24)?.try_into().ok()?)).ok()?;
+    Some((w, h))
+}
+
+/// Saves a finished screenshot everywhere it belongs — Reaper's media folder, a
+/// `~/Pictures/Screenshots` twin, the sidecar linking them, the Studio project — and copies
+/// it when `copy` is set. Returns its provenance and a status line.
+pub(crate) fn store_screenshot(
+    bridge: &mut BridgeClient,
+    png: &[u8],
+    copy: bool,
+) -> Result<(Source, &'static str)> {
+    let (width, height) = png_size(png).context("not a PNG")?;
+    let now = glib::DateTime::now_local()?;
+    let stamp = now.format("%Y%m%d_%H%M%S")?;
+    let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
+    let media = crate::pins_tray::media_dir();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&media)?;
+    let path = media.canonicalize()?.join(format!("{id}.png"));
+    let path_str = path
+        .to_str()
+        .context("screenshot path isn't UTF-8")?
+        .to_owned();
+    write_new_png(&path, png).context("save screenshot media")?;
+    let picture = match save_picture(png, &stamp) {
+        Ok(picture) => picture,
+        Err(error) => {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+    };
+    let links = provenance::Links {
+        picture: Some(picture.clone()),
+        project_id: Some(id.clone()),
+    };
+    if let Err(error) = provenance::write_links(&path, &links) {
+        eprintln!("reaper-overlay: couldn't link the screenshot twin: {error}");
+    }
+
+    let copied = copy
+        && copy_bytes("image/png", png)
+            .map_err(|error| eprintln!("reaper-overlay: clipboard error: {error}"))
+            .is_ok();
+    let title = format!("Capture {}", now.format("%H:%M")?);
+    let created_at = now.to_utc()?.format_iso8601()?;
+    let project = provenance::screenshot_project(
+        &id,
+        &title,
+        created_at.as_str(),
+        &path_str,
+        (width, height),
+    );
+    let registered = bridge.register_screenshot(&project).or_else(|_| {
+        let status = crate::reaper_command()
+            .arg("bridge")
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err("couldn't start the bridge".into());
+        }
+        bridge.register_screenshot(&project)
+    });
+    let status = match (copied, &registered) {
+        (true, Ok(())) => "Copied to clipboard",
+        (false, Ok(())) => "Screenshot saved",
+        (true, Err(_)) => "Copied · unavailable in Studio",
+        (false, Err(_)) => "Saved to Pictures",
+    };
+    if let Err(error) = registered {
+        eprintln!("reaper-overlay: project registration failed: {error}");
+    }
+    let source = Source {
+        path: path.clone(),
+        media: Some(path),
+        picture: Some(picture),
+        project_id: Some(id),
+        draft: false,
+    };
+    Ok((source, status))
+}
+
+fn draft_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{nanos}", std::process::id())
+}
+
+fn finish_capture(
+    mut bridge: BridgeClient,
+    mode: Mode,
+    pixels: Pixels,
+    pick: Pick,
+    rounding: Rounding,
+) -> Result<ShotResult> {
+    let png = encode_crop_png(&pixels.pixbuf(), pick.crop, rounding, pick.corners)?;
+    drop(pixels);
+    match mode {
+        Mode::Quick => {
+            copy_bytes("image/png", &png)?;
+            Ok(ShotResult::Copied)
+        }
+        Mode::Ocr => ocr_png(&png).map(ShotResult::Ocr),
+        Mode::Annotate => {
+            let dir = crate::bridge_client::runtime_dir();
+            let draft = provenance::write_draft(&dir, &draft_id(), &png)
+                .context("write the private annotate draft")?;
+            Ok(ShotResult::Draft(draft))
+        }
+        Mode::Screenshot => store_screenshot(&mut bridge, &png, true)
+            .map(|(source, status)| ShotResult::Screenshot { source, status }),
+    }
+}
+
+async fn capture_focused_output() -> Result<(gdk::Monitor, FrozenFrame)> {
+    let monitor: Monitor = gio::spawn_blocking(|| {
+        hypr_json::<Vec<Monitor>>("monitors")?
+            .into_iter()
+            .find(|monitor| monitor.focused)
+            .context("Hyprland has no focused monitor")
+    })
+    .await
+    .map_err(|_| anyhow!("monitor query worker stopped"))??;
+    let display = gdk::Display::default().context("no display")?;
+    let monitors = display.monitors();
+    let output = (0..monitors.n_items())
+        .filter_map(|index| monitors.item(index)?.downcast::<gdk::Monitor>().ok())
+        .find(|output| output.connector().as_deref() == Some(&monitor.name))
+        .with_context(|| format!("focused output {} isn't available in GTK", monitor.name))?;
+    let geometry = output.geometry();
+    if geometry.width() <= 0 || geometry.height() <= 0 {
+        bail!("focused output has no logical size");
+    }
+    let frame = gio::spawn_blocking(move || {
+        FrozenFrame::capture(monitor, (geometry.width(), geometry.height()))
+    })
+    .await
+    .map_err(|_| anyhow!("screenshot worker stopped"))??;
+    Ok((output, frame))
+}
+
+pub fn open(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    pending: &Rc<Cell<bool>>,
+    mode: Mode,
+) {
+    if pending.replace(true) {
+        return;
+    }
+    let app = app.clone();
+    let client = Rc::clone(client);
+    let pending = Rc::clone(pending);
+    glib::spawn_future_local(async move {
+        let result = async {
+            if !gtk4_layer_shell::is_supported() {
+                bail!("layer shell isn't available");
+            }
+            let (output, frame) = capture_focused_output().await?;
+            let pixels = frame.pixels.clone();
+            let window_rounding = frame.rounding;
+            let shot_app = app.clone();
+            let done = Rc::clone(&pending);
+            show_selector(&app, &output, frame, move |selection| {
+                let Some(pick) = selection else {
+                    done.set(false);
+                    return;
+                };
+                if mode != Mode::Ocr {
+                    sfx::play(Sound::Shutter);
+                }
+                let rounding = if pick.corners.contains(&true) {
+                    window_rounding
+                } else {
+                    Rounding {
+                        px: 0.0,
+                        power: 2.0,
+                    }
+                };
+                let bridge = client.borrow().clone();
+                glib::spawn_future_local(async move {
+                    let busy = crate::BusyGuard::new();
+                    let result = gio::spawn_blocking(move || {
+                        finish_capture(bridge, mode, pixels, pick, rounding)
+                    })
+                    .await
+                    .map_err(|_| anyhow!("screenshot worker stopped"))
+                    .and_then(|result| result);
+                    drop(busy);
+                    done.set(false);
+                    deliver(&shot_app, &client, mode, result);
+                });
+            })
+        }
+        .await;
+        if let Err(error) = result {
+            pending.set(false);
+            report_error(&app, mode, &error);
+        }
+    });
+}
+
+fn deliver(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    mode: Mode,
+    result: Result<ShotResult>,
+) {
+    match result {
+        Ok(ShotResult::Screenshot { source, status }) => {
+            show_corner_screenshot_toast(app, client, source, status);
+        }
+        Ok(ShotResult::Draft(path)) => quick_annotate::open(app, client, Source::draft(path)),
+        Ok(ShotResult::Copied) => {}
+        Ok(ShotResult::Ocr(status)) => show_shot_status(app, status),
+        Err(error) => report_error(app, mode, &error),
+    }
+}
+
+/// Every output stitched at their layout positions, at the sharpest output's scale.
+fn capture_all_png() -> Result<Vec<u8>> {
+    let monitors: Vec<crate::hypr::MonitorInfo> =
+        crate::hypr::json("monitors").context("list Hyprland monitors")?;
+    if monitors.is_empty() {
+        bail!("no monitors to capture");
+    }
+    let rects: Vec<(i32, i32, i32, i32)> = monitors.iter().map(|m| m.logical_rect()).collect();
+    let x0 = rects.iter().map(|r| r.0).min().unwrap_or(0);
+    let y0 = rects.iter().map(|r| r.1).min().unwrap_or(0);
+    let x1 = rects.iter().map(|r| r.0 + r.2).max().unwrap_or(1);
+    let y1 = rects.iter().map(|r| r.1 + r.3).max().unwrap_or(1);
+    let scale = monitors
+        .iter()
+        .map(|m| m.scale)
+        .fold(1.0_f64, f64::max)
+        .clamp(1.0, 4.0);
+    let width = (f64::from(x1 - x0) * scale).ceil() as i32;
+    let height = (f64::from(y1 - y0) * scale).ceil() as i32;
+    let workers: Vec<_> = monitors
+        .iter()
+        .map(|m| {
+            let name = m.name.clone();
+            std::thread::spawn(move || capture_output(&name))
+        })
+        .collect();
+    let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height)
+        .context("create the stitched canvas")?;
+    {
+        let cr = cairo::Context::new(&surface)?;
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        cr.paint()?;
+        for (worker, rect) in workers.into_iter().zip(&rects) {
+            let pixels = worker
+                .join()
+                .map_err(|_| anyhow!("capture worker stopped"))??;
+            let pb = pixels.pixbuf();
+            cr.save()?;
+            cr.translate(
+                f64::from(rect.0 - x0) * scale,
+                f64::from(rect.1 - y0) * scale,
+            );
+            cr.scale(
+                f64::from(rect.2) * scale / f64::from(pb.width().max(1)),
+                f64::from(rect.3) * scale / f64::from(pb.height().max(1)),
+            );
+            cr.set_source_pixbuf(&pb, 0.0, 0.0);
+            cr.source().set_filter(cairo::Filter::Best);
+            cr.paint()?;
+            cr.restore()?;
+        }
+    }
+    surface.flush();
+    let mut png = Vec::new();
+    surface.write_to_png(&mut png)?;
+    Ok(png)
+}
+
+/// `--shot-all`: every monitor in one image, saved, copied and shown as a thumbnail.
+pub fn open_all(app: &Application, client: &Rc<RefCell<BridgeClient>>, pending: &Rc<Cell<bool>>) {
+    if pending.replace(true) {
+        return;
+    }
+    let app = app.clone();
+    let client = Rc::clone(client);
+    let pending = Rc::clone(pending);
+    let mut bridge = client.borrow().clone();
+    glib::spawn_future_local(async move {
+        let busy = crate::BusyGuard::new();
+        let result = gio::spawn_blocking(move || {
+            let png = capture_all_png()?;
+            store_screenshot(&mut bridge, &png, true)
+        })
+        .await
+        .map_err(|_| anyhow!("screenshot worker stopped"))
+        .and_then(|r| r);
+        drop(busy);
+        pending.set(false);
+        if result.is_ok() {
+            sfx::play(Sound::Shutter);
+        }
+        let result = result.map(|(source, status)| ShotResult::Screenshot { source, status });
+        deliver(&app, &client, Mode::Screenshot, result);
+    });
+}
+
+fn report_error(app: &Application, mode: Mode, error: &anyhow::Error) {
+    eprintln!("reaper-overlay: {error:#}");
+    let message = match mode {
+        Mode::Ocr => "Couldn't copy text from screenshot",
+        Mode::Annotate => "Couldn't open the annotator",
+        Mode::Quick | Mode::Screenshot => "Couldn't take screenshot",
+    };
+    show_shot_status(app, message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stalled_helper_is_killed_at_its_deadline() -> Result<()> {
+        let started = Instant::now();
+        let stalled = status_within(
+            Command::new("sleep").arg("30").stdin(Stdio::null()),
+            Duration::from_millis(150),
+        );
+        assert!(stalled.is_err(), "a helper past its budget is an error");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "and is not waited for"
+        );
+        let done = status_within(Command::new("true").stdin(Stdio::null()), GRIM_BUDGET)?;
+        assert!(done.success());
+        let failed = status_within(Command::new("false").stdin(Stdio::null()), GRIM_BUDGET)?;
+        assert!(!failed.success());
+        Ok(())
+    }
+    fn full(width: f64, height: f64) -> Rect {
+        Rect::between((0.0, 0.0), (width, height))
+    }
+
+    #[test]
+    fn pixel_crop_at_native_scale() {
+        let bounds = full(2560.0, 1440.0);
+        let size = (2560, 1440);
+        assert_eq!(bounds.pixel_crop(bounds, size), Some([0, 0, 2560, 1440]));
+        let selection = Rect::between((945.0, 637.0), (103.0, 123.0));
+        assert_eq!(
+            selection.pixel_crop(bounds, size),
+            Some([103, 123, 842, 514])
+        );
+    }
+
+    #[test]
+    fn pixel_crop_at_fractional_scale() {
+        let bounds = full(1920.0, 1080.0);
+        let size = (2560, 1440);
+        assert_eq!(bounds.pixel_crop(bounds, size), Some([0, 0, 2560, 1440]));
+        let selection = Rect::between((101.0, 201.0), (733.0, 587.0));
+        assert_eq!(
+            selection.pixel_crop(bounds, size),
+            Some([134, 268, 844, 515])
+        );
+        let clipped = Rect::between((1900.0, -4.0), (2000.0, 5.0));
+        assert_eq!(clipped.pixel_crop(bounds, size), Some([2533, 0, 27, 7]));
+        let line = Rect::between((400.0, 300.0), (400.0, 500.0));
+        assert_eq!(line.pixel_crop(bounds, size), None);
+    }
+
+    #[test]
+    fn hit_testing_uses_frontmost_visible_window_and_half_open_edges() {
+        let window = |a, b, title: &str| SnapWindow {
+            rect: Rect::between(a, b),
+            full: Rect::between(a, b),
+            fullscreen: false,
+            title: title.into(),
+        };
+        let windows = [
+            window((30.0, 30.0), (150.0, 100.0), "front"),
+            window((10.0, 10.0), (200.0, 200.0), "back"),
+        ];
+        let hit = |point| hit_window(&windows, point).map(|w| w.title.as_str());
+        assert_eq!(hit((30.0, 30.0)), Some("front"));
+        assert_eq!(hit((150.0, 100.0)), Some("back"));
+        assert_eq!(hit((200.0, 100.0)), None);
+    }
+
+    #[test]
+    fn rounded_window_crop_masks_corners_to_transparent() -> Result<()> {
+        let mut pixels = vec![240u8; 64 * 64 * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let pb = Pixbuf::from_bytes(
+            &glib::Bytes::from(&pixels),
+            Colorspace::Rgb,
+            true,
+            8,
+            64,
+            64,
+            64 * 4,
+        );
+        let round = Rounding {
+            px: 16.0,
+            power: 2.0,
+        };
+        let png = encode_crop_png(&pb, [0, 0, 64, 64], round, [true; 4])?;
+        let mut cursor = std::io::Cursor::new(png);
+        let mut surface = cairo::ImageSurface::create_from_png(&mut cursor)?;
+        let stride = surface.stride() as usize;
+        let data = surface.data()?;
+        assert_eq!(data[3], 0, "top-left corner must be transparent");
+        let mid = 32 * stride + 32 * 4;
+        assert_eq!(data[mid + 3], 255, "center pixel must remain opaque");
+        Ok(())
+    }
+
+    fn corner_alphas(png: Vec<u8>) -> Result<[u8; 4]> {
+        let mut surface = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(png))?;
+        let (w, h) = (surface.width() as usize, surface.height() as usize);
+        let stride = surface.stride() as usize;
+        let data = surface.data()?;
+        let a = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+        Ok([a(0, 0), a(w - 1, 0), a(w - 1, h - 1), a(0, h - 1)])
+    }
+
+    #[test]
+    fn only_real_unclipped_window_corners_are_rounded() -> Result<()> {
+        let mut pixels = vec![200u8; 64 * 48 * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let pb = Pixbuf::from_bytes(
+            &glib::Bytes::from(&pixels),
+            Colorspace::Rgb,
+            true,
+            8,
+            64,
+            48,
+            64 * 4,
+        );
+        let round = Rounding {
+            px: 12.0,
+            power: 4.0,
+        };
+        let full = Rect::between((100.0, -40.0), (300.0, 200.0));
+        let win = SnapWindow {
+            rect: full
+                .within(Rect::between((0.0, 0.0), (250.0, 400.0)))
+                .context("visible")?,
+            full,
+            fullscreen: false,
+            title: "clipped".into(),
+        };
+        let corners = win.rounded_corners(win.rect);
+        assert_eq!(
+            corners,
+            [false, false, false, true],
+            "top edge and right edge are cut by the output; only bottom-left is the window's"
+        );
+        let png = encode_crop_png(&pb, [0, 0, 64, 48], round, corners)?;
+        assert_eq!(corner_alphas(png)?, [255, 255, 255, 0]);
+
+        let fullscreen = SnapWindow {
+            fullscreen: true,
+            rect: full,
+            ..win
+        };
+        assert_eq!(fullscreen.rounded_corners(full), [false; 4]);
+        let png = encode_crop_png(&pb, [0, 0, 64, 48], round, [false; 4])?;
+        assert_eq!(corner_alphas(png)?, [255; 4], "square crops stay square");
+        Ok(())
+    }
+
+    #[test]
+    fn png_size_reads_the_ihdr() -> Result<()> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 37, 21)?;
+        let mut png = Vec::new();
+        surface.write_to_png(&mut png)?;
+        assert_eq!(png_size(&png), Some((37, 21)));
+        assert_eq!(png_size(b"nope"), None);
+        Ok(())
+    }
+}

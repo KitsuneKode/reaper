@@ -15,7 +15,13 @@ pub struct Rect {
 
 impl Rect {
     pub fn to_slurp_geometry(self) -> String {
-        format!("{},{} {}x{}", self.x, self.y, self.width.max(1), self.height.max(1))
+        format!(
+            "{},{} {}x{}",
+            self.x,
+            self.y,
+            self.width.max(1),
+            self.height.max(1)
+        )
     }
 
     pub fn contains(self, px: f64, py: f64) -> bool {
@@ -91,7 +97,10 @@ impl HyprClient {
 pub fn hypr_request_socket() -> Option<PathBuf> {
     let rt = std::env::var("XDG_RUNTIME_DIR").ok()?;
     if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
-        let p = PathBuf::from(&rt).join("hypr").join(sig).join(".socket.sock");
+        let p = PathBuf::from(&rt)
+            .join("hypr")
+            .join(sig)
+            .join(".socket.sock");
         if p.exists() {
             return Some(p);
         }
@@ -165,7 +174,9 @@ pub fn list_clients() -> Vec<HyprClient> {
 pub fn list_visible_windows() -> Vec<HyprClient> {
     list_clients()
         .into_iter()
-        .filter(|c| c.mapped && !c.hidden && c.size[0] > 40 && c.size[1] > 40 && !c.class.is_empty())
+        .filter(|c| {
+            c.mapped && !c.hidden && c.size[0] > 40 && c.size[1] > 40 && !c.class.is_empty()
+        })
         .collect()
 }
 
@@ -181,7 +192,10 @@ pub fn active_window() -> Option<HyprClient> {
             }
         }
     }
-    let Ok(out) = Command::new("hyprctl").args(["activewindow", "-j"]).output() else {
+    let Ok(out) = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+    else {
         return None;
     };
     if !out.status.success() {
@@ -234,7 +248,15 @@ mod tests {
             focused: true,
         };
         let r = edp.logical_rect();
-        assert_eq!(r, Rect { x: 0, y: 0, width: 1920, height: 1200 });
+        assert_eq!(
+            r,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1200
+            }
+        );
 
         let portrait = HyprMonitor {
             name: "DP-2".into(),
@@ -248,6 +270,14 @@ mod tests {
             focused: false,
         };
         let pr = portrait.logical_rect();
-        assert_eq!(pr, Rect { x: 1920, y: 0, width: 1440, height: 2560 });
+        assert_eq!(
+            pr,
+            Rect {
+                x: 1920,
+                y: 0,
+                width: 1440,
+                height: 2560
+            }
+        );
     }
 }

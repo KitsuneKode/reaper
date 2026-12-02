@@ -8,49 +8,51 @@ import type {
   ReaperProject,
   RecordingStatus,
   ScreenshotProject,
+  TelemetrySidecar,
   VideoProject,
 } from "./types";
 
 function bridgeBase(): string {
-  if (typeof window !== "undefined" && window.location.protocol.startsWith("http") && window.location.port !== "1420") {
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol.startsWith("http") &&
+    window.location.port !== "1420"
+  ) {
     return window.location.origin;
   }
   return "http://127.0.0.1:1421";
 }
 
-function hasTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
+let devBridgeToken = "";
 
 export function getBridgeToken(): string {
   if (typeof window !== "undefined") {
-    const fromUrl = new URLSearchParams(window.location.search).get("token");
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get("token");
     if (fromUrl) {
+      devBridgeToken = fromUrl;
+      params.delete("token");
+      const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
       try {
-        window.sessionStorage.setItem("reaper_bridge_token", fromUrl);
+        window.history.replaceState(null, "", clean);
       } catch {
-        // ignore storage restrictions
+        // ignore history restrictions
       }
-      return fromUrl;
-    }
-    try {
-      const cached = window.sessionStorage.getItem("reaper_bridge_token");
-      if (cached) return cached;
-    } catch {
-      // ignore
+      return devBridgeToken;
     }
   }
-  const envTok = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_REAPER_TOKEN;
-  return envTok || "";
+  return devBridgeToken;
 }
 
 export function mediaUrl(absPath?: string | null): string | null {
   if (!absPath) return null;
-  if (absPath.startsWith("http://") || absPath.startsWith("https://") || absPath.startsWith("blob:") || absPath.startsWith("data:")) {
+  if (
+    absPath.startsWith("http://") ||
+    absPath.startsWith("https://") ||
+    absPath.startsWith("blob:") ||
+    absPath.startsWith("data:")
+  ) {
     return absPath;
-  }
-  if (hasTauri()) {
-    return `asset://localhost/${encodeURIComponent(absPath)}`;
   }
   const base = absPath.split("/").pop();
   if (!base) return null;
@@ -59,32 +61,43 @@ export function mediaUrl(absPath?: string | null): string | null {
   return `${bridgeBase()}/api/media/${encodeURIComponent(base)}${q}`;
 }
 
-async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<T>(cmd, args);
+export class BridgeHttpError extends Error {
+  status: number;
+  currentRevision?: number;
+
+  constructor(message: string, status: number, currentRevision?: number) {
+    super(message);
+    this.name = "BridgeHttpError";
+    this.status = status;
+    this.currentRevision = currentRevision;
+  }
 }
 
 async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
   const tok = getBridgeToken();
+  const extraHeaders = init?.headers as Record<string, string> | undefined;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    ...(tok ? { "X-Reaper-Token": tok } : {}),
-    ...((init?.headers as Record<string, string>) || {}),
+    ...(tok ? { "X-Reaper-Token": tok } : undefined),
+    ...extraHeaders,
   };
   const res = await fetch(`${bridgeBase()}${path}`, {
+    credentials: "include",
     ...init,
     headers,
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(err.error || res.statusText);
+    const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
+      error?: string;
+      current_revision?: number;
+    };
+    throw new BridgeHttpError(err.error || res.statusText, res.status, err.current_revision);
   }
   return res.json() as Promise<T>;
 }
 
 export async function fetchCapabilities(): Promise<CaptureCapabilities> {
   try {
-    if (hasTauri()) return await tauriInvoke<CaptureCapabilities>("get_capabilities");
     return await httpJson<CaptureCapabilities>("/api/capabilities");
   } catch {
     return {
@@ -103,7 +116,6 @@ export async function fetchCapabilities(): Promise<CaptureCapabilities> {
 
 export async function fetchWindows(): Promise<HyprWindow[]> {
   try {
-    if (hasTauri()) return await tauriInvoke<HyprWindow[]>("list_windows_cmd");
     return await httpJson<HyprWindow[]>("/api/windows");
   } catch {
     return [];
@@ -123,10 +135,35 @@ export async function fetchCameras(): Promise<CameraInventory> {
   }
 }
 
-export async function analyzeVideoRemote(
+export async function fetchProjectPeaks(projectId: string): Promise<number[] | null> {
+  try {
+    return await httpJson<number[] | null>(`/api/projects/${encodeURIComponent(projectId)}/peaks`);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchProjectTelemetry(projectId: string): Promise<TelemetrySidecar | null> {
+  try {
+    return await httpJson<TelemetrySidecar | null>(
+      `/api/projects/${encodeURIComponent(projectId)}/telemetry`,
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function renderAudioMixRemote(
   projectId: string,
-  apply = true
-): Promise<AnalysisReport> {
+  config: import("./types").AudioMixConfig,
+): Promise<{ preview_audio_path: string | null; lufs: number | null }> {
+  return httpJson(`/api/projects/${encodeURIComponent(projectId)}/audio-mix`, {
+    method: "POST",
+    body: JSON.stringify(config),
+  });
+}
+
+export async function analyzeVideoRemote(projectId: string, apply = true): Promise<AnalysisReport> {
   return httpJson<AnalysisReport>(`/api/projects/${encodeURIComponent(projectId)}/analyze`, {
     method: "POST",
     body: JSON.stringify({ apply }),
@@ -135,7 +172,7 @@ export async function analyzeVideoRemote(
 
 export async function patchVideoRemote(
   projectId: string,
-  patch: Record<string, unknown>
+  patch: Record<string, unknown>,
 ): Promise<VideoProject> {
   return httpJson<VideoProject>(`/api/projects/${encodeURIComponent(projectId)}/patch`, {
     method: "POST",
@@ -145,7 +182,6 @@ export async function patchVideoRemote(
 
 export async function fetchStatus(): Promise<RecordingStatus> {
   try {
-    if (hasTauri()) return await tauriInvoke<RecordingStatus>("get_status");
     return await httpJson<RecordingStatus>("/api/status");
   } catch {
     return {
@@ -160,22 +196,37 @@ export async function fetchStatus(): Promise<RecordingStatus> {
 }
 
 export async function listProjectsRemote(): Promise<ReaperProject[]> {
-  if (hasTauri()) return tauriInvoke<ReaperProject[]>("list_projects_cmd");
   return httpJson<ReaperProject[]>("/api/projects");
 }
 
-export async function deleteProjectRemote(id: string): Promise<void> {
-  if (hasTauri()) {
-    await tauriInvoke("delete_project_cmd", { id });
-    return;
+export interface StudioSyncState {
+  seq: number;
+  open_seq: number;
+  open_project: string | null;
+}
+
+export async function fetchStudioSync(): Promise<StudioSyncState | null> {
+  try {
+    return await httpJson<StudioSyncState>("/api/studio/sync");
+  } catch {
+    return null;
   }
-  await httpJson(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function deleteProjectRemote(
+  id: string,
+  opts: { keepalive?: boolean } = {},
+): Promise<void> {
+  await httpJson(`/api/projects/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    keepalive: opts.keepalive,
+  });
 }
 
 export async function takeScreenshot(
   source: CaptureSource,
   display?: string,
-  windowAddress?: string | null
+  windowAddress?: string | null,
 ): Promise<ScreenshotProject> {
   const opts = {
     source,
@@ -183,8 +234,10 @@ export async function takeScreenshot(
     window_address: windowAddress || null,
     copy_raw: false,
   };
-  if (hasTauri()) return tauriInvoke<ScreenshotProject>("take_screenshot", { opts });
-  return httpJson<ScreenshotProject>("/api/screenshot", { method: "POST", body: JSON.stringify(opts) });
+  return httpJson<ScreenshotProject>("/api/screenshot", {
+    method: "POST",
+    body: JSON.stringify(opts),
+  });
 }
 
 export async function startRecording(opts: {
@@ -198,17 +251,17 @@ export async function startRecording(opts: {
   auto_zoom: boolean;
   webcam_enabled?: boolean;
 }): Promise<RecordingStatus> {
-  if (hasTauri()) return tauriInvoke<RecordingStatus>("start_recording", { opts });
-  return httpJson<RecordingStatus>("/api/record/start", { method: "POST", body: JSON.stringify(opts) });
+  return httpJson<RecordingStatus>("/api/record/start", {
+    method: "POST",
+    body: JSON.stringify(opts),
+  });
 }
 
 export async function stopRecording(): Promise<VideoProject> {
-  if (hasTauri()) return tauriInvoke<VideoProject>("stop_recording");
   return httpJson<VideoProject>("/api/record/stop", { method: "POST", body: "{}" });
 }
 
 export async function togglePauseRecording(): Promise<RecordingStatus> {
-  if (hasTauri()) return tauriInvoke<RecordingStatus>("toggle_pause");
   return httpJson<RecordingStatus>("/api/record/pause", { method: "POST", body: "{}" });
 }
 
@@ -219,77 +272,99 @@ export async function startReplayBuffer(opts: {
   preset: string;
   display?: string;
 }): Promise<RecordingStatus> {
-  if (hasTauri()) return tauriInvoke<RecordingStatus>("start_replay_cmd", { opts });
-  return httpJson<RecordingStatus>("/api/replay/start", { method: "POST", body: JSON.stringify(opts) });
+  return httpJson<RecordingStatus>("/api/replay/start", {
+    method: "POST",
+    body: JSON.stringify(opts),
+  });
 }
 
 export async function saveReplayBuffer(): Promise<{ ok: boolean; dir: string }> {
-  if (hasTauri()) {
-    const dir = await tauriInvoke<string>("save_replay_cmd");
-    return { ok: true, dir };
-  }
-  return httpJson<{ ok: boolean; dir: string }>("/api/replay/save", { method: "POST", body: "{}" });
+  return httpJson<{ ok: boolean; dir: string }>("/api/replay/save", {
+    method: "POST",
+    body: "{}",
+  });
 }
 
 export async function stopReplayBuffer(): Promise<RecordingStatus> {
-  if (hasTauri()) return tauriInvoke<RecordingStatus>("stop_replay_cmd");
   return httpJson<RecordingStatus>("/api/replay/stop", { method: "POST", body: "{}" });
 }
 
 export async function saveWebcamRecording(
   projectId: string,
-  dataUrl: string
+  dataUrl: string,
 ): Promise<{ webcam_path: string }> {
-  if (hasTauri()) {
-    return tauriInvoke<{ webcam_path: string }>("save_webcam_cmd", { projectId, dataUrl });
-  }
   return httpJson<{ webcam_path: string }>("/api/media/webcam", {
     method: "POST",
     body: JSON.stringify({ project_id: projectId, data_url: dataUrl }),
   });
 }
 
-export async function saveProjectRemote(project: ReaperProject): Promise<void> {
-  if (hasTauri()) {
-    await tauriInvoke("save_project_cmd", { project });
-    return;
+export async function saveProjectRemote(
+  project: ReaperProject,
+  opts: { keepalive?: boolean; expectedRevision?: number } = {},
+): Promise<ReaperProject> {
+  const payload =
+    project.kind === "video" && project.telemetry_path ? { ...project, telemetry: null } : project;
+  const body = JSON.stringify(payload);
+  const keepalive = Boolean(opts.keepalive) && body.length < 60_000;
+  const headers: Record<string, string> = {};
+  if (typeof opts.expectedRevision === "number") {
+    headers["If-Match"] = `"${opts.expectedRevision}"`;
   }
-  await httpJson("/api/projects", { method: "POST", body: JSON.stringify(project) });
+  return httpJson<ReaperProject>("/api/projects", {
+    method: "POST",
+    body,
+    keepalive,
+    headers,
+  });
+}
+
+export async function ocrImageRemote(
+  imagePath: string,
+  copy = true,
+): Promise<{ text: string; copied: boolean }> {
+  return httpJson("/api/ocr", {
+    method: "POST",
+    body: JSON.stringify({ image_path: imagePath, copy }),
+  });
 }
 
 export async function exportPng(
   dataUrl: string,
   filename: string,
-  copy: boolean
+  copy: boolean,
 ): Promise<{ path?: string; copied: boolean }> {
   try {
-    if (hasTauri()) {
-      return await tauriInvoke("export_png_cmd", { dataUrl, filename, copy });
-    }
     return await httpJson("/api/export/png", {
       method: "POST",
       body: JSON.stringify({ data_url: dataUrl, filename, copy }),
     });
   } catch (err) {
     if (copy && navigator.clipboard && "ClipboardItem" in window) {
-      const blob = await (await fetch(dataUrl)).blob();
+      const dataRes = await fetch(dataUrl);
+      if (!dataRes.ok) {
+        throw new Error(`PNG decode failed (${dataRes.status})`, { cause: err });
+      }
+      const blob = await dataRes.blob();
       await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
       return { copied: true };
     }
     if (err instanceof Error) throw err;
-    throw new Error("PNG export failed");
+    throw new Error("PNG export failed", { cause: err });
   }
 }
 
 export async function exportVideoRemote(
   projectId: string,
-  options: { preset: ExportPreset; fps: number; max_height?: number; output_name?: string }
+  options: { preset: ExportPreset; fps: number; max_height?: number; output_name?: string },
+  expectedRevision?: number,
 ): Promise<{ output_path: string; size_bytes: number }> {
-  if (hasTauri()) {
-    return tauriInvoke("export_video_cmd", { projectId, options });
-  }
   return httpJson("/api/export/video", {
     method: "POST",
-    body: JSON.stringify({ project_id: projectId, options }),
+    body: JSON.stringify({
+      project_id: projectId,
+      options,
+      ...(typeof expectedRevision === "number" ? { expected_revision: expectedRevision } : {}),
+    }),
   });
 }

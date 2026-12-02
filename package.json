@@ -1,6 +1,6 @@
 {
   "name": "reaper-studio",
-  "version": "0.0.3-alpha.1",
+  "version": "0.0.4-alpha.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,11 +8,16 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "bun test",
-    "bridge": "cargo run --manifest-path Cargo.toml -p reaper-bridge",
-    "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "lint": "oxlint --deny-warnings src tests",
+    "fmt": "oxfmt --write src tests",
+    "fmt:check": "oxfmt --check src tests",
+    "doctor": "react-doctor . --verbose",
+    "bridge": "cargo run --manifest-path Cargo.toml -p reaper-bridge"
   },
   "dependencies": {
+    "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "@fontsource/instrument-serif": "^5.3.0",
     "lucide-react": "^0.511.0",
     "motion": "^12.15.0",
     "react": "^19.1.0",
@@ -20,11 +25,12 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",
-    "@tauri-apps/api": "^2.5.0",
-    "@tauri-apps/cli": "^2.5.0",
     "@types/react": "^19.1.5",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.0",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "react-doctor": "^0.9.23",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"

@@ -3,12 +3,28 @@ resolver = "2"
 members = [
     "crates/reaper-core",
     "crates/reaper-bridge",
-]
-exclude = [
-    "src-tauri",
+    "crates/reaper-capture",
+    "crates/reaper-overlay",
+    "crates/reaper-scene",
+    "crates/reaper-audio",
+    "crates/reaper-render",
+    "crates/reaper-mcp",
 ]
 
 [workspace.package]
-version = "0.0.3-alpha.1"
+version = "0.0.4-alpha.1"
 edition = "2021"
 license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

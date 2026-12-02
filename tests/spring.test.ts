@@ -16,7 +16,15 @@ import type { CursorSample, ZoomKeyframe } from "../src/lib/types";
 describe("Reaper spring & camera motion", () => {
   test("evaluateZoomAt smoothly ramps in, holds at peak, and eases out", () => {
     const zooms: ZoomKeyframe[] = [
-      { id: "z1", start_ms: 1000, end_ms: 4000, target_x: 0.8, target_y: 0.3, scale: 2.0, easing: "smooth" },
+      {
+        id: "z1",
+        start_ms: 1000,
+        end_ms: 4000,
+        target_x: 0.8,
+        target_y: 0.3,
+        scale: 2.0,
+        easing: "smooth",
+      },
     ];
     expect(evaluateZoomAt(500, zooms).scale).toBe(1);
     const mid = evaluateZoomAt(2500, zooms);
@@ -60,8 +68,8 @@ describe("Reaper spring & camera motion", () => {
           { t_ms: 0, title: "Intro" },
           { t_ms: 1700, title: "Auto-Zoom" },
         ],
-        []
-      )
+        [],
+      ),
     ).toBe("Auto-Zoom");
     expect(transitionOpacityAt(0, 0, 5000, "fade")).toBe(0);
     expect(transitionOpacityAt(2500, 0, 5000, "fade")).toBe(1);
@@ -79,7 +87,7 @@ describe("Reaper spring & camera motion", () => {
       [],
       [{ t_ms: 0, x: 0.25, y: 0.75, clicked: false }],
       [{ t_ms: 1500, label: "Super + R" }],
-      true
+      true,
     );
     expect(cam.activeKeystroke).toBe("Super + R");
     expect(cam.cursorX).toBe(0.25);

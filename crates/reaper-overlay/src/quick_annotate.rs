@@ -1,0 +1,3520 @@
+//! Quick-Annotate: a native Liquid Glass window that marks up one screenshot and hands it
+//! back flattened at full resolution, without starting the web Studio.
+
+use crate::bridge_client::{runtime_dir, BridgeClient};
+use crate::glass::{self, GlassTheme, Rgba};
+use crate::hypr;
+use crate::icons::{Icon, IconView};
+use crate::pins_tray;
+use crate::provenance::{self, Source};
+use crate::sfx::{self, Sound};
+use anyhow::{anyhow, bail, Context as _, Result};
+use gtk4::accessible::Property as A11y;
+use gtk4::gdk_pixbuf::Pixbuf;
+use gtk4::prelude::*;
+use gtk4::{
+    cairo, gdk, gio, glib, Align, Application, ApplicationWindow, Box as GtkBox, Button,
+    DrawingArea, Entry, EventControllerKey, EventControllerMotion, EventControllerScroll,
+    EventControllerScrollFlags, EventSequenceState, GestureClick, GestureDrag, Label, Orientation,
+    Overlay, Popover, PositionType, PropagationPhase, Revealer, RevealerTransitionType,
+    WindowHandle,
+};
+use std::cell::{Cell, RefCell};
+use std::f64::consts::TAU;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_W: f64 = 1240.0;
+const MAX_H: f64 = 820.0;
+const MIN_W: f64 = 560.0;
+const MIN_H: f64 = 380.0;
+const SCREEN_SHARE: f64 = 0.82;
+const PAD: f64 = 12.0;
+const TOOLBAR_H: f64 = 46.0;
+const TOPBAR_H: f64 = 44.0;
+const WELL_RADIUS: f64 = 12.0;
+const HISTORY_CAP: usize = 200;
+
+/// The Apple system palette the toolbar offers, in order (keys 1–5).
+pub const SWATCHES: [(&str, Rgba); 5] = [
+    ("Red", Rgba::rgb8(0xff, 0x45, 0x3a, 1.0)),
+    ("Yellow", Rgba::rgb8(0xff, 0xd6, 0x0a, 1.0)),
+    ("Blue", Rgba::rgb8(0x0a, 0x84, 0xff, 1.0)),
+    ("Green", Rgba::rgb8(0x30, 0xd1, 0x58, 1.0)),
+    ("White", Rgba::rgb8(0xff, 0xff, 0xff, 1.0)),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Arrow,
+    Rect,
+    Highlight,
+    Blur,
+    Text,
+    Step,
+    Crop,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 7] = [
+        Tool::Arrow,
+        Tool::Rect,
+        Tool::Highlight,
+        Tool::Blur,
+        Tool::Text,
+        Tool::Step,
+        Tool::Crop,
+    ];
+
+    pub fn from_key(key: char) -> Option<Self> {
+        match key {
+            'a' => Some(Self::Arrow),
+            'r' => Some(Self::Rect),
+            'h' => Some(Self::Highlight),
+            'b' => Some(Self::Blur),
+            't' => Some(Self::Text),
+            'n' => Some(Self::Step),
+            'c' => Some(Self::Crop),
+            _ => None,
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Arrow => Icon::Arrow,
+            Self::Rect => Icon::Rect,
+            Self::Highlight => Icon::Highlight,
+            Self::Blur => Icon::Blur,
+            Self::Text => Icon::Text,
+            Self::Step => Icon::Step,
+            Self::Crop => Icon::Crop,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Arrow => "Arrow  A",
+            Self::Rect => "Rectangle  R",
+            Self::Highlight => "Highlight  H",
+            Self::Blur => "Redact  B",
+            Self::Text => "Text  T",
+            Self::Step => "Step  N",
+            Self::Crop => "Crop  C",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Arrow => "Drag from the tail to the tip",
+            Self::Rect => "Drag out a callout box",
+            Self::Highlight => "Drag across what matters",
+            Self::Blur => "Pixelates for good when you copy or save",
+            Self::Text => "Click where the label goes",
+            Self::Step => "Click to drop the next numbered badge",
+            Self::Crop => "Drag the frame, then Enter",
+        }
+    }
+
+    fn cursor(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Step => "cell",
+            _ => "crosshair",
+        }
+    }
+
+    /// Placed with a click rather than dragged out.
+    fn is_click(self) -> bool {
+        matches!(self, Self::Text | Self::Step)
+    }
+}
+
+/// The four label faces the Text tool offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TextFont {
+    #[default]
+    Display,
+    Rounded,
+    Mono,
+    Serif,
+}
+
+impl TextFont {
+    pub const ALL: [TextFont; 4] = [
+        TextFont::Display,
+        TextFont::Rounded,
+        TextFont::Mono,
+        TextFont::Serif,
+    ];
+
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::Display => "SF Pro Display",
+            Self::Rounded => "SF Pro Rounded",
+            Self::Mono => "SF Mono",
+            Self::Serif => "serif",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Display => "Display",
+            Self::Rounded => "Rounded",
+            Self::Mono => "Mono",
+            Self::Serif => "Serif",
+        }
+    }
+
+    fn css(self) -> &'static str {
+        match self {
+            Self::Display => "qa-font-display",
+            Self::Rounded => "qa-font-rounded",
+            Self::Mono => "qa-font-mono",
+            Self::Serif => "qa-font-serif",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Size {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl Size {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Small => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large => Self::Small,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "S",
+            Self::Medium => "M",
+            Self::Large => "L",
+        }
+    }
+
+    fn stroke(self) -> f64 {
+        match self {
+            Self::Small => 3.0,
+            Self::Medium => 5.0,
+            Self::Large => 8.0,
+        }
+    }
+
+    fn font(self) -> f64 {
+        match self {
+            Self::Small => 18.0,
+            Self::Medium => 26.0,
+            Self::Large => 38.0,
+        }
+    }
+}
+
+/// A rectangle in image pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Area {
+    pub fn between(a: (f64, f64), b: (f64, f64)) -> Self {
+        Self {
+            x: a.0.min(b.0),
+            y: a.1.min(b.1),
+            w: (a.0 - b.0).abs(),
+            h: (a.1 - b.1).abs(),
+        }
+    }
+
+    pub fn full(width: i32, height: i32) -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: f64::from(width),
+            h: f64::from(height),
+        }
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0.0),
+            h: (y1 - y0).max(0.0),
+        }
+    }
+
+    /// Whole pixels covering this area inside a `width`×`height` image, as `[x, y, w, h]`.
+    pub fn pixels(self, width: i32, height: i32) -> Option<[i32; 4]> {
+        let x0 = (self.x.floor() as i32).clamp(0, width);
+        let y0 = (self.y.floor() as i32).clamp(0, height);
+        let x1 = ((self.x + self.w).ceil() as i32).clamp(0, width);
+        let y1 = ((self.y + self.h).ceil() as i32).clamp(0, height);
+        (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    Arrow {
+        from: (f64, f64),
+        to: (f64, f64),
+    },
+    Rect(Area),
+    Highlight(Area),
+    Blur(Area),
+    Text {
+        at: (f64, f64),
+        text: String,
+        font: TextFont,
+    },
+    /// A numbered callout badge centred on `at`.
+    Step {
+        at: (f64, f64),
+        n: u32,
+    },
+}
+
+impl Shape {
+    /// The shape a drag from `a` to `b` draws with `tool`; Text, Step and Crop aren't dragged.
+    pub fn dragged(tool: Tool, a: (f64, f64), b: (f64, f64)) -> Option<Self> {
+        match tool {
+            Tool::Arrow => Some(Self::Arrow { from: a, to: b }),
+            Tool::Rect => Some(Self::Rect(Area::between(a, b))),
+            Tool::Highlight => Some(Self::Highlight(Area::between(a, b))),
+            Tool::Blur => Some(Self::Blur(Area::between(a, b))),
+            Tool::Text | Tool::Step | Tool::Crop => None,
+        }
+    }
+
+    /// Whether the shape is bigger than an accidental click (`min` image pixels).
+    pub fn is_meaningful(&self, min: f64) -> bool {
+        match self {
+            Self::Arrow { from, to } => (to.0 - from.0).hypot(to.1 - from.1) >= min,
+            Self::Rect(a) | Self::Highlight(a) | Self::Blur(a) => a.w >= min && a.h >= min,
+            Self::Text { text, .. } => !text.trim().is_empty(),
+            Self::Step { .. } => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub shape: Shape,
+    pub color: Rgba,
+    pub size: Size,
+}
+
+/// Everything the export depends on: the marks in drawing order and the crop.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub marks: Vec<Mark>,
+    pub crop: Option<Area>,
+}
+
+impl Snapshot {
+    /// The number the next step badge gets: one past the highest so far.
+    pub fn next_step(&self) -> u32 {
+        self.marks
+            .iter()
+            .filter_map(|m| match m.shape {
+                Shape::Step { n, .. } => Some(n),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// This snapshot with a still-pending crop frame applied, so every export (Copy, Save,
+    /// Pin, OCR, Enter) uses what the user sees framed, clipped to the current `view`.
+    pub fn with_pending(&self, pending: Option<Area>, view: Area) -> Snapshot {
+        let mut out = self.clone();
+        if let Some(c) = pending.map(|c| c.intersect(view)) {
+            if c.w >= 2.0 && c.h >= 2.0 {
+                out.crop = Some(c);
+            }
+        }
+        out
+    }
+
+    fn blurs(&self) -> Vec<Area> {
+        self.marks
+            .iter()
+            .filter_map(|m| match m.shape {
+                Shape::Blur(a) => Some(a),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Snapshot-based undo / redo over every committed edit.
+#[derive(Debug, Default)]
+pub struct History {
+    now: Snapshot,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+}
+
+impl History {
+    pub fn current(&self) -> &Snapshot {
+        &self.now
+    }
+
+    fn commit(&mut self, edit: impl FnOnce(&mut Snapshot)) {
+        let before = self.now.clone();
+        edit(&mut self.now);
+        if self.now == before {
+            return;
+        }
+        self.undo.push(before);
+        let excess = self.undo.len().saturating_sub(HISTORY_CAP);
+        self.undo.drain(..excess);
+        self.redo.clear();
+    }
+
+    pub fn push(&mut self, mark: Mark) {
+        self.commit(|s| s.marks.push(mark));
+    }
+
+    pub fn set_crop(&mut self, crop: Option<Area>) {
+        self.commit(|s| s.crop = crop);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(std::mem::replace(&mut self.now, prev));
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(std::mem::replace(&mut self.now, next));
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
+/// A decoded screenshot: premultiplied native-endian ARGB32 rows, as Cairo stores them.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub width: i32,
+    pub height: i32,
+    pub stride: usize,
+    pub data: Vec<u8>,
+}
+
+impl Image {
+    pub fn from_surface(src: &cairo::ImageSurface) -> Result<Self> {
+        let (width, height) = (src.width(), src.height());
+        let mut out = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)?;
+        {
+            let cr = cairo::Context::new(&out)?;
+            cr.set_operator(cairo::Operator::Source);
+            cr.set_source_surface(src, 0.0, 0.0)?;
+            cr.paint()?;
+        }
+        out.flush();
+        let stride = usize::try_from(out.stride())?;
+        let data = out.data()?.to_vec();
+        Ok(Self {
+            width,
+            height,
+            stride,
+            data,
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let png = File::open(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|mut f| Ok(cairo::ImageSurface::create_from_png(&mut f)?));
+        match png {
+            Ok(surface) => Self::from_surface(&surface),
+            Err(_) => {
+                let pb = Pixbuf::from_file(path).context("decode screenshot")?;
+                let surface =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, pb.width(), pb.height())?;
+                {
+                    let cr = cairo::Context::new(&surface)?;
+                    cr.set_source_pixbuf(&pb, 0.0, 0.0);
+                    cr.paint()?;
+                }
+                Self::from_surface(&surface)
+            }
+        }
+    }
+
+    fn surface_from(&self, data: Vec<u8>) -> Result<cairo::ImageSurface> {
+        Ok(cairo::ImageSurface::create_for_data(
+            data,
+            cairo::Format::ARgb32,
+            self.width,
+            self.height,
+            i32::try_from(self.stride)?,
+        )?)
+    }
+
+    /// The pixels with every redaction already burned in.
+    fn redacted(&self, blurs: &[Area]) -> Vec<u8> {
+        let mut data = self.data.clone();
+        let unit = unit_for(self.width, self.height);
+        for area in blurs {
+            if let Some(px) = area.pixels(self.width, self.height) {
+                pixelate(&mut data, self.stride, px, block_size(*area, unit));
+            }
+        }
+        data
+    }
+}
+
+/// How big marks are drawn for this image: screenshots from HiDPI outputs get thicker ink.
+pub fn unit_for(width: i32, height: i32) -> f64 {
+    (f64::from(width.max(height)) / 1600.0).clamp(0.75, 3.0)
+}
+
+/// Mosaic blocks at least as tall as a line of UI text, so no glyph survives.
+pub fn block_size(area: Area, unit: f64) -> usize {
+    let short = area.w.min(area.h);
+    ((14.0 * unit).max(short / 3.0).round() as usize).max(8)
+}
+
+/// Replaces every pixel in `px` with its block's mean, pulled 35% towards the whole area's
+/// mean, in place. The original pixels are gone from `data` afterwards.
+pub fn pixelate(data: &mut [u8], stride: usize, px: [i32; 4], block: usize) {
+    let [x0, y0, w, h] = px.map(|v| usize::try_from(v).unwrap_or(0));
+    let block = block.max(1);
+    let rows = |y: usize| y * stride + x0 * 4..y * stride + (x0 + w) * 4;
+    if w == 0 || h == 0 || data.len() < rows(y0 + h - 1).end {
+        return;
+    }
+    let mean = |data: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+        let mut sum = [0u64; 4];
+        let mut n = 0u64;
+        for y in ys {
+            let row = &data[y * stride + xs.start * 4..y * stride + xs.end * 4];
+            for p in row.as_chunks::<4>().0 {
+                for (s, c) in sum.iter_mut().zip(p) {
+                    *s += u64::from(*c);
+                }
+                n += 1;
+            }
+        }
+        sum.map(|s| s.checked_div(n).unwrap_or(0) as f64)
+    };
+    let whole = mean(data, x0..x0 + w, y0..y0 + h);
+    for by in (y0..y0 + h).step_by(block) {
+        let ys = by..(by + block).min(y0 + h);
+        for bx in (x0..x0 + w).step_by(block) {
+            let xs = bx..(bx + block).min(x0 + w);
+            let local = mean(data, xs.clone(), ys.clone());
+            let mut out = [0u8; 4];
+            for ((o, l), m) in out.iter_mut().zip(local).zip(whole) {
+                *o = (l * 0.65 + m * 0.35).round().clamp(0.0, 255.0) as u8;
+            }
+            for y in ys.clone() {
+                let row = &mut data[y * stride + xs.start * 4..y * stride + xs.end * 4];
+                for p in row.as_chunks_mut::<4>().0 {
+                    *p = out;
+                }
+            }
+        }
+    }
+}
+
+fn arrow_path(cr: &cairo::Context, from: (f64, f64), to: (f64, f64), w: f64) -> bool {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let len = dx.hypot(dy);
+    if len < 1.0 {
+        return false;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (nx, ny) = (-uy, ux);
+    let head = (w * 4.2).min(len * 0.6);
+    let wing = (w * 2.0).min(len * 0.45).max(w * 0.9);
+    let base = (to.0 - ux * head, to.1 - uy * head);
+    let sweep = head * 0.14;
+    let (tail, neck) = (w * 0.22, w * 0.5);
+    let at = |p: (f64, f64), along: f64, side: f64| {
+        (p.0 + ux * along + nx * side, p.1 + uy * along + ny * side)
+    };
+    let points = [
+        at(from, 0.0, tail),
+        at(base, sweep, neck),
+        at(base, -sweep, wing),
+        to,
+        at(base, -sweep, -wing),
+        at(base, sweep, -neck),
+        at(from, 0.0, -tail),
+    ];
+    cr.new_path();
+    cr.move_to(points[0].0, points[0].1);
+    for p in &points[1..] {
+        cr.line_to(p.0, p.1);
+    }
+    cr.close_path();
+    true
+}
+
+fn shadowed(
+    cr: &cairo::Context,
+    unit: f64,
+    path: impl Fn(&cairo::Context),
+    paint: impl Fn(&cairo::Context) -> Result<(), cairo::Error>,
+) -> Result<(), cairo::Error> {
+    cr.save()?;
+    cr.translate(0.0, 1.2 * unit);
+    path(cr);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.32);
+    paint(cr)?;
+    cr.restore()?;
+    Ok(())
+}
+
+/// Draws one vector mark in image pixels. Redactions are burned into the pixels instead.
+pub fn draw_mark(cr: &cairo::Context, mark: &Mark, unit: f64) -> Result<(), cairo::Error> {
+    let w = mark.size.stroke() * unit;
+    cr.save()?;
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_line_cap(cairo::LineCap::Round);
+    match &mark.shape {
+        Shape::Arrow { from, to } => {
+            let (from, to) = (*from, *to);
+            let path = |cr: &cairo::Context| {
+                arrow_path(cr, from, to, w);
+            };
+            shadowed(cr, unit, path, |cr| {
+                cr.set_line_width(1.6 * unit);
+                cr.fill_preserve()?;
+                cr.stroke()
+            })?;
+            if arrow_path(cr, from, to, w) {
+                mark.color.set(cr);
+                cr.fill()?;
+            }
+        }
+        Shape::Rect(a) => {
+            let a = *a;
+            let r = (6.0 * unit).min(a.w * 0.5).min(a.h * 0.5);
+            let path = |cr: &cairo::Context| glass::rounded_rect(cr, a.x, a.y, a.w, a.h, r);
+            cr.set_line_width(w);
+            shadowed(cr, unit, path, |cr| cr.stroke())?;
+            path(cr);
+            mark.color.set(cr);
+            cr.stroke()?;
+        }
+        Shape::Highlight(a) => {
+            glass::rounded_rect(cr, a.x, a.y, a.w, a.h, 2.0 * unit);
+            let c = mark.color;
+            cr.set_source_rgba(c.r, c.g, c.b, 0.38);
+            cr.fill()?;
+        }
+        Shape::Blur(_) => {}
+        Shape::Step { at, n } => draw_step(cr, *at, *n, mark, unit)?,
+        Shape::Text { at, text, font } => {
+            cr.select_font_face(
+                font.family(),
+                cairo::FontSlant::Normal,
+                cairo::FontWeight::Bold,
+            );
+            let size = mark.size.font() * unit;
+            cr.set_font_size(size);
+            let ascent = cr.font_extents()?.ascent();
+            cr.new_path();
+            cr.move_to(at.0, at.1 + ascent);
+            cr.text_path(text);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+            cr.set_line_width(size * 0.16);
+            cr.stroke_preserve()?;
+            mark.color.set(cr);
+            cr.fill()?;
+        }
+    }
+    cr.restore()
+}
+
+/// Badge radius for a step stamp of `size`.
+pub fn step_radius(size: Size, unit: f64) -> f64 {
+    size.font() * 0.62 * unit
+}
+
+/// White numerals on dark fills, near-black on bright ones (yellow, white).
+fn step_ink(c: Rgba) -> Rgba {
+    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if luma > 0.62 {
+        Rgba::rgb8(0x14, 0x14, 0x16, 1.0)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 1.0)
+    }
+}
+
+/// A crisp circular badge in the swatch colour with a bold centred numeral, a soft
+/// two-step drop shadow and a hairline light rim.
+fn draw_step(
+    cr: &cairo::Context,
+    (x, y): (f64, f64),
+    n: u32,
+    mark: &Mark,
+    unit: f64,
+) -> Result<(), cairo::Error> {
+    let r = step_radius(mark.size, unit);
+    for (spread, alpha) in [(2.6, 0.10), (1.4, 0.16), (0.6, 0.22)] {
+        cr.new_sub_path();
+        cr.arc(x, y + 1.6 * unit, r + spread * unit, 0.0, TAU);
+        cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
+        cr.fill()?;
+    }
+    cr.new_sub_path();
+    cr.arc(x, y, r, 0.0, TAU);
+    mark.color.set(cr);
+    cr.fill_preserve()?;
+    let sheen = cairo::LinearGradient::new(0.0, y - r, 0.0, y + r);
+    sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.22);
+    sheen.add_color_stop_rgba(0.55, 1.0, 1.0, 1.0, 0.0);
+    cr.set_source(&sheen)?;
+    cr.fill()?;
+    cr.new_sub_path();
+    cr.arc(x, y, r - 0.6 * unit, 0.0, TAU);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+    cr.set_line_width(1.2 * unit);
+    cr.stroke()?;
+    let label = n.to_string();
+    cr.select_font_face(
+        TextFont::Rounded.family(),
+        cairo::FontSlant::Normal,
+        cairo::FontWeight::Bold,
+    );
+    cr.set_font_size(r * if label.len() > 2 { 0.86 } else { 1.12 });
+    let digit = cr.text_extents("0")?;
+    let ext = cr.text_extents(&label)?;
+    let advance = digit.x_advance() * label.chars().count() as f64;
+    step_ink(mark.color).set(cr);
+    cr.move_to(
+        x - advance * 0.5 + (advance - ext.x_advance()) * 0.5,
+        y + digit.height() * 0.5,
+    );
+    cr.show_text(&label)
+}
+
+/// Burns redactions into a copy of the pixels, draws every vector mark on top at 1:1, then
+/// crops. Nothing is downsampled.
+pub fn flatten(img: &Image, snap: &Snapshot) -> Result<cairo::ImageSurface> {
+    let data = img.redacted(&snap.blurs());
+    let full = img.surface_from(data)?;
+    {
+        let cr = cairo::Context::new(&full)?;
+        let unit = unit_for(img.width, img.height);
+        for mark in &snap.marks {
+            draw_mark(&cr, mark, unit)?;
+        }
+    }
+    full.flush();
+    let Some([x, y, w, h]) = snap.crop.and_then(|c| c.pixels(img.width, img.height)) else {
+        return Ok(full);
+    };
+    if [x, y, w, h] == [0, 0, img.width, img.height] {
+        return Ok(full);
+    }
+    let out = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+    {
+        let cr = cairo::Context::new(&out)?;
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_surface(&full, -f64::from(x), -f64::from(y))?;
+        cr.paint()?;
+    }
+    out.flush();
+    Ok(out)
+}
+
+pub fn encode_png(surface: &cairo::ImageSurface) -> Result<Vec<u8>> {
+    let mut png = Vec::new();
+    surface.write_to_png(&mut png)?;
+    Ok(png)
+}
+
+/// The size of the preview well inside a `monitor` (logical px) for an `image` (px): up to
+/// 82% of the output and 1240×820 for the whole frame, at least 560×380, aspect kept.
+pub fn canvas_size(image: (i32, i32), monitor: (i32, i32)) -> (i32, i32) {
+    let frame_w = (f64::from(monitor.0) * SCREEN_SHARE).clamp(MIN_W, MAX_W);
+    let frame_h = (f64::from(monitor.1) * SCREEN_SHARE).clamp(MIN_H, MAX_H);
+    let avail_w = frame_w - 2.0 * PAD;
+    let avail_h = frame_h - 2.0 * PAD - TOOLBAR_H;
+    let (iw, ih) = (f64::from(image.0.max(1)), f64::from(image.1.max(1)));
+    let s = (avail_w / iw).min(avail_h / ih).min(1.0);
+    let w = (iw * s).round().max(MIN_W - 2.0 * PAD);
+    let h = (ih * s).round().max(MIN_H - 2.0 * PAD - TOOLBAR_H);
+    (w as i32, h as i32)
+}
+
+/// Replaces `path` atomically with `bytes`, owner-only.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("bad name"))?;
+    let tmp = dir.join(format!(".{name}.annotate-{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = File::options()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn write_new(dir: &Path, name: impl Fn(usize) -> String, bytes: &[u8]) -> io::Result<PathBuf> {
+    for index in 1..1000 {
+        let path = dir.join(name(index));
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("no free file name"))
+}
+
+/// Where annotated captures go: Reaper's media folder and `~/Pictures/Screenshots`.
+pub struct Folders {
+    pub media: PathBuf,
+    pub pictures: PathBuf,
+}
+
+impl Folders {
+    pub fn current() -> Self {
+        Self {
+            media: pins_tray::media_dir(),
+            pictures: pins_tray::pictures_dir(),
+        }
+    }
+}
+
+/// Where a committed annotation landed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub media: PathBuf,
+    pub picture: PathBuf,
+    pub project_id: String,
+    /// Brand new in Reaper's history (a committed draft or an outside file), so Studio
+    /// doesn't know it yet.
+    pub fresh: bool,
+}
+
+/// Commits `png` for `source`. A draft becomes a brand-new capture (media, picture, link).
+/// An existing capture is overwritten exactly where its provenance says its copies live —
+/// so no unannotated or unredacted twin lingers — and any copy it never had is written
+/// fresh. A file outside Reaper's folders is never touched. When a step fails, every file
+/// this call created is removed again, so a retry never leaves a stray copy in the tray.
+pub fn commit_store(
+    png: &[u8],
+    source: &Source,
+    folders: &Folders,
+    stamp: &str,
+    id: &str,
+) -> Result<Stored> {
+    let mut created = Vec::new();
+    let stored = store_into(png, source, folders, stamp, id, &mut created);
+    if stored.is_err() {
+        for path in &created {
+            let _ = fs::remove_file(path);
+        }
+    }
+    stored
+}
+
+fn store_into(
+    png: &[u8],
+    source: &Source,
+    folders: &Folders,
+    stamp: &str,
+    id: &str,
+    created: &mut Vec<PathBuf>,
+) -> Result<Stored> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folders.media)?;
+    fs::create_dir_all(&folders.pictures)?;
+    let known = |p: &Option<PathBuf>| p.clone().filter(|_| !source.draft);
+    let fresh_media = || {
+        write_new(
+            &folders.media,
+            |n| {
+                if n == 1 {
+                    format!("{id}.png")
+                } else {
+                    format!("{id}-{n}.png")
+                }
+            },
+            png,
+        )
+    };
+    let (media, fresh) = match known(&source.media) {
+        Some(path) => {
+            replace_file(&path, png).context("save annotated media")?;
+            (path, false)
+        }
+        None => {
+            let path = fresh_media().context("save annotated media")?;
+            created.push(path.clone());
+            (path, true)
+        }
+    };
+    let picture = match known(&source.picture) {
+        Some(path) => {
+            replace_file(&path, png).context("save annotated picture")?;
+            path
+        }
+        None => {
+            let path = write_new(
+                &folders.pictures,
+                |n| {
+                    if n == 1 {
+                        format!("Reaper_{stamp}.png")
+                    } else {
+                        format!("Reaper_{stamp}-{n}.png")
+                    }
+                },
+                png,
+            )
+            .context("save annotated picture")?;
+            created.push(path.clone());
+            path
+        }
+    };
+    let project_id = source
+        .project_id
+        .clone()
+        .filter(|_| !fresh)
+        .or_else(|| {
+            media
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| id.to_owned());
+    provenance::write_links(
+        &media,
+        &provenance::Links {
+            picture: Some(picture.clone()),
+            project_id: Some(project_id.clone()),
+        },
+    )
+    .context("link the annotated capture")?;
+    Ok(Stored {
+        media,
+        picture,
+        project_id,
+        fresh,
+    })
+}
+
+/// Deletes `source`'s pixels if they are an uncommitted private draft in `drafts`.
+pub fn discard_draft(source: &Source, drafts: &Path) -> bool {
+    if !source.draft {
+        return false;
+    }
+    let inside = source
+        .path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .zip(drafts.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b);
+    let named = source
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("reaper-annotate-draft-"));
+    inside && named && fs::remove_file(&source.path).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Commit {
+    Copy,
+    Save,
+    Pin,
+    Studio,
+}
+
+struct Exported {
+    stored: Stored,
+    copied: bool,
+}
+
+/// What a commit pressed now does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitStep {
+    Run,
+    /// The pixels are still decoding: remember the commit and run it when they land.
+    Queue,
+    Unreadable,
+    /// An export is already running.
+    Busy,
+}
+
+fn commit_step(decoded: bool, unreadable: bool, exporting: bool) -> CommitStep {
+    if exporting {
+        CommitStep::Busy
+    } else if decoded {
+        CommitStep::Run
+    } else if unreadable {
+        CommitStep::Unreadable
+    } else {
+        CommitStep::Queue
+    }
+}
+
+/// What happens to the hidden editor once its export finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterExport {
+    /// The files exist: close, which deletes a draft.
+    Close,
+    /// The export failed: show the window again, edits and draft intact.
+    Reopen,
+    /// The export failed and the window is already gone (the app quit meanwhile).
+    Report,
+}
+
+fn after_export(saved: bool, window_alive: bool) -> AfterExport {
+    match (saved, window_alive) {
+        (true, _) => AfterExport::Close,
+        (false, true) => AfterExport::Reopen,
+        (false, false) => AfterExport::Report,
+    }
+}
+
+fn export(
+    img: &Image,
+    snap: &Snapshot,
+    source: &Source,
+    kind: Commit,
+    mut bridge: BridgeClient,
+) -> Result<Exported> {
+    let flat = flatten(img, snap)?;
+    let size = (flat.width(), flat.height());
+    let png = encode_png(&flat)?;
+    drop(flat);
+    let now = glib::DateTime::now_local()?;
+    let stamp = now.format("%Y%m%d_%H%M%S")?;
+    let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
+    let stored = commit_store(&png, source, &Folders::current(), &stamp, &id)?;
+    if stored.fresh {
+        let title = format!("Capture {}", now.format("%H:%M")?);
+        let created = now.to_utc()?.format_iso8601()?;
+        let project = provenance::screenshot_project(
+            &stored.project_id,
+            &title,
+            created.as_str(),
+            &stored.media.to_string_lossy(),
+            size,
+        );
+        if let Err(error) = bridge.register_screenshot(&project) {
+            eprintln!("reaper-overlay: project registration failed: {error}");
+        }
+    }
+    let copied = kind == Commit::Copy
+        && pins_tray::copy_image_file(&stored.media)
+            .inspect_err(|e| eprintln!("reaper-overlay: clipboard error: {e}"))
+            .is_ok();
+    Ok(Exported { stored, copied })
+}
+
+enum OcrOutcome {
+    Copied(usize),
+    Empty,
+    /// The shot is an uncommitted draft and `tesseract` isn't installed. The bridge can only
+    /// read Reaper's media folder, and a draft's pixels never go there before a commit.
+    NeedsTesseract,
+}
+
+fn tesseract(png: &[u8]) -> Result<Option<String>> {
+    let path = write_new(
+        &runtime_dir(),
+        |n| {
+            format!(
+                "{}{}-{n}.png",
+                provenance::TESSERACT_SCRATCH_PREFIX,
+                std::process::id()
+            )
+        },
+        png,
+    )?;
+    let output = Command::new("tesseract")
+        .arg(&path)
+        .args(["stdout", "--psm", "3"])
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_file(&path);
+    let output = match output {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other.context("start tesseract")?,
+    };
+    if !output.status.success() {
+        bail!("tesseract failed");
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+    ))
+}
+
+/// Reads the words in the *flattened* shot — crop applied, redactions burned in — so no
+/// recogniser ever sees an unredacted pixel. `local` gets the PNG bytes; when it isn't
+/// available, the bridge fallback gets a private copy written into `scratch` (the bridge
+/// only reads Reaper's media folder) that is deleted as soon as it answers. With no
+/// `scratch` (a draft, whose pixels must stay off persistent disk) there is no fallback and
+/// the answer is `None`.
+fn ocr_with(
+    img: &Image,
+    snap: &Snapshot,
+    local: impl FnOnce(&[u8]) -> Result<Option<String>>,
+    bridge: impl FnOnce(&Path) -> Result<String>,
+    scratch: Option<&Path>,
+) -> Result<Option<(String, bool)>> {
+    let png = encode_png(&flatten(img, snap)?)?;
+    if let Some(text) = local(&png)? {
+        return Ok(Some((text, false)));
+    }
+    let Some(scratch) = scratch else {
+        return Ok(None);
+    };
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(scratch)?;
+    let tmp = write_new(scratch, |n| ocr_scratch_name(std::process::id(), n), &png)?;
+    let text = bridge(&tmp);
+    let _ = fs::remove_file(&tmp);
+    Ok(Some((text?, true)))
+}
+
+fn ocr_scratch_name(pid: u32, n: usize) -> String {
+    format!("{}{pid}-{n}.png", provenance::OCR_SCRATCH_PREFIX)
+}
+
+/// The folder the bridge fallback may use: Reaper's media folder for a committed capture,
+/// none for a draft, whose pixels stay off persistent disk until a commit.
+fn ocr_scratch(draft: bool, media: &Path) -> Option<&Path> {
+    (!draft).then_some(media)
+}
+
+fn ocr(img: &Image, snap: &Snapshot, draft: bool, mut bridge: BridgeClient) -> Result<OcrOutcome> {
+    let media = pins_tray::media_dir();
+    let answer = ocr_with(
+        img,
+        snap,
+        tesseract,
+        |path| {
+            bridge.refresh_token();
+            bridge
+                .ocr_image(&path.to_string_lossy())
+                .map_err(|e| anyhow!(e))
+        },
+        ocr_scratch(draft, &media),
+    )?;
+    let Some((text, copied_by_bridge)) = answer else {
+        return Ok(OcrOutcome::NeedsTesseract);
+    };
+    if text.is_empty() {
+        return Ok(OcrOutcome::Empty);
+    }
+    let count = text.chars().count();
+    if !copied_by_bridge {
+        pins_tray::copy_text("text/plain;charset=utf-8", text)?;
+    }
+    Ok(OcrOutcome::Copied(count))
+}
+
+#[derive(PartialEq)]
+struct ViewKey {
+    blurs: Vec<Area>,
+    visible: Area,
+    size: (i32, i32),
+}
+
+struct ViewCache {
+    key: ViewKey,
+    surface: cairo::ImageSurface,
+    at: (f64, f64),
+}
+
+struct Fit {
+    scale: f64,
+    ox: f64,
+    oy: f64,
+    view: Area,
+}
+
+/// Keeps a pan offset inside what the zoomed content allows: none along an axis where the
+/// content fits, at most half the overflow otherwise.
+pub fn clamp_pan((px, py): (f64, f64), content: (f64, f64), canvas: (f64, f64)) -> (f64, f64) {
+    let limit = |c: f64, v: f64| ((c - v) * 0.5).max(0.0);
+    let (lx, ly) = (limit(content.0, canvas.0), limit(content.1, canvas.1));
+    (px.clamp(-lx, lx), py.clamp(-ly, ly))
+}
+
+/// Zoom steps in image-pixel → device-pixel ratio; 1.0 is 100 %, every pixel crisp.
+pub const ZOOM_MIN: f64 = 0.1;
+pub const ZOOM_MAX: f64 = 16.0;
+
+pub fn zoom_step(current: f64, inward: bool) -> f64 {
+    const STEPS: [f64; 15] = [
+        0.1, 0.125, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0,
+    ];
+    if inward {
+        STEPS
+            .into_iter()
+            .find(|s| *s > current * 1.001)
+            .unwrap_or(ZOOM_MAX)
+    } else {
+        STEPS
+            .into_iter()
+            .rev()
+            .find(|s| *s < current * 0.999)
+            .unwrap_or(ZOOM_MIN)
+    }
+}
+
+thread_local! {
+    static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_token() -> u64 {
+    NEXT_TOKEN.with(|t| {
+        let v = t.get();
+        t.set(v.wrapping_add(1).max(1));
+        v
+    })
+}
+
+struct Editor {
+    app: Application,
+    client: Rc<RefCell<BridgeClient>>,
+    source: Source,
+    win: ApplicationWindow,
+    canvas: DrawingArea,
+    dims: Cell<(i32, i32)>,
+    image: RefCell<Option<Arc<Image>>>,
+    history: RefCell<History>,
+    tool: Cell<Tool>,
+    color: Rc<Cell<usize>>,
+    size: Cell<Size>,
+    font: Cell<TextFont>,
+    draft: RefCell<Option<Mark>>,
+    drag_from: Cell<Option<(f64, f64)>>,
+    pending_crop: Cell<Option<Area>>,
+    typing: Cell<bool>,
+    text_at: Cell<(f64, f64)>,
+    zoom: Cell<Option<f64>>,
+    pan: Cell<(f64, f64)>,
+    pan_from: Cell<Option<(f64, f64)>>,
+    space_down: Cell<bool>,
+    pointer: Cell<(f64, f64)>,
+    base: RefCell<Option<(Vec<Area>, cairo::ImageSurface)>>,
+    view_cache: RefCell<Option<ViewCache>>,
+    status: Label,
+    dims_label: Label,
+    zoom_label: Label,
+    status_gen: Cell<u64>,
+    tools: Vec<(Tool, Button)>,
+    swatches: Vec<DrawingArea>,
+    fonts: Vec<(TextFont, Button)>,
+    font_row: Revealer,
+    size_label: Label,
+    undo_btn: Button,
+    redo_btn: Button,
+    apply_btn: Button,
+    expand_view: IconView,
+    text_pop: Popover,
+    text_entry: Entry,
+    /// Matches the token the window was opened with until it closes; late decodes check it.
+    live: Cell<u64>,
+    /// A commit pressed before the pixels finished decoding; it runs when they land.
+    queued: Cell<Option<Commit>>,
+    /// The pixels couldn't be decoded, so nothing can be committed.
+    unreadable: Cell<bool>,
+    /// An export is running with the window hidden; it closes the window only on success.
+    exporting: Cell<bool>,
+}
+
+impl Editor {
+    fn theme(&self) -> GlassTheme {
+        crate::current_theme()
+    }
+
+    fn alive(&self, token: u64) -> bool {
+        token != 0 && self.live.get() == token
+    }
+
+    fn device_scale(&self) -> f64 {
+        self.win.surface().map_or(1.0, |s| s.scale()).max(1.0)
+    }
+
+    fn view(&self) -> Area {
+        let (w, h) = self.dims.get();
+        self.history
+            .borrow()
+            .current()
+            .crop
+            .unwrap_or_else(|| Area::full(w, h))
+    }
+
+    fn canvas_size(&self) -> (f64, f64) {
+        (
+            f64::from(self.canvas.width().max(1)),
+            f64::from(self.canvas.height().max(1)),
+        )
+    }
+
+    fn fit_scale(&self) -> f64 {
+        let (cw, ch) = self.canvas_size();
+        let view = self.view();
+        (cw / view.w.max(1.0))
+            .min(ch / view.h.max(1.0))
+            .min(1.0 / self.device_scale())
+            .max(1e-3)
+    }
+
+    fn fit(&self) -> Fit {
+        let (cw, ch) = self.canvas_size();
+        let view = self.view();
+        let dev = self.device_scale();
+        let scale = self
+            .zoom
+            .get()
+            .map_or_else(|| self.fit_scale(), |z| z / dev);
+        let content = (view.w * scale, view.h * scale);
+        let (px, py) = clamp_pan(self.pan.get(), content, (cw, ch));
+        let snap = |v: f64| (v * dev).round() / dev;
+        Fit {
+            scale,
+            ox: snap((cw - content.0) * 0.5 + px),
+            oy: snap((ch - content.1) * 0.5 + py),
+            view,
+        }
+    }
+
+    fn to_image(&self, x: f64, y: f64) -> (f64, f64) {
+        let f = self.fit();
+        let v = f.view;
+        (
+            (v.x + (x - f.ox) / f.scale).clamp(v.x, v.x + v.w),
+            (v.y + (y - f.oy) / f.scale).clamp(v.y, v.y + v.h),
+        )
+    }
+
+    /// Zoom (device ratio, `None` = fit) keeping the image point under `anchor` still.
+    fn set_zoom(&self, zoom: Option<f64>, anchor: Option<(f64, f64)>) {
+        let (cw, ch) = self.canvas_size();
+        let anchor = anchor.unwrap_or((cw * 0.5, ch * 0.5));
+        let before = self.fit();
+        let at = (
+            before.view.x + (anchor.0 - before.ox) / before.scale,
+            before.view.y + (anchor.1 - before.oy) / before.scale,
+        );
+        self.zoom.set(zoom.map(|z| z.clamp(ZOOM_MIN, ZOOM_MAX)));
+        if zoom.is_none() {
+            self.pan.set((0.0, 0.0));
+        } else {
+            let scale = self.fit().scale;
+            let view = before.view;
+            let content = (view.w * scale, view.h * scale);
+            let centred = ((cw - content.0) * 0.5, (ch - content.1) * 0.5);
+            let want = (
+                anchor.0 - (at.0 - view.x) * scale,
+                anchor.1 - (at.1 - view.y) * scale,
+            );
+            self.pan.set(clamp_pan(
+                (want.0 - centred.0, want.1 - centred.1),
+                content,
+                (cw, ch),
+            ));
+        }
+        self.sync_zoom();
+        self.canvas.queue_draw();
+    }
+
+    fn current_zoom(&self) -> f64 {
+        self.fit().scale * self.device_scale()
+    }
+
+    fn zoom_by(&self, inward: bool, anchor: Option<(f64, f64)>) {
+        self.set_zoom(Some(zoom_step(self.current_zoom(), inward)), anchor);
+    }
+
+    fn pan_by(&self, dx: f64, dy: f64) {
+        if self.zoom.get().is_none() {
+            return;
+        }
+        let f = self.fit();
+        let content = (f.view.w * f.scale, f.view.h * f.scale);
+        let (px, py) = self.pan.get();
+        self.pan
+            .set(clamp_pan((px + dx, py + dy), content, self.canvas_size()));
+        self.canvas.queue_draw();
+    }
+
+    fn sync_zoom(&self) {
+        let pct = (self.current_zoom() * 100.0).round();
+        self.zoom_label.set_text(&if self.zoom.get().is_none() {
+            format!("Fit · {pct:.0}%")
+        } else {
+            format!("{pct:.0}%")
+        });
+    }
+
+    fn color(&self) -> Rgba {
+        SWATCHES
+            .get(self.color.get())
+            .map_or(SWATCHES[0].1, |s| s.1)
+    }
+
+    fn say(self: &Rc<Self>, text: &str, for_ms: Option<u64>) {
+        self.status.set_text(text);
+        let generation = self.status_gen.get().wrapping_add(1);
+        self.status_gen.set(generation);
+        let Some(ms) = for_ms else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(ms), move || {
+            if let Some(ed) = weak.upgrade() {
+                if ed.status_gen.get() == generation {
+                    ed.say_hint();
+                }
+            }
+        });
+    }
+
+    fn say_hint(&self) {
+        self.status.set_text(self.tool.get().hint());
+    }
+
+    fn say_dims(&self) {
+        let v = self.view();
+        self.dims_label
+            .set_text(&format!("{} × {}", v.w.round(), v.h.round()));
+    }
+
+    fn sync(&self) {
+        let tool = self.tool.get();
+        for (t, btn) in &self.tools {
+            if *t == tool {
+                btn.add_css_class("is-active");
+            } else {
+                btn.remove_css_class("is-active");
+            }
+        }
+        for (f, btn) in &self.fonts {
+            if *f == self.font.get() {
+                btn.add_css_class("is-active");
+            } else {
+                btn.remove_css_class("is-active");
+            }
+        }
+        self.font_row.set_reveal_child(tool == Tool::Text);
+        for s in &self.swatches {
+            s.queue_draw();
+        }
+        self.size_label.set_text(self.size.get().label());
+        let history = self.history.borrow();
+        self.undo_btn.set_sensitive(history.can_undo());
+        self.redo_btn.set_sensitive(history.can_redo());
+        drop(history);
+        self.apply_btn
+            .set_visible(self.pending_crop.get().is_some());
+        self.canvas
+            .set_cursor_from_name(Some(if self.space_down.get() {
+                "grab"
+            } else {
+                tool.cursor()
+            }));
+        self.expand_view.set_icon(if self.win.is_maximized() {
+            Icon::Restore
+        } else {
+            Icon::Maximize
+        });
+        self.sync_zoom();
+        self.canvas.queue_draw();
+    }
+
+    fn set_tool(&self, tool: Tool) {
+        if tool != Tool::Crop {
+            self.pending_crop.set(None);
+        }
+        self.tool.set(tool);
+        self.say_hint();
+        self.sync();
+    }
+
+    fn edit(&self, f: impl FnOnce(&mut History) -> bool) {
+        let changed = f(&mut self.history.borrow_mut());
+        if changed {
+            self.pending_crop.set(None);
+            self.pan.set((0.0, 0.0));
+            self.say_dims();
+        }
+        self.sync();
+    }
+
+    fn apply_crop(&self) {
+        let Some(c) = self.pending_crop.take() else {
+            return;
+        };
+        let c = c.intersect(self.view());
+        if c.w >= 2.0 && c.h >= 2.0 {
+            self.edit(|h| {
+                h.set_crop(Some(c));
+                true
+            });
+        } else {
+            self.sync();
+        }
+    }
+
+    fn toggle_maximized(&self) {
+        if self.win.is_maximized() {
+            self.win.unmaximize();
+        } else {
+            self.win.maximize();
+        }
+    }
+
+    fn close(&self) {
+        self.text_pop.popdown();
+        self.win.close();
+    }
+
+    /// Called once, when the window closes for any reason (×, Esc, Super+Q, a commit):
+    /// drops the pixels, invalidates late callbacks and deletes an uncommitted draft.
+    fn shutdown(&self) {
+        self.live.set(0);
+        self.text_pop.popdown();
+        self.view_cache.borrow_mut().take();
+        self.base.borrow_mut().take();
+        self.image.borrow_mut().take();
+        self.draft.borrow_mut().take();
+        discard_draft(&self.source, &runtime_dir());
+    }
+
+    /// The pixels and the edits, with a still-pending crop frame folded in.
+    fn job(&self) -> Option<(Arc<Image>, Snapshot)> {
+        let img = self.image.borrow().clone()?;
+        let snap = self
+            .history
+            .borrow()
+            .current()
+            .with_pending(self.pending_crop.get(), self.view());
+        Some((img, snap))
+    }
+
+    /// Flattens at full resolution in the background with the window hidden. The window
+    /// closes, and an uncommitted draft is deleted with it, only once the files exist; a
+    /// failed export brings the window back with every edit intact.
+    fn finish(self: &Rc<Self>, kind: Commit) {
+        let job = self.job();
+        match commit_step(job.is_some(), self.unreadable.get(), self.exporting.get()) {
+            CommitStep::Busy => return,
+            CommitStep::Unreadable => {
+                self.say("Couldn't read this screenshot", None);
+                return;
+            }
+            CommitStep::Queue => {
+                self.queued.set(Some(kind));
+                self.say("Still loading…", None);
+                return;
+            }
+            CommitStep::Run => {}
+        }
+        let Some((img, snap)) = job else {
+            return;
+        };
+        self.queued.set(None);
+        self.exporting.set(true);
+        self.text_pop.popdown();
+        self.win.set_visible(false);
+        let source = self.source.clone();
+        let bridge = self.client.borrow().clone();
+        let busy = crate::BusyGuard::new();
+        let token = self.live.get();
+        let ed = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let result =
+                gio::spawn_blocking(move || export(&img, &snap, &source, kind, bridge)).await;
+            drop(busy);
+            ed.exporting.set(false);
+            if let Some(ui) = crate::ui() {
+                ui.tray.refresh();
+            }
+            crate::notify_captures_changed();
+            let app = ed.app.clone();
+            let done = match result {
+                Ok(Ok(done)) => Some(done),
+                Ok(Err(error)) => {
+                    eprintln!("reaper-overlay: annotate export failed: {error:#}");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("reaper-overlay: annotate export stopped unexpectedly");
+                    None
+                }
+            };
+            match after_export(done.is_some(), ed.alive(token)) {
+                AfterExport::Reopen => {
+                    ed.win.present();
+                    ed.say("Couldn't save. Your edits are still here", Some(4000));
+                    return;
+                }
+                AfterExport::Report => {
+                    crate::show_shot_status(&app, "Couldn't save the annotated shot");
+                    return;
+                }
+                AfterExport::Close => ed.close(),
+            }
+            let Some(done) = done else {
+                return;
+            };
+            match kind {
+                Commit::Pin => {
+                    sfx::play(Sound::Pin);
+                    crate::open_floating_pin(&app, &done.stored.media, false);
+                }
+                Commit::Studio => crate::open_studio_project(Some(&done.stored.project_id)),
+                Commit::Copy if done.copied => {
+                    sfx::play(Sound::Copy);
+                    crate::show_shot_status(&app, "Annotated shot copied");
+                }
+                Commit::Copy | Commit::Save => {
+                    crate::show_shot_status(&app, "Annotated shot saved");
+                }
+            }
+        });
+    }
+
+    fn ocr(self: &Rc<Self>) {
+        if self.exporting.get() {
+            return;
+        }
+        let Some((img, snap)) = self.job() else {
+            self.say(
+                if self.unreadable.get() {
+                    "Couldn't read this screenshot"
+                } else {
+                    "Still loading…"
+                },
+                Some(2400),
+            );
+            return;
+        };
+        let bridge = self.client.borrow().clone();
+        let draft = self.source.draft;
+        self.say("Reading text…", None);
+        let weak = Rc::downgrade(self);
+        let token = self.live.get();
+        let busy = crate::BusyGuard::new();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || ocr(&img, &snap, draft, bridge)).await;
+            drop(busy);
+            let Some(ed) = weak.upgrade().filter(|ed| ed.alive(token)) else {
+                return;
+            };
+            match result {
+                Ok(Ok(OcrOutcome::Copied(n))) => {
+                    sfx::play(Sound::Copy);
+                    ed.say(&format!("Copied {n} characters"), Some(2400));
+                }
+                Ok(Ok(OcrOutcome::Empty)) => ed.say("No text found", Some(2400)),
+                Ok(Ok(OcrOutcome::NeedsTesseract)) => ed.say(
+                    "Reading text from an unsaved shot needs tesseract. Save it first",
+                    Some(4000),
+                ),
+                Ok(Err(error)) => {
+                    eprintln!("reaper-overlay: annotate OCR failed: {error:#}");
+                    ed.say("Couldn't read text", Some(2400));
+                }
+                Err(_) => ed.say("Couldn't read text", Some(2400)),
+            }
+        });
+    }
+
+    fn open_text(&self, x: f64, y: f64) {
+        self.text_at.set(self.to_image(x, y));
+        self.text_entry.set_text("");
+        self.text_pop
+            .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        self.text_pop.popup();
+    }
+
+    fn commit_text(&self) {
+        let text = self.text_entry.text().trim().to_owned();
+        self.text_pop.popdown();
+        if text.is_empty() {
+            return;
+        }
+        let mark = Mark {
+            shape: Shape::Text {
+                at: self.text_at.get(),
+                text,
+                font: self.font.get(),
+            },
+            color: self.color(),
+            size: self.size.get(),
+        };
+        self.edit(|h| {
+            h.push(mark);
+            true
+        });
+    }
+
+    fn stamp_step(&self, x: f64, y: f64) {
+        let at = self.to_image(x, y);
+        let n = self.history.borrow().current().next_step();
+        let mark = Mark {
+            shape: Shape::Step { at, n },
+            color: self.color(),
+            size: self.size.get(),
+        };
+        self.edit(|h| {
+            h.push(mark);
+            true
+        });
+    }
+
+    fn redacted_base(&self, img: &Image, blurs: &[Area]) -> Result<cairo::ImageSurface> {
+        let mut base = self.base.borrow_mut();
+        if let Some((key, surface)) = base.as_ref() {
+            if key.as_slice() == blurs {
+                return Ok(surface.clone());
+            }
+        }
+        let surface = img.surface_from(img.redacted(blurs))?;
+        *base = Some((blurs.to_vec(), surface.clone()));
+        Ok(surface)
+    }
+
+    /// Paints only the visible part of the redacted image, rendered once per view at device
+    /// resolution: nearest-neighbour from 100 % up so zoomed pixels stay crisp.
+    fn paint_image(&self, img: &Image, f: &Fit, cr: &cairo::Context) -> Result<()> {
+        let dev = self.device_scale();
+        let (cw, ch) = self.canvas_size();
+        let visible = Area {
+            x: f.view.x + (0.0 - f.ox) / f.scale,
+            y: f.view.y + (0.0 - f.oy) / f.scale,
+            w: cw / f.scale,
+            h: ch / f.scale,
+        }
+        .intersect(f.view);
+        let Some([vx, vy, vw, vh]) = visible.pixels(img.width, img.height) else {
+            return Ok(());
+        };
+        let visible = Area {
+            x: f64::from(vx),
+            y: f64::from(vy),
+            w: f64::from(vw),
+            h: f64::from(vh),
+        }
+        .intersect(f.view);
+        let size = (
+            ((visible.w * f.scale * dev).round() as i32).max(1),
+            ((visible.h * f.scale * dev).round() as i32).max(1),
+        );
+        let key = ViewKey {
+            blurs: self.history.borrow().current().blurs(),
+            visible,
+            size,
+        };
+        let mut cache = self.view_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|c| c.key != key) {
+            let base = self.redacted_base(img, &key.blurs)?;
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size.0, size.1)?;
+            {
+                let c = cairo::Context::new(&surface)?;
+                c.scale(f64::from(size.0) / visible.w, f64::from(size.1) / visible.h);
+                c.set_source_surface(&base, -visible.x, -visible.y)?;
+                c.source().set_filter(if f.scale * dev >= 0.999 {
+                    cairo::Filter::Nearest
+                } else {
+                    cairo::Filter::Best
+                });
+                c.paint()?;
+            }
+            let at = (
+                f.ox + (visible.x - f.view.x) * f.scale,
+                f.oy + (visible.y - f.view.y) * f.scale,
+            );
+            *cache = Some(ViewCache { key, surface, at });
+        }
+        if let Some(c) = cache.as_mut() {
+            c.at = (
+                f.ox + (c.key.visible.x - f.view.x) * f.scale,
+                f.oy + (c.key.visible.y - f.view.y) * f.scale,
+            );
+            let snap = |v: f64| (v * dev).round() / dev;
+            cr.save()?;
+            cr.translate(snap(c.at.0), snap(c.at.1));
+            cr.scale(1.0 / dev, 1.0 / dev);
+            cr.set_source_surface(&c.surface, 0.0, 0.0)?;
+            cr.source().set_filter(cairo::Filter::Nearest);
+            cr.paint()?;
+            cr.restore()?;
+        }
+        Ok(())
+    }
+
+    fn draw(&self, cr: &cairo::Context, cw: f64, ch: f64) -> Result<()> {
+        let light = self.theme() == GlassTheme::Light;
+        cr.save()?;
+        glass::rounded_rect(cr, 0.5, 0.5, cw - 1.0, ch - 1.0, WELL_RADIUS);
+        if light {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.06);
+        } else {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.32);
+        }
+        cr.fill_preserve()?;
+        cr.clip();
+        let img = self.image.borrow().clone();
+        if let Some(img) = img {
+            let f = self.fit();
+            self.paint_image(&img, &f, cr)?;
+            let unit = unit_for(img.width, img.height);
+            cr.save()?;
+            cr.rectangle(f.ox, f.oy, f.view.w * f.scale, f.view.h * f.scale);
+            cr.clip();
+            cr.translate(f.ox, f.oy);
+            cr.scale(f.scale, f.scale);
+            cr.translate(-f.view.x, -f.view.y);
+            for mark in &self.history.borrow().current().marks {
+                draw_mark(cr, mark, unit)?;
+            }
+            if let Some(mark) = self.draft.borrow().as_ref() {
+                match mark.shape {
+                    Shape::Blur(a) => {
+                        cr.rectangle(a.x, a.y, a.w, a.h);
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+                        cr.fill_preserve()?;
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+                        cr.set_line_width(1.5 / f.scale);
+                        cr.set_dash(&[6.0 / f.scale, 4.0 / f.scale], 0.0);
+                        cr.stroke()?;
+                    }
+                    _ => draw_mark(cr, mark, unit)?,
+                }
+            }
+            cr.restore()?;
+            if let Some(c) = self.pending_crop.get() {
+                draw_crop_frame(cr, &f, c, (cw, ch))?;
+            }
+        }
+        cr.restore()?;
+        glass::rounded_rect(cr, 0.5, 0.5, cw - 1.0, ch - 1.0, WELL_RADIUS);
+        if light {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+        }
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+        Ok(())
+    }
+}
+
+fn draw_crop_frame(cr: &cairo::Context, f: &Fit, c: Area, (cw, ch): (f64, f64)) -> Result<()> {
+    let x = f.ox + (c.x - f.view.x) * f.scale;
+    let y = f.oy + (c.y - f.view.y) * f.scale;
+    let (w, h) = (c.w * f.scale, c.h * f.scale);
+    cr.save()?;
+    cr.set_fill_rule(cairo::FillRule::EvenOdd);
+    cr.rectangle(0.0, 0.0, cw, ch);
+    cr.rectangle(x, y, w, h);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.52);
+    cr.fill()?;
+    cr.rectangle(x.round() + 0.5, y.round() + 0.5, w.round(), h.round());
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+    cr.set_line_width(3.0);
+    cr.set_line_cap(cairo::LineCap::Round);
+    let arm = 10.0_f64.min(w * 0.5).min(h * 0.5);
+    for (px, py, sx, sy) in [
+        (x, y, 1.0, 1.0),
+        (x + w, y, -1.0, 1.0),
+        (x, y + h, 1.0, -1.0),
+        (x + w, y + h, -1.0, -1.0),
+    ] {
+        cr.move_to(px + sx * arm, py);
+        cr.line_to(px, py);
+        cr.line_to(px, py + sy * arm);
+    }
+    cr.stroke()?;
+    cr.restore()?;
+    Ok(())
+}
+
+fn chip(label: &str, tip: &str) -> Button {
+    let btn = Button::with_label(label);
+    btn.add_css_class("tray-chip");
+    btn.add_css_class("qa-chip");
+    btn.set_valign(Align::Center);
+    btn.set_tooltip_text(Some(tip));
+    btn
+}
+
+fn icon_chip(icon: Icon, label: &str, class: &str) -> Button {
+    let row = GtkBox::new(Orientation::Horizontal, 6);
+    row.append(IconView::new(icon).widget());
+    row.append(&Label::new(Some(label)));
+    let btn = Button::new();
+    btn.set_child(Some(&row));
+    btn.add_css_class(class);
+    btn.set_valign(Align::Center);
+    btn.update_property(&[A11y::Label(label)]);
+    btn
+}
+
+fn swatch(index: usize, current: &Rc<Cell<usize>>) -> (Button, DrawingArea) {
+    let (name, color) = SWATCHES[index];
+    let area = DrawingArea::new();
+    area.set_content_width(22);
+    area.set_content_height(22);
+    area.set_can_target(false);
+    let current = Rc::clone(current);
+    area.set_draw_func(move |area, cr, w, h| {
+        let (cx, cy) = (f64::from(w) * 0.5, f64::from(h) * 0.5);
+        let ink = Rgba::from(area.color());
+        cr.new_sub_path();
+        cr.arc(cx, cy, 7.0, 0.0, TAU);
+        color.set(cr);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(ink.r, ink.g, ink.b, 0.22);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        if current.get() == index {
+            cr.new_sub_path();
+            cr.arc(cx, cy, 10.0, 0.0, TAU);
+            cr.set_source_rgba(ink.r, ink.g, ink.b, 0.92);
+            cr.set_line_width(2.0);
+            let _ = cr.stroke();
+        }
+    });
+    let btn = Button::new();
+    btn.set_child(Some(&area));
+    btn.add_css_class("qa-swatch");
+    btn.set_tooltip_text(Some(&format!("{name}  {}", index + 1)));
+    btn.update_property(&[A11y::Label(name)]);
+    (btn, area)
+}
+
+/// The smallest output: the first frame always fits whichever one Hyprland maps it on.
+fn smallest_monitor() -> (i32, i32) {
+    let Some(display) = gdk::Display::default() else {
+        return (1920, 1080);
+    };
+    let monitors = display.monitors();
+    (0..monitors.n_items())
+        .filter_map(|i| monitors.item(i)?.downcast::<gdk::Monitor>().ok())
+        .map(|m| {
+            let g = m.geometry();
+            (g.width(), g.height())
+        })
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .min_by_key(|(w, h)| i64::from(*w) * i64::from(*h))
+        .unwrap_or((1920, 1080))
+}
+
+/// Invisible strips along the window's edges and corners that start a compositor resize:
+/// the window has no decorations, so it carries its own grab handles.
+fn add_resize_handles(win: &ApplicationWindow, frame: &Overlay) {
+    let edges = [
+        (
+            gdk::SurfaceEdge::North,
+            Align::Fill,
+            Align::Start,
+            "n-resize",
+        ),
+        (gdk::SurfaceEdge::South, Align::Fill, Align::End, "s-resize"),
+        (
+            gdk::SurfaceEdge::West,
+            Align::Start,
+            Align::Fill,
+            "w-resize",
+        ),
+        (gdk::SurfaceEdge::East, Align::End, Align::Fill, "e-resize"),
+        (
+            gdk::SurfaceEdge::NorthWest,
+            Align::Start,
+            Align::Start,
+            "nw-resize",
+        ),
+        (
+            gdk::SurfaceEdge::NorthEast,
+            Align::End,
+            Align::Start,
+            "ne-resize",
+        ),
+        (
+            gdk::SurfaceEdge::SouthWest,
+            Align::Start,
+            Align::End,
+            "sw-resize",
+        ),
+        (
+            gdk::SurfaceEdge::SouthEast,
+            Align::End,
+            Align::End,
+            "se-resize",
+        ),
+    ];
+    for (edge, halign, valign, cursor) in edges {
+        let grip = GtkBox::new(Orientation::Horizontal, 0);
+        grip.add_css_class("qa-resize");
+        grip.set_halign(halign);
+        grip.set_valign(valign);
+        let corner = halign != Align::Fill && valign != Align::Fill;
+        let thick = if corner { 14 } else { 6 };
+        grip.set_size_request(
+            if halign == Align::Fill { -1 } else { thick },
+            if valign == Align::Fill { -1 } else { thick },
+        );
+        grip.set_cursor_from_name(Some(cursor));
+        let press = GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        let weak = win.downgrade();
+        let target = grip.downgrade();
+        press.connect_pressed(move |gesture, _, x, y| {
+            let (Some(win), Some(grip)) = (weak.upgrade(), target.upgrade()) else {
+                return;
+            };
+            if win.is_maximized() {
+                return;
+            }
+            let Some(toplevel) = win
+                .surface()
+                .and_then(|s| s.dynamic_cast::<gdk::Toplevel>().ok())
+            else {
+                return;
+            };
+            let Some(device) = gesture.device() else {
+                return;
+            };
+            let at = grip
+                .compute_point(&win, &gtk4::graphene::Point::new(x as f32, y as f32))
+                .map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
+            gesture.set_state(EventSequenceState::Claimed);
+            toplevel.begin_resize(
+                edge,
+                Some(&device),
+                gdk::BUTTON_PRIMARY as i32,
+                at.0,
+                at.1,
+                gesture.current_event_time(),
+            );
+        });
+        grip.add_controller(press);
+        frame.add_overlay(&grip);
+    }
+}
+
+const WINDOW_TITLE: &str = "Reaper Quick Annotate";
+
+/// Floats the editor on Hyprland when no window rule did, so it opens as a centred card at
+/// its own size rather than a tile. Retries briefly: the window reaches Hyprland's client
+/// list a moment after GTK maps it.
+/// The size to float at: the size the window last had, so a window shown again after a
+/// failed export keeps the size the user dragged it to, or its default before the first
+/// allocation.
+fn float_size(current: (i32, i32), default: (i32, i32)) -> (i32, i32) {
+    if current.0 > 0 && current.1 > 0 {
+        current
+    } else {
+        default
+    }
+}
+
+fn float_on_hyprland(size: (i32, i32)) {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    glib::spawn_future_local(async move {
+        for _ in 0..6 {
+            let found = gio::spawn_blocking(move || hypr::float_own_window(WINDOW_TITLE, size))
+                .await
+                .ok()
+                .flatten();
+            if found.is_some() {
+                return;
+            }
+            glib::timeout_future(Duration::from_millis(60)).await;
+        }
+    });
+}
+
+/// Opens Quick-Annotate on `source` in its own floating window: a real toplevel, so
+/// Super+Q closes it, its edges resize it and it maximizes like any app. The window shows at
+/// once; the pixels decode behind it. A draft is deleted the moment the window closes.
+pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Source) {
+    if gdk::Display::default().is_none() {
+        discard_draft(&source, &runtime_dir());
+        crate::open_studio_window();
+        return;
+    }
+    let dims = Pixbuf::file_info(&source.path)
+        .map(|(_, w, h)| (w, h))
+        .filter(|(w, h)| *w > 0 && *h > 0);
+    let Some(dims) = dims else {
+        discard_draft(&source, &runtime_dir());
+        crate::show_shot_status(app, "Couldn't open that screenshot");
+        return;
+    };
+
+    let (cw, ch) = canvas_size(dims, smallest_monitor());
+    let win = ApplicationWindow::builder()
+        .application(app)
+        .title(WINDOW_TITLE)
+        .decorated(false)
+        .resizable(true)
+        .default_width(cw + 2 * PAD as i32)
+        .default_height(ch + (2.0 * PAD + TOPBAR_H + TOOLBAR_H + 12.0) as i32)
+        .build();
+    win.add_css_class("reaper-window");
+    win.add_css_class("reaper-annotate-window");
+    crate::current_theme().apply_class(&win);
+    win.set_size_request(MIN_W as i32, MIN_H as i32);
+
+    let body = GtkBox::new(Orientation::Vertical, 8);
+    body.add_css_class("qa-body");
+
+    let top = GtkBox::new(Orientation::Horizontal, 4);
+    top.add_css_class("qa-topbar");
+    let cancel_btn = Button::new();
+    cancel_btn.set_child(Some(IconView::new(Icon::Close).widget()));
+    cancel_btn.add_css_class("qa-cancel");
+    cancel_btn.set_valign(Align::Center);
+    cancel_btn.update_property(&[A11y::Label("Cancel")]);
+    crate::attach_custom_tooltip(&cancel_btn, "Cancel", "Esc · Super+Q · discards this shot");
+    top.append(&cancel_btn);
+    let titles = GtkBox::new(Orientation::Horizontal, 8);
+    titles.set_valign(Align::Center);
+    let title = Label::new(Some("Quick Annotate"));
+    title.add_css_class("qa-title");
+    let dims_label = Label::new(None);
+    dims_label.add_css_class("qa-dims");
+    titles.append(&title);
+    titles.append(&dims_label);
+    top.append(&titles);
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    top.append(&spacer);
+
+    let zoom_group = GtkBox::new(Orientation::Horizontal, 0);
+    zoom_group.add_css_class("qa-zoom");
+    zoom_group.set_valign(Align::Center);
+    let zoom_out = Button::with_label("−");
+    let zoom_label = Label::new(Some("Fit"));
+    zoom_label.add_css_class("qa-zoom-label");
+    let zoom_reset = Button::new();
+    zoom_reset.set_child(Some(&zoom_label));
+    let zoom_in = Button::with_label("+");
+    let zoom_fit = Button::with_label("Fit");
+    for (b, t, d) in [
+        (&zoom_out, "Zoom out", "−  ·  Ctrl+scroll"),
+        (&zoom_reset, "Actual pixels", "Ctrl+1 · click again to fit"),
+        (&zoom_in, "Zoom in", "+  ·  Ctrl+scroll"),
+        (&zoom_fit, "Fit", "0 · Space+drag or middle-drag pans"),
+    ] {
+        b.add_css_class("qa-zoom-btn");
+        crate::attach_custom_tooltip(b, t, d);
+        zoom_group.append(b);
+    }
+    top.append(&zoom_group);
+    top.append(&crate::divider());
+    let (expand_btn, expand_view) =
+        crate::pill_button(Icon::Maximize, "Expand", "F · double-click the title bar");
+    expand_btn.add_css_class("qa-expand");
+    top.append(&expand_btn);
+    let ocr_btn = chip(
+        "OCR",
+        "Copy the text in this shot (redactions stay redacted)",
+    );
+    let pin_btn = chip("Pin", "Save and float it above every window");
+    let studio_btn = chip("Studio", "Save, then backdrops and frames in Reaper Studio");
+    for b in [&ocr_btn, &pin_btn, &studio_btn] {
+        top.append(b);
+    }
+    let save_btn = icon_chip(Icon::Save, "Save", "qa-save");
+    crate::attach_custom_tooltip(&save_btn, "Save", "Ctrl+S · keeps it in Recent Captures");
+    let copy_btn = icon_chip(Icon::Copy, "Copy", "qa-copy");
+    crate::attach_custom_tooltip(&copy_btn, "Copy", "Enter · Ctrl+C · full resolution");
+    top.append(&save_btn);
+    top.append(&copy_btn);
+    let handle = WindowHandle::new();
+    handle.set_child(Some(&top));
+    body.append(&handle);
+
+    let canvas = DrawingArea::new();
+    canvas.add_css_class("qa-canvas");
+    canvas.set_hexpand(true);
+    canvas.set_vexpand(true);
+    canvas.set_content_width(cw.min(320));
+    canvas.set_content_height(ch.min(200));
+    canvas.set_focusable(true);
+    body.append(&canvas);
+
+    let bar = GtkBox::new(Orientation::Horizontal, 2);
+    bar.add_css_class("qa-toolbar");
+    let mut tools = Vec::new();
+    for tool in Tool::ALL {
+        let (btn, _) = crate::pill_button(tool.icon(), tool.title(), tool.hint());
+        btn.add_css_class("qa-tool");
+        bar.append(&btn);
+        tools.push((tool, btn));
+    }
+    bar.append(&crate::divider());
+    let color = Rc::new(Cell::new(0));
+    let mut swatch_buttons = Vec::new();
+    let mut swatches = Vec::new();
+    for index in 0..SWATCHES.len() {
+        let (btn, area) = swatch(index, &color);
+        bar.append(&btn);
+        swatch_buttons.push(btn);
+        swatches.push(area);
+    }
+    let size_label = Label::new(Some(Size::default().label()));
+    let size_btn = Button::new();
+    size_btn.set_child(Some(&size_label));
+    size_btn.add_css_class("pill-btn");
+    size_btn.add_css_class("qa-size");
+    crate::attach_custom_tooltip(&size_btn, "Stroke size", "S · Small · Medium · Large");
+    bar.append(&size_btn);
+    let font_box = GtkBox::new(Orientation::Horizontal, 3);
+    font_box.add_css_class("qa-fonts");
+    font_box.set_valign(Align::Center);
+    let mut fonts = Vec::new();
+    for font in TextFont::ALL {
+        let btn = Button::with_label(font.label());
+        btn.add_css_class("qa-font");
+        btn.add_css_class(font.css());
+        btn.set_tooltip_text(Some(font.family()));
+        font_box.append(&btn);
+        fonts.push((font, btn));
+    }
+    let font_row = Revealer::builder()
+        .transition_type(RevealerTransitionType::SlideRight)
+        .transition_duration(160)
+        .child(&font_box)
+        .reveal_child(false)
+        .build();
+    bar.append(&font_row);
+    bar.append(&crate::divider());
+    let (undo_btn, _) = crate::pill_button(Icon::Undo, "Undo", "Ctrl+Z");
+    let (redo_btn, _) = crate::pill_button(Icon::Redo, "Redo", "Ctrl+Shift+Z · Ctrl+Y");
+    bar.append(&undo_btn);
+    bar.append(&redo_btn);
+    let status = Label::new(None);
+    status.add_css_class("qa-status");
+    status.set_hexpand(true);
+    status.set_halign(Align::End);
+    status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    bar.append(&status);
+    let apply_btn = chip("Apply crop", "Enter");
+    apply_btn.add_css_class("is-accent");
+    apply_btn.set_visible(false);
+    bar.append(&apply_btn);
+    body.append(&bar);
+
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some("Label"));
+    let text_pop = Popover::builder()
+        .child(&entry)
+        .position(PositionType::Bottom)
+        .has_arrow(false)
+        .build();
+    text_pop.add_css_class("pill-popover");
+    text_pop.add_css_class("qa-text-pop");
+    text_pop.set_parent(&canvas);
+    {
+        let pop = text_pop.clone();
+        canvas.connect_destroy(move |_| pop.unparent());
+    }
+
+    let token = next_token();
+    let ed = Rc::new(Editor {
+        app: app.clone(),
+        client: Rc::clone(client),
+        source,
+        win: win.clone(),
+        canvas: canvas.clone(),
+        dims: Cell::new(dims),
+        image: RefCell::new(None),
+        history: RefCell::new(History::default()),
+        tool: Cell::new(Tool::Arrow),
+        color: Rc::clone(&color),
+        size: Cell::new(Size::default()),
+        font: Cell::new(TextFont::default()),
+        draft: RefCell::new(None),
+        drag_from: Cell::new(None),
+        pending_crop: Cell::new(None),
+        typing: Cell::new(false),
+        text_at: Cell::new((0.0, 0.0)),
+        zoom: Cell::new(None),
+        pan: Cell::new((0.0, 0.0)),
+        pan_from: Cell::new(None),
+        space_down: Cell::new(false),
+        pointer: Cell::new((0.0, 0.0)),
+        base: RefCell::new(None),
+        view_cache: RefCell::new(None),
+        status,
+        dims_label,
+        zoom_label,
+        status_gen: Cell::new(0),
+        tools,
+        swatches,
+        fonts,
+        font_row,
+        size_label,
+        undo_btn: undo_btn.clone(),
+        redo_btn: redo_btn.clone(),
+        apply_btn: apply_btn.clone(),
+        expand_view,
+        text_pop: text_pop.clone(),
+        text_entry: entry.clone(),
+        live: Cell::new(token),
+        queued: Cell::new(None),
+        unreadable: Cell::new(false),
+        exporting: Cell::new(false),
+    });
+
+    let with = |f: fn(&Rc<Editor>)| {
+        let weak = Rc::downgrade(&ed);
+        move |_: &Button| {
+            if let Some(ed) = weak.upgrade() {
+                f(&ed);
+            }
+        }
+    };
+    cancel_btn.connect_clicked(with(|ed| ed.close()));
+    copy_btn.connect_clicked(with(|ed| ed.finish(Commit::Copy)));
+    save_btn.connect_clicked(with(|ed| ed.finish(Commit::Save)));
+    pin_btn.connect_clicked(with(|ed| ed.finish(Commit::Pin)));
+    studio_btn.connect_clicked(with(|ed| ed.finish(Commit::Studio)));
+    ocr_btn.connect_clicked(with(|ed| ed.ocr()));
+    apply_btn.connect_clicked(with(|ed| ed.apply_crop()));
+    expand_btn.connect_clicked(with(|ed| ed.toggle_maximized()));
+    undo_btn.connect_clicked(with(|ed| ed.edit(History::undo)));
+    redo_btn.connect_clicked(with(|ed| ed.edit(History::redo)));
+    zoom_in.connect_clicked(with(|ed| ed.zoom_by(true, None)));
+    zoom_out.connect_clicked(with(|ed| ed.zoom_by(false, None)));
+    zoom_fit.connect_clicked(with(|ed| ed.set_zoom(None, None)));
+    zoom_reset.connect_clicked(with(|ed| {
+        let actual = ed.zoom.get().is_some_and(|z| (z - 1.0).abs() < 1e-3);
+        ed.set_zoom(if actual { None } else { Some(1.0) }, None);
+    }));
+    size_btn.connect_clicked(with(|ed| {
+        ed.size.set(ed.size.get().next());
+        ed.sync();
+    }));
+
+    {
+        let weak = Rc::downgrade(&ed);
+        canvas.set_draw_func(move |_, cr, w, h| {
+            if let Some(ed) = weak.upgrade() {
+                if let Err(error) = ed.draw(cr, f64::from(w), f64::from(h)) {
+                    eprintln!("reaper-overlay: annotate draw failed: {error:#}");
+                }
+            }
+        });
+        let weak = Rc::downgrade(&ed);
+        canvas.connect_resize(move |_, _, _| {
+            if let Some(ed) = weak.upgrade() {
+                ed.sync_zoom();
+            }
+        });
+    }
+    for (tool, btn) in &ed.tools {
+        let weak = Rc::downgrade(&ed);
+        let tool = *tool;
+        btn.connect_clicked(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.set_tool(tool);
+            }
+        });
+    }
+    for (font, btn) in &ed.fonts {
+        let weak = Rc::downgrade(&ed);
+        let font = *font;
+        btn.connect_clicked(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.font.set(font);
+                ed.sync();
+            }
+        });
+    }
+    for (index, btn) in swatch_buttons.iter().enumerate() {
+        let weak = Rc::downgrade(&ed);
+        btn.connect_clicked(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.color.set(index);
+                ed.sync();
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ed);
+        entry.connect_activate(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.commit_text();
+            }
+        });
+        let weak = Rc::downgrade(&ed);
+        text_pop.connect_show(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.typing.set(true);
+                ed.text_entry.grab_focus();
+            }
+        });
+        let weak = Rc::downgrade(&ed);
+        text_pop.connect_closed(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.typing.set(false);
+                ed.canvas.grab_focus();
+            }
+        });
+    }
+
+    let motion = EventControllerMotion::new();
+    {
+        let weak = Rc::downgrade(&ed);
+        motion.connect_motion(move |_, x, y| {
+            if let Some(ed) = weak.upgrade() {
+                ed.pointer.set((x, y));
+            }
+        });
+    }
+    canvas.add_controller(motion);
+
+    let drag = GestureDrag::new();
+    drag.set_button(gdk::BUTTON_PRIMARY);
+    {
+        let weak = Rc::downgrade(&ed);
+        drag.connect_drag_begin(move |_, x, y| {
+            let Some(ed) = weak.upgrade() else {
+                return;
+            };
+            if ed.image.borrow().is_none() {
+                return;
+            }
+            if ed.space_down.get() {
+                ed.pan_from.set(Some(ed.pan.get()));
+                ed.canvas.set_cursor_from_name(Some("grabbing"));
+                return;
+            }
+            let p = ed.to_image(x, y);
+            ed.drag_from.set(Some(p));
+            match ed.tool.get() {
+                t if t.is_click() => ed.drag_from.set(None),
+                Tool::Crop => ed.pending_crop.set(Some(Area::between(p, p))),
+                tool => {
+                    *ed.draft.borrow_mut() = Shape::dragged(tool, p, p).map(|shape| Mark {
+                        shape,
+                        color: ed.color(),
+                        size: ed.size.get(),
+                    });
+                }
+            }
+            ed.canvas.queue_draw();
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ed);
+        drag.connect_drag_update(move |gesture, dx, dy| {
+            let (Some(ed), Some((sx, sy))) = (weak.upgrade(), gesture.start_point()) else {
+                return;
+            };
+            if let Some((px, py)) = ed.pan_from.get() {
+                ed.pan.set((px, py));
+                ed.pan_by(dx, dy);
+                return;
+            }
+            let Some(a) = ed.drag_from.get() else {
+                return;
+            };
+            let b = ed.to_image(sx + dx, sy + dy);
+            if ed.tool.get() == Tool::Crop {
+                ed.pending_crop.set(Some(Area::between(a, b)));
+                ed.apply_btn.set_visible(true);
+            } else if let Some(mark) = ed.draft.borrow_mut().as_mut() {
+                if let Some(shape) = Shape::dragged(ed.tool.get(), a, b) {
+                    mark.shape = shape;
+                }
+            }
+            ed.canvas.queue_draw();
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ed);
+        drag.connect_drag_end(move |gesture, dx, dy| {
+            let Some(ed) = weak.upgrade() else {
+                return;
+            };
+            if ed.pan_from.take().is_some() {
+                ed.sync();
+                return;
+            }
+            ed.drag_from.set(None);
+            let tool = ed.tool.get();
+            if tool.is_click() {
+                if let Some((sx, sy)) = gesture.start_point().filter(|_| dx.hypot(dy) < 4.0) {
+                    if ed.image.borrow().is_some() {
+                        if tool == Tool::Text {
+                            ed.open_text(sx, sy);
+                        } else {
+                            ed.stamp_step(sx, sy);
+                        }
+                    }
+                }
+                return;
+            }
+            let min = 3.0 / ed.fit().scale;
+            if let Some(c) = ed.pending_crop.get() {
+                if c.w < min || c.h < min {
+                    ed.pending_crop.set(None);
+                }
+            }
+            let draft = ed.draft.borrow_mut().take();
+            match draft {
+                Some(mark) if mark.shape.is_meaningful(min) => ed.edit(|h| {
+                    h.push(mark);
+                    true
+                }),
+                _ => ed.sync(),
+            }
+        });
+    }
+    canvas.add_controller(drag);
+
+    let middle = GestureDrag::new();
+    middle.set_button(gdk::BUTTON_MIDDLE);
+    {
+        let weak = Rc::downgrade(&ed);
+        middle.connect_drag_begin(move |_, _, _| {
+            if let Some(ed) = weak.upgrade() {
+                ed.pan_from.set(Some(ed.pan.get()));
+                ed.canvas.set_cursor_from_name(Some("grabbing"));
+            }
+        });
+        let weak = Rc::downgrade(&ed);
+        middle.connect_drag_update(move |_, dx, dy| {
+            if let Some(ed) = weak.upgrade() {
+                if let Some(start) = ed.pan_from.get() {
+                    ed.pan.set(start);
+                    ed.pan_by(dx, dy);
+                }
+            }
+        });
+        let weak = Rc::downgrade(&ed);
+        middle.connect_drag_end(move |_, _, _| {
+            if let Some(ed) = weak.upgrade() {
+                ed.pan_from.set(None);
+                ed.sync();
+            }
+        });
+    }
+    canvas.add_controller(middle);
+
+    let scroll = EventControllerScroll::new(EventControllerScrollFlags::BOTH_AXES);
+    {
+        let weak = Rc::downgrade(&ed);
+        scroll.connect_scroll(move |ctrl, dx, dy| {
+            let Some(ed) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let ctrl_held = ctrl
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+            if ctrl_held {
+                if dy.abs() > f64::EPSILON {
+                    ed.zoom_by(dy < 0.0, Some(ed.pointer.get()));
+                }
+                return glib::Propagation::Stop;
+            }
+            if ed.zoom.get().is_none() {
+                return glib::Propagation::Proceed;
+            }
+            let step = if ctrl.unit() == gdk::ScrollUnit::Wheel {
+                40.0
+            } else {
+                1.0
+            };
+            ed.pan_by(-dx * step, -dy * step);
+            glib::Propagation::Stop
+        });
+    }
+    canvas.add_controller(scroll);
+
+    let keys = EventControllerKey::new();
+    keys.set_propagation_phase(PropagationPhase::Capture);
+    {
+        let weak = Rc::downgrade(&ed);
+        keys.connect_key_released(move |_, key, _, _| {
+            if key == gdk::Key::space {
+                if let Some(ed) = weak.upgrade() {
+                    ed.space_down.set(false);
+                    ed.sync();
+                }
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ed);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let Some(ed) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if ed.typing.get() {
+                return glib::Propagation::Proceed;
+            }
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            match key {
+                gdk::Key::Escape => {
+                    if ed.pending_crop.take().is_some() {
+                        ed.sync();
+                    } else {
+                        ed.close();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    if ed.pending_crop.get().is_some() {
+                        ed.apply_crop();
+                    } else {
+                        ed.finish(Commit::Copy);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::space => {
+                    if !ed.space_down.replace(true) {
+                        ed.sync();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => {
+                    ed.zoom_by(true, None);
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::minus | gdk::Key::KP_Subtract => {
+                    ed.zoom_by(false, None);
+                    return glib::Propagation::Stop;
+                }
+                _ => {}
+            }
+            let Some(ch) = key.to_lower().to_unicode() else {
+                return glib::Propagation::Proceed;
+            };
+            match (ctrl, ch) {
+                (true, 'z') if shift => ed.edit(History::redo),
+                (true, 'z') => ed.edit(History::undo),
+                (true, 'y') => ed.edit(History::redo),
+                (true, 'c') => ed.finish(Commit::Copy),
+                (true, 's') => ed.finish(Commit::Save),
+                (true, '0') => ed.set_zoom(None, None),
+                (true, '1') => ed.set_zoom(Some(1.0), None),
+                (false, '0') if !alt => ed.set_zoom(None, None),
+                (false, '1'..='5') if !alt => {
+                    let index = (ch as usize).saturating_sub('1' as usize);
+                    ed.color.set(index);
+                    ed.sync();
+                }
+                (false, 'f') if !alt => ed.toggle_maximized(),
+                (false, 's') if !alt => {
+                    ed.size.set(ed.size.get().next());
+                    ed.sync();
+                }
+                (false, c) if !alt => match Tool::from_key(c) {
+                    Some(tool) => ed.set_tool(tool),
+                    None => return glib::Propagation::Proceed,
+                },
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+    }
+    win.add_controller(keys);
+
+    {
+        let keep = RefCell::new(Some(Rc::clone(&ed)));
+        win.connect_close_request(move |_| {
+            if let Some(ed) = keep.borrow_mut().take() {
+                ed.shutdown();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ed);
+        win.connect_maximized_notify(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.sync();
+            }
+        });
+        let weak = Rc::downgrade(&ed);
+        win.connect_map(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.canvas.grab_focus();
+                ed.sync();
+                let current = (ed.win.width(), ed.win.height());
+                float_on_hyprland(float_size(current, ed.win.default_size()));
+            }
+        });
+    }
+
+    let frame = Overlay::new();
+    frame.set_child(Some(&glass::glass_surface(
+        &body,
+        22.0,
+        &crate::theme_cell(),
+    )));
+    add_resize_handles(&win, &frame);
+    win.set_child(Some(&frame));
+    ed.say_dims();
+    ed.say_hint();
+    ed.sync();
+    win.present();
+
+    let weak = Rc::downgrade(&ed);
+    let path = ed.source.path.clone();
+    glib::spawn_future_local(async move {
+        let decoded = gio::spawn_blocking(move || Image::load(&path)).await;
+        let Some(ed) = weak.upgrade().filter(|ed| ed.alive(token)) else {
+            return;
+        };
+        match decoded {
+            Ok(Ok(img)) => {
+                ed.dims.set((img.width, img.height));
+                *ed.image.borrow_mut() = Some(Arc::new(img));
+                ed.say_dims();
+                ed.sync();
+                if let Some(kind) = ed.queued.take() {
+                    ed.finish(kind);
+                } else {
+                    ed.say_hint();
+                }
+            }
+            Ok(Err(error)) => {
+                eprintln!("reaper-overlay: annotate decode failed: {error:#}");
+                ed.unreadable.set(true);
+                ed.queued.set(None);
+                ed.say("Couldn't read this screenshot", None);
+            }
+            Err(_) => {
+                ed.unreadable.set(true);
+                ed.queued.set(None);
+                ed.say("Couldn't read this screenshot", None);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    type Res = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// A 64×48 image: left half pure red, right half a 1px black/white checkerboard.
+    fn fixture() -> Image {
+        let (w, h) = (64, 48);
+        let stride = w * 4;
+        let mut data = vec![0u8; stride * h];
+        for y in 0..h {
+            for (x, p) in data[y * stride..(y + 1) * stride]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *p = if x < w / 2 {
+                    u32::to_ne_bytes(0xffff_0000)
+                } else if (x + y) % 2 == 0 {
+                    u32::to_ne_bytes(0xff00_0000)
+                } else {
+                    u32::to_ne_bytes(0xffff_ffff)
+                };
+            }
+        }
+        Image {
+            width: w as i32,
+            height: h as i32,
+            stride,
+            data,
+        }
+    }
+
+    fn pixel(s: &mut cairo::ImageSurface, x: usize, y: usize) -> u32 {
+        let stride = s.stride() as usize;
+        s.data()
+            .ok()
+            .and_then(|d| {
+                let p: [u8; 4] = d[y * stride + x * 4..y * stride + x * 4 + 4]
+                    .try_into()
+                    .ok()?;
+                Some(u32::from_ne_bytes(p))
+            })
+            .unwrap_or(0)
+    }
+
+    fn mark(shape: Shape, color: Rgba) -> Mark {
+        Mark {
+            shape,
+            color,
+            size: Size::Medium,
+        }
+    }
+
+    #[test]
+    fn flatten_is_one_to_one_and_untouched_without_marks() -> Res {
+        let img = fixture();
+        let mut out = flatten(&img, &Snapshot::default())?;
+        assert_eq!((out.width(), out.height()), (64, 48));
+        assert_eq!(pixel(&mut out, 3, 3), 0xffff_0000);
+        assert_eq!(pixel(&mut out, 40, 10), 0xff00_0000);
+        assert_eq!(pixel(&mut out, 41, 10), 0xffff_ffff);
+        Ok(())
+    }
+
+    #[test]
+    fn redaction_destroys_every_original_pixel_inside_and_spares_outside() -> Res {
+        let img = fixture();
+        let area = Area {
+            x: 32.0,
+            y: 0.0,
+            w: 32.0,
+            h: 48.0,
+        };
+        let snap = Snapshot {
+            marks: vec![mark(Shape::Blur(area), SWATCHES[0].1)],
+            crop: None,
+        };
+        let mut out = flatten(&img, &snap)?;
+        let block = block_size(area, unit_for(64, 48));
+        assert!(block >= 10, "block {block}");
+        let mut seen = std::collections::HashSet::new();
+        for y in 0..48 {
+            for x in 32..64 {
+                let p = pixel(&mut out, x, y);
+                assert!(
+                    p != 0xff00_0000 && p != 0xffff_ffff,
+                    "({x},{y}) still holds an original checker pixel"
+                );
+                seen.insert(p);
+            }
+        }
+        assert!(
+            seen.len() <= 16,
+            "mosaic has {} distinct colours",
+            seen.len()
+        );
+        assert_eq!(pixel(&mut out, 31, 20), 0xffff_0000, "outside stays");
+        assert_eq!(img.data, fixture().data, "source pixels aren't modified");
+        let mut again = flatten(&img, &snap)?;
+        assert_eq!(
+            pixel(&mut again, 40, 20),
+            pixel(&mut out, 40, 20),
+            "deterministic"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pixelate_fills_each_block_with_one_colour() {
+        let mut img = fixture();
+        pixelate(&mut img.data, img.stride, [32, 0, 32, 48], 16);
+        let at = |x: usize, y: usize| {
+            let i = y * img.stride + x * 4;
+            [
+                img.data[i],
+                img.data[i + 1],
+                img.data[i + 2],
+                img.data[i + 3],
+            ]
+        };
+        for (bx, by) in [(32, 0), (48, 16), (32, 32)] {
+            let first = at(bx, by);
+            for y in by..by + 16 {
+                for x in bx..bx + 16 {
+                    assert_eq!(at(x, y), first);
+                }
+            }
+        }
+        assert_eq!(at(0, 0), u32::to_ne_bytes(0xffff_0000));
+    }
+
+    #[test]
+    fn arrow_and_rect_paint_their_colour_where_expected() -> Res {
+        let blue = SWATCHES[2].1;
+        let img = Image::from_surface(&cairo::ImageSurface::create(
+            cairo::Format::ARgb32,
+            400,
+            300,
+        )?)?;
+        let snap = Snapshot {
+            marks: vec![
+                mark(
+                    Shape::Arrow {
+                        from: (40.0, 150.0),
+                        to: (360.0, 150.0),
+                    },
+                    blue,
+                ),
+                mark(
+                    Shape::Rect(Area {
+                        x: 100.0,
+                        y: 30.0,
+                        w: 200.0,
+                        h: 60.0,
+                    }),
+                    SWATCHES[0].1,
+                ),
+                mark(
+                    Shape::Highlight(Area {
+                        x: 20.0,
+                        y: 220.0,
+                        w: 100.0,
+                        h: 40.0,
+                    }),
+                    SWATCHES[1].1,
+                ),
+            ],
+            crop: None,
+        };
+        let mut out = flatten(&img, &snap)?;
+        let argb = |p: u32| ((p >> 24) as u8, (p >> 16) as u8, (p >> 8) as u8, p as u8);
+        let (a, r, g, b) = argb(pixel(&mut out, 200, 150));
+        assert!(
+            a == 255 && b > 240 && r < 30 && g > 110,
+            "arrow shaft {r},{g},{b}"
+        );
+        let (a, _, _, _) = argb(pixel(&mut out, 350, 150));
+        assert_eq!(a, 255, "arrow head near the tip");
+        let (a, _, _, _) = argb(pixel(&mut out, 200, 100));
+        assert!(a < 140, "only a soft shadow below the shaft, got {a}");
+        assert_eq!(
+            argb(pixel(&mut out, 200, 20)).0,
+            0,
+            "nothing far from the marks"
+        );
+        let (a, r, _, _) = argb(pixel(&mut out, 200, 30));
+        assert!(a == 255 && r > 240, "rect stroke on its top edge");
+        assert_eq!(argb(pixel(&mut out, 200, 60)).0, 0, "rect is hollow");
+        let (a, ..) = argb(pixel(&mut out, 70, 240));
+        assert!((80..=110).contains(&a), "highlight is translucent: {a}");
+        Ok(())
+    }
+
+    #[test]
+    fn crop_cuts_the_flattened_image_without_scaling() -> Res {
+        let img = fixture();
+        let snap = Snapshot {
+            marks: Vec::new(),
+            crop: Some(Area {
+                x: 30.0,
+                y: 4.0,
+                w: 10.0,
+                h: 6.0,
+            }),
+        };
+        let mut out = flatten(&img, &snap)?;
+        assert_eq!((out.width(), out.height()), (10, 6));
+        assert_eq!(pixel(&mut out, 0, 0), 0xffff_0000);
+        assert_eq!(pixel(&mut out, 2, 0), 0xff00_0000);
+        assert_eq!(pixel(&mut out, 3, 0), 0xffff_ffff);
+        let png = encode_png(&out)?;
+        let decoded = cairo::ImageSurface::create_from_png(&mut io::Cursor::new(png))?;
+        assert_eq!((decoded.width(), decoded.height()), (10, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn undo_and_redo_walk_every_edit_and_new_edits_drop_redo() {
+        let mut h = History::default();
+        assert!(!h.can_undo() && !h.can_redo());
+        let red = SWATCHES[0].1;
+        let rect = |x| {
+            mark(
+                Shape::Rect(Area {
+                    x,
+                    y: 0.0,
+                    w: 5.0,
+                    h: 5.0,
+                }),
+                red,
+            )
+        };
+        h.push(rect(1.0));
+        h.push(rect(2.0));
+        h.set_crop(Some(Area::full(10, 10)));
+        assert_eq!(h.current().marks.len(), 2);
+        assert!(h.undo());
+        assert_eq!(h.current().crop, None);
+        assert!(h.undo());
+        assert_eq!(h.current().marks, vec![rect(1.0)]);
+        assert!(h.redo());
+        assert_eq!(h.current().marks.len(), 2);
+        assert!(h.can_redo());
+        h.push(rect(3.0));
+        assert!(!h.can_redo(), "a new edit drops the redo stack");
+        assert!(h.undo() && h.undo() && h.undo());
+        assert!(h.current().marks.is_empty());
+        assert!(!h.undo());
+        h.set_crop(None);
+        assert!(h.can_redo(), "a no-op edit keeps the redo stack");
+        for i in 0..(HISTORY_CAP + 20) {
+            h.push(rect(i as f64));
+        }
+        let mut n = 0;
+        while h.undo() {
+            n += 1;
+        }
+        assert_eq!(n, HISTORY_CAP);
+    }
+
+    #[test]
+    fn shortcuts_and_tools_round_trip() {
+        for (tool, key) in Tool::ALL
+            .into_iter()
+            .zip(['a', 'r', 'h', 'b', 't', 'n', 'c'])
+        {
+            assert_eq!(Tool::from_key(key), Some(tool));
+        }
+        assert_eq!(Tool::from_key('x'), None);
+        assert_eq!(Size::Small.next().next().next(), Size::Small);
+        assert!(Shape::dragged(Tool::Text, (0.0, 0.0), (9.0, 9.0)).is_none());
+        assert!(Shape::dragged(Tool::Step, (0.0, 0.0), (9.0, 9.0)).is_none());
+        assert!(Tool::Step.is_click() && Tool::Text.is_click() && !Tool::Crop.is_click());
+        let tap = Shape::dragged(Tool::Rect, (5.0, 5.0), (6.0, 6.0));
+        assert!(tap.is_some_and(|s| !s.is_meaningful(3.0)));
+    }
+
+    #[test]
+    fn canvas_keeps_aspect_inside_82_percent_and_the_caps() {
+        let (w, h) = canvas_size((2560, 1440), (1920, 1200));
+        assert!(w as f64 <= MAX_W - 2.0 * PAD && h as f64 <= MAX_H - 2.0 * PAD - TOOLBAR_H);
+        assert!(((w as f64 / h as f64) - 16.0 / 9.0).abs() < 0.01, "{w}x{h}");
+        let (w, h) = canvas_size((4000, 3000), (1280, 720));
+        assert!(w as f64 <= 1280.0 * SCREEN_SHARE && h as f64 <= 720.0 * SCREEN_SHARE);
+        assert_eq!(
+            canvas_size((40, 30), (1920, 1080)),
+            (536, 310),
+            "never below the minimum"
+        );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> io::Result<Self> {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir()
+                .join(format!("reaper-qa-{tag}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folders(root: &Path) -> io::Result<Folders> {
+        let folders = Folders {
+            media: root.join("media"),
+            pictures: root.join("Screenshots"),
+        };
+        fs::create_dir_all(&folders.media)?;
+        fs::create_dir_all(&folders.pictures)?;
+        Ok(folders)
+    }
+
+    #[test]
+    fn commit_overwrites_exactly_the_tracked_copies_privately() -> Res {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new("store")?;
+        let folders = folders(&root.0)?;
+        let shot = folders.media.join("shot-1.png");
+        let twin = folders.pictures.join("Reaper_20270101_000000.png");
+        let lookalike = folders.pictures.join("Reaper_20270101_000001.png");
+        fs::write(&shot, b"secret!")?;
+        fs::write(&twin, b"secret!")?;
+        fs::write(&lookalike, b"secret!")?;
+        let source = Source {
+            path: shot.clone(),
+            media: Some(shot.clone()),
+            picture: Some(twin.clone()),
+            project_id: Some("shot-1".into()),
+            draft: false,
+        };
+
+        let stored = commit_store(b"annotated", &source, &folders, "20270101_000009", "shot-9")?;
+        assert_eq!(
+            stored,
+            Stored {
+                media: shot.clone(),
+                picture: twin.clone(),
+                project_id: "shot-1".into(),
+                fresh: false,
+            }
+        );
+        assert_eq!(fs::read(&shot)?, b"annotated");
+        assert_eq!(
+            fs::read(&twin)?,
+            b"annotated",
+            "the tracked twin is replaced"
+        );
+        assert_eq!(
+            fs::read(&lookalike)?,
+            b"secret!",
+            "a same-size, same-time file is never guessed to be the twin"
+        );
+        assert_eq!(fs::metadata(&shot)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            provenance::read_links(&shot).and_then(|l| l.picture),
+            Some(twin)
+        );
+
+        let outside = root.0.join("elsewhere.png");
+        fs::write(&outside, b"x")?;
+        let ext = Source {
+            path: outside.clone(),
+            ..Source::default()
+        };
+        let stored = commit_store(b"fresh", &ext, &folders, "20270101_000010", "shot-10")?;
+        assert_eq!(stored.media, folders.media.join("shot-10.png"));
+        assert!(stored.fresh);
+        assert_eq!(stored.project_id, "shot-10");
+        assert_eq!(
+            fs::read(&outside)?,
+            b"x",
+            "files outside Reaper are left alone"
+        );
+        assert_eq!(
+            fs::read(folders.pictures.join("Reaper_20270101_000010.png"))?,
+            b"fresh"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_draft_reaches_history_only_on_commit_and_vanishes_on_close() -> Res {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new("draft")?;
+        let folders = folders(&root.0)?;
+        let drafts = root.0.join("runtime");
+        let draft = provenance::write_draft(&drafts, "7", b"raw unredacted")?;
+        assert_eq!(fs::metadata(&draft)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read_dir(&folders.media)?.count(),
+            0,
+            "nothing in history"
+        );
+        assert_eq!(
+            fs::read_dir(&folders.pictures)?.count(),
+            0,
+            "nothing in Pictures"
+        );
+
+        let source = Source::draft(draft.clone());
+        let cancelled = Source::draft(provenance::write_draft(&drafts, "8", b"raw")?);
+        assert!(
+            discard_draft(&cancelled, &drafts),
+            "Esc / × / Super+Q discard"
+        );
+        assert!(!cancelled.path.exists());
+        assert!(
+            !discard_draft(
+                &Source {
+                    draft: false,
+                    ..source.clone()
+                },
+                &drafts
+            ),
+            "a committed capture is never deleted"
+        );
+        let stray = root.0.join("reaper-annotate-draft-x.png");
+        fs::write(&stray, b"x")?;
+        assert!(
+            !discard_draft(&Source::draft(stray.clone()), &drafts),
+            "only files inside the private draft folder"
+        );
+        assert!(stray.exists());
+
+        let stored = commit_store(b"redacted", &source, &folders, "20270101_000011", "shot-11")?;
+        assert!(stored.fresh, "a draft is a new capture");
+        assert_eq!(fs::read(&stored.media)?, b"redacted");
+        assert_eq!(fs::read(&stored.picture)?, b"redacted");
+        assert_eq!(
+            fs::read(&draft)?,
+            b"raw unredacted",
+            "the draft itself isn't reused"
+        );
+        assert!(discard_draft(&source, &drafts));
+        assert_eq!(fs::read_dir(&drafts)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn exports_fold_in_a_pending_crop() {
+        let snap = Snapshot::default();
+        let view = Area::full(64, 48);
+        let pending = Area {
+            x: 10.0,
+            y: 8.0,
+            w: 20.0,
+            h: 12.0,
+        };
+        assert_eq!(snap.with_pending(Some(pending), view).crop, Some(pending));
+        assert_eq!(snap.with_pending(None, view), snap);
+        let tiny = Area { w: 1.0, ..pending };
+        assert_eq!(snap.with_pending(Some(tiny), view).crop, None);
+        let spill = Area {
+            x: 50.0,
+            y: 40.0,
+            w: 40.0,
+            h: 40.0,
+        };
+        assert_eq!(
+            snap.with_pending(Some(spill), view).crop,
+            Some(Area {
+                x: 50.0,
+                y: 40.0,
+                w: 14.0,
+                h: 8.0
+            })
+        );
+    }
+
+    fn decode(png: &[u8]) -> std::result::Result<cairo::ImageSurface, cairo::IoError> {
+        cairo::ImageSurface::create_from_png(&mut io::Cursor::new(png.to_vec()))
+    }
+
+    #[test]
+    fn ocr_only_ever_sees_flattened_cropped_redacted_pixels() -> Res {
+        let img = fixture();
+        let blur = Area {
+            x: 32.0,
+            y: 0.0,
+            w: 32.0,
+            h: 48.0,
+        };
+        let snap = Snapshot {
+            marks: vec![mark(Shape::Blur(blur), SWATCHES[0].1)],
+            crop: None,
+        }
+        .with_pending(
+            Some(Area {
+                x: 28.0,
+                y: 0.0,
+                w: 36.0,
+                h: 48.0,
+            }),
+            Area::full(64, 48),
+        );
+        let root = TempDir::new("ocr")?;
+        let seen = RefCell::new(Vec::new());
+        let (_, by_bridge) = ocr_with(
+            &img,
+            &snap,
+            |png| {
+                seen.borrow_mut().push(png.to_vec());
+                Ok(Some("local".into()))
+            },
+            |_| Ok("bridge".into()),
+            Some(&root.0),
+        )?
+        .ok_or("no recogniser")?;
+        assert!(!by_bridge);
+        let mut local = decode(&seen.borrow()[0])?;
+        assert_eq!((local.width(), local.height()), (36, 48), "crop applied");
+        assert_eq!(
+            pixel(&mut local, 0, 0),
+            0xffff_0000,
+            "left of the redaction"
+        );
+        for x in 4..36 {
+            let p = pixel(&mut local, x, 5);
+            assert!(p != 0xff00_0000 && p != 0xffff_ffff, "({x},5) unredacted");
+        }
+
+        let handed = RefCell::new(None);
+        let (text, by_bridge) = ocr_with(
+            &img,
+            &snap,
+            |_| Ok(None),
+            |path| {
+                *handed.borrow_mut() = Some((path.to_path_buf(), fs::read(path)?));
+                Ok("from bridge".into())
+            },
+            Some(&root.0),
+        )?
+        .ok_or("no recogniser")?;
+        assert!(by_bridge && text == "from bridge");
+        let (path, bytes) = handed.borrow_mut().take().ok_or("bridge not called")?;
+        assert!(
+            path.starts_with(&root.0),
+            "a private copy, not the source file"
+        );
+        assert!(
+            !path.exists(),
+            "the copy is deleted after the bridge answers"
+        );
+        assert_eq!(
+            bytes,
+            seen.borrow()[0],
+            "the bridge gets the same flattened pixels"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn draft_ocr_never_writes_to_the_media_folder() -> Res {
+        let img = fixture();
+        let root = TempDir::new("ocr-draft")?;
+        assert_eq!(ocr_scratch(true, &root.0), None);
+        assert_eq!(ocr_scratch(false, &root.0), Some(root.0.as_path()));
+        let called = Cell::new(false);
+        let answer = ocr_with(
+            &img,
+            &Snapshot::default(),
+            |_| Ok(None),
+            |_| {
+                called.set(true);
+                Ok("bridge".into())
+            },
+            ocr_scratch(true, &root.0),
+        )?;
+        assert!(answer.is_none(), "no tesseract and no fallback for a draft");
+        assert!(!called.get(), "the bridge never sees a draft");
+        assert_eq!(fs::read_dir(&root.0)?.count(), 0, "nothing written");
+
+        let staged = RefCell::new(None);
+        let answer = ocr_with(
+            &img,
+            &Snapshot::default(),
+            |_| Ok(None),
+            |path| {
+                *staged.borrow_mut() = Some(path.to_path_buf());
+                Ok("bridge".into())
+            },
+            ocr_scratch(false, &root.0),
+        )?;
+        assert_eq!(answer, Some(("bridge".into(), true)));
+        let staged = staged.borrow_mut().take().ok_or("bridge not called")?;
+        assert!(
+            staged.starts_with(&root.0),
+            "a saved shot stages in the folder"
+        );
+        assert_eq!(fs::read_dir(&root.0)?.count(), 0, "and cleans it up");
+        assert!(ocr_scratch_name(42, 3).starts_with(provenance::OCR_SCRATCH_PREFIX));
+        Ok(())
+    }
+
+    #[test]
+    fn commits_wait_for_the_decode_and_close_only_after_saving() -> Res {
+        assert_eq!(commit_step(false, false, false), CommitStep::Queue);
+        assert_eq!(commit_step(true, false, false), CommitStep::Run);
+        assert_eq!(commit_step(false, true, false), CommitStep::Unreadable);
+        assert_eq!(commit_step(true, false, true), CommitStep::Busy);
+        assert_eq!(commit_step(false, false, true), CommitStep::Busy);
+        assert_eq!(after_export(true, true), AfterExport::Close);
+        assert_eq!(after_export(false, true), AfterExport::Reopen);
+        assert_eq!(after_export(false, false), AfterExport::Report);
+
+        let root = TempDir::new("commit-fail")?;
+        let drafts = root.0.join("runtime");
+        let draft = provenance::write_draft(&drafts, "9", b"raw")?;
+        let blocked = root.0.join("not-a-folder");
+        fs::write(&blocked, b"x")?;
+        let folders = Folders {
+            media: blocked.join("media"),
+            pictures: root.0.join("pictures"),
+        };
+        let source = Source::draft(draft.clone());
+        assert!(commit_store(b"png", &source, &folders, "20270101_000012", "shot-12").is_err());
+        assert!(draft.exists(), "a failed commit leaves the draft to retry");
+
+        let media = root.0.join("media");
+        let pictures = root.0.join("pictures");
+        fs::create_dir_all(media.join("shot-13.links.json"))?;
+        let folders = Folders {
+            media: media.clone(),
+            pictures: pictures.clone(),
+        };
+        let pngs = |dir: &Path| -> std::io::Result<usize> {
+            Ok(fs::read_dir(dir)?
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+                .count())
+        };
+        for _ in 0..2 {
+            assert!(
+                commit_store(b"png", &source, &folders, "20270101_000013", "shot-13").is_err(),
+                "the sidecar can't be written"
+            );
+            assert_eq!(pngs(&media)?, 0, "the fresh media file is removed");
+            assert_eq!(pngs(&pictures)?, 0, "the fresh picture is removed");
+        }
+        assert!(draft.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reopened_editor_floats_at_its_last_size() {
+        assert_eq!(float_size((900, 600), (1200, 800)), (900, 600));
+        assert_eq!(float_size((0, 0), (1200, 800)), (1200, 800));
+    }
+
+    #[test]
+    fn step_stamps_count_up_and_paint_a_badge() -> Res {
+        let mut snap = Snapshot::default();
+        assert_eq!(snap.next_step(), 1);
+        for n in 1..=3 {
+            snap.marks.push(mark(
+                Shape::Step {
+                    at: (40.0 + 60.0 * f64::from(n), 60.0),
+                    n,
+                },
+                SWATCHES[2].1,
+            ));
+        }
+        assert_eq!(snap.next_step(), 4);
+        snap.marks.remove(1);
+        assert_eq!(
+            snap.next_step(),
+            4,
+            "numbers never repeat after an undo of the middle"
+        );
+        let img = Image::from_surface(&cairo::ImageSurface::create(
+            cairo::Format::ARgb32,
+            300,
+            120,
+        )?)?;
+        let mut out = flatten(&img, &snap)?;
+        let p = pixel(&mut out, 100 + 6, 60);
+        assert_eq!(p >> 24, 0xff, "badge is opaque");
+        assert!(
+            ((p >> 8) & 0xff) > 0x60 && (p & 0xff) > 0xe0,
+            "badge is the blue swatch"
+        );
+        let centre = pixel(&mut out, 100, 60);
+        assert_ne!(centre, p, "a numeral is drawn in the middle");
+        assert_eq!(pixel(&mut out, 5, 5) >> 24, 0, "nothing far away");
+        assert_eq!(step_ink(SWATCHES[1].1), Rgba::rgb8(0x14, 0x14, 0x16, 1.0));
+        assert_eq!(step_ink(SWATCHES[2].1), Rgba::new(1.0, 1.0, 1.0, 1.0));
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_and_pan_stay_in_bounds() {
+        assert_eq!(zoom_step(1.0, true), 1.5);
+        assert_eq!(zoom_step(1.0, false), 0.75);
+        assert_eq!(zoom_step(0.8, true), 1.0);
+        assert_eq!(zoom_step(ZOOM_MAX, true), ZOOM_MAX);
+        assert_eq!(zoom_step(ZOOM_MIN, false), ZOOM_MIN);
+        assert_eq!(
+            clamp_pan((50.0, 50.0), (400.0, 300.0), (800.0, 600.0)),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            clamp_pan((500.0, -500.0), (1000.0, 900.0), (800.0, 600.0)),
+            (100.0, -150.0)
+        );
+        assert_eq!(
+            clamp_pan((-20.0, 10.0), (1000.0, 900.0), (800.0, 600.0)),
+            (-20.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn every_label_font_draws_text() -> Res {
+        for font in TextFont::ALL {
+            let img = Image::from_surface(&cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                260,
+                80,
+            )?)?;
+            let snap = Snapshot {
+                marks: vec![mark(
+                    Shape::Text {
+                        at: (10.0, 10.0),
+                        text: "Ship it".into(),
+                        font,
+                    },
+                    SWATCHES[4].1,
+                )],
+                crop: None,
+            };
+            let mut out = flatten(&img, &snap)?;
+            let inked = (0..80)
+                .flat_map(|y| (0..260).map(move |x| (x, y)))
+                .filter(|&(x, y)| pixel(&mut out, x, y) >> 24 > 0)
+                .count();
+            assert!(inked > 200, "{font:?} drew {inked} px");
+        }
+        Ok(())
+    }
+}

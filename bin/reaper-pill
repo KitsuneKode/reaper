@@ -77,66 +77,117 @@ CSS = """
 window, .pill-window {
   background: transparent;
 }
+.pill-pad {
+  padding: 18px 18px 26px 18px;
+  background: transparent;
+}
 .pill-shell {
-  background: rgba(16, 18, 25, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 999px;
-  padding: 6px 8px;
-  box-shadow: 0 18px 40px -10px rgba(0, 0, 0, 0.65);
+  background: rgba(18, 18, 21, 0.96);
+  border: none;
+  border-radius: 21px;
+  min-height: 42px;
+  padding: 6px;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.11),
+    0 2px 6px rgba(0, 0, 0, 0.34),
+    0 12px 24px -8px rgba(0, 0, 0, 0.52);
+  color: #fafafa;
 }
 .pill-group {
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 999px;
-  padding: 2px;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 15px;
+  padding: 0;
 }
 button.pill-btn {
   min-height: 30px;
-  min-width: 34px;
-  padding: 0 10px;
-  border-radius: 999px;
+  min-width: 30px;
+  padding: 0 6px;
+  border-radius: 15px;
   border: none;
+  outline: none;
+  box-shadow: none;
   background: transparent;
-  color: rgba(241, 245, 249, 0.78);
-  font-size: 12px;
-  font-weight: 600;
+  color: #a1a1aa;
+  -gtk-icon-size: 15px;
 }
 button.pill-btn:hover {
-  background: rgba(255, 255, 255, 0.10);
-  color: #ffffff;
+  color: #fafafa;
+}
+button.pill-btn.solo:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+button.pill-btn.off {
+  color: #71717a;
 }
 button.pill-btn.active {
-  background: #2563eb;
-  color: #ffffff;
+  background: #fafafa;
+  color: #09090b;
 }
-button.pill-toggle.on {
-  background: rgba(37, 99, 235, 0.24);
-  color: #60a5fa;
+button.pill-btn.mode.active {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fafafa;
+}
+.grip {
+  color: #71717a;
+  min-width: 18px;
+  padding: 0;
+  font-size: 11px;
+  letter-spacing: -2px;
+}
+.pill-sep {
+  background: rgba(255, 255, 255, 0.10);
+  min-width: 1px;
+  min-height: 18px;
+  margin: 6px 3px;
 }
 button.pill-primary {
   min-height: 30px;
-  padding: 0 14px;
-  border-radius: 999px;
+  padding: 0 12px 0 9px;
+  border-radius: 15px;
   border: none;
-  background: #f8fafc;
-  color: #0b0d12;
+  outline: none;
+  box-shadow: none;
+  background: #fafafa;
+  color: #09090b;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+button.pill-primary:hover {
+  background: #e4e4e7;
 }
 button.pill-primary.recording {
-  background: #ef4444;
-  color: #ffffff;
+  background: rgba(255, 69, 58, 0.18);
+  color: #ff8a82;
+  box-shadow: inset 0 0 0 1px rgba(255, 69, 58, 0.34);
 }
-button.pill-primary.photo {
-  background: #2563eb;
-  color: #ffffff;
+.rec-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+  background: #ff453a;
 }
-.pill-sep {
-  background: rgba(255, 255, 255, 0.12);
-  min-width: 1px;
-  margin: 4px 2px;
+.stop-glyph {
+  min-width: 9px;
+  min-height: 9px;
+  border-radius: 2px;
+  background: #ff8a82;
+}
+tooltip, tooltip.background {
+  background: rgba(18, 18, 21, 0.96);
+  color: #fafafa;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+  box-shadow: none;
+  padding: 4px 8px;
+  font-size: 11.5px;
 }
 """
+
+ANCHORS = ["bottom", "top", "bottom-right", "bottom-left"]
+IDLE_POLL_MS = 5000
+RECORDING_TICK_MS = 250
+RECORDING_SYNC_MS = 2000
 
 
 def run_pill(anchor_pos: str) -> int:
@@ -144,6 +195,8 @@ def run_pill(anchor_pos: str) -> int:
         ctypes.CDLL("libgtk4-layer-shell.so")
     except OSError:
         pass
+    import time
+
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -161,11 +214,19 @@ def run_pill(anchor_pos: str) -> int:
         "recording": False,
         "paused": False,
         "elapsed_ms": 0,
-        "anchor_idx": ["bottom", "top", "bottom-right", "bottom-left"].index(anchor_pos)
-        if anchor_pos in ("bottom", "top", "bottom-right", "bottom-left")
-        else 0,
+        "synced_at": 0.0,
+        "busy": False,
+        "polling": False,
+        "epoch": 0,
+        "anchor_idx": ANCHORS.index(anchor_pos) if anchor_pos in ANCHORS else 0,
     }
-    anchors = ["bottom", "top", "bottom-right", "bottom-left"]
+
+    def icon(name: str, fallback: str) -> Gtk.Widget:
+        display = Gdk.Display.get_default()
+        theme = Gtk.IconTheme.get_for_display(display) if display else None
+        if theme is not None and theme.has_icon(name):
+            return Gtk.Image.new_from_icon_name(name)
+        return Gtk.Label(label=fallback)
 
     def apply_anchor(win: Gtk.Window, pos: str) -> None:
         for edge in (
@@ -194,6 +255,11 @@ def run_pill(anchor_pos: str) -> int:
             Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.BOTTOM, 22)
 
     def on_activate(application: Gtk.Application) -> None:
+        existing = application.get_active_window()
+        if existing is not None:
+            existing.present()
+            return
+
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
@@ -209,202 +275,304 @@ def run_pill(anchor_pos: str) -> int:
         Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
         Gtk4LayerShell.set_namespace(win, "reaper-pill")
         Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
-        apply_anchor(win, anchors[state["anchor_idx"]])
+        apply_anchor(win, ANCHORS[state["anchor_idx"]])
 
-        shell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        shell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         shell.add_css_class("pill-shell")
 
-        grip = Gtk.Button(label="⋮⋮")
-        grip.add_css_class("pill-btn")
-        grip.set_tooltip_text("Move pill position (Bottom / Top / Corners)")
+        def make_btn(child: Gtk.Widget, tip: str, *classes: str) -> Gtk.Button:
+            b = Gtk.Button()
+            b.set_child(child)
+            b.set_tooltip_text(tip)
+            b.add_css_class("pill-btn")
+            for c in classes:
+                b.add_css_class(c)
+            b.set_focus_on_click(False)
+            return b
+
+        grip = make_btn(Gtk.Label(label="⋮⋮"), "Move to the next edge", "grip")
         shell.append(grip)
 
-        src_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        src_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         src_group.add_css_class("pill-group")
         src_buttons: dict[str, Gtk.Button] = {}
-        for sid, label in (("region", "Region"), ("window", "Window"), ("screen", "Screen")):
-            btn = Gtk.Button(label=label)
-            btn.add_css_class("pill-btn")
+        for sid, tip, icon_name, fb in (
+            ("region", "Region", "selection-mode-symbolic", "▢"),
+            ("window", "Window", "focus-windows-symbolic", "▣"),
+            ("screen", "Screen", "video-display-symbolic", "▭"),
+        ):
+            btn = make_btn(icon(icon_name, fb), tip)
             src_buttons[sid] = btn
             src_group.append(btn)
         shell.append(src_group)
 
-        mode_btn = Gtk.Button(label="Video")
-        mode_btn.add_css_class("pill-btn")
-        shell.append(mode_btn)
+        mode_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        mode_group.add_css_class("pill-group")
+        mode_buttons: dict[str, Gtk.Button] = {}
+        for mid, tip, icon_name, fb in (
+            ("screenshot", "Screenshot", "camera-photo-symbolic", "◉"),
+            ("video", "Recording", "camera-video-symbolic", "▶"),
+        ):
+            btn = make_btn(icon(icon_name, fb), tip, "mode")
+            mode_buttons[mid] = btn
+            mode_group.append(btn)
+        shell.append(mode_group)
 
-        mic_btn = Gtk.Button(label="Mic")
-        mic_btn.add_css_class("pill-btn")
-        mic_btn.add_css_class("pill-toggle")
-        shell.append(mic_btn)
+        sep = Gtk.Box()
+        sep.add_css_class("pill-sep")
+        shell.append(sep)
 
-        cam_btn = Gtk.Button(label="Cam")
-        cam_btn.add_css_class("pill-btn")
-        cam_btn.add_css_class("pill-toggle")
-        shell.append(cam_btn)
+        mic_on = icon("audio-input-microphone-symbolic", "Mic")
+        mic_off = icon("microphone-disabled-symbolic", "Mic")
+        cam_on = icon("camera-web-symbolic", "Cam")
+        cam_off = icon("camera-disabled-symbolic", "Cam")
+        mic_btn = make_btn(mic_on, "Microphone", "solo")
+        cam_btn = make_btn(cam_off, "Camera", "solo")
+        zoom_btn = make_btn(icon("zoom-in-symbolic", "Zoom"), "Auto zoom", "solo")
+        for b in (mic_btn, cam_btn, zoom_btn):
+            shell.append(b)
 
-        zoom_btn = Gtk.Button(label="Zoom")
-        zoom_btn.add_css_class("pill-btn")
-        zoom_btn.add_css_class("pill-toggle")
-        shell.append(zoom_btn)
-
-        pause_btn = Gtk.Button(label="Pause")
-        pause_btn.add_css_class("pill-btn")
+        pause_icon = icon("media-playback-pause-symbolic", "❚❚")
+        resume_icon = icon("media-playback-start-symbolic", "▶")
+        pause_btn = make_btn(pause_icon, "Pause", "solo")
         pause_btn.set_visible(False)
         shell.append(pause_btn)
 
-        primary_btn = Gtk.Button(label="● Record")
+        primary_btn = Gtk.Button()
         primary_btn.add_css_class("pill-primary")
+        primary_btn.set_focus_on_click(False)
+        primary_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        primary_box.set_valign(Gtk.Align.CENTER)
+        rec_dot = Gtk.Box()
+        rec_dot.add_css_class("rec-dot")
+        rec_dot.set_valign(Gtk.Align.CENTER)
+        stop_glyph = Gtk.Box()
+        stop_glyph.add_css_class("stop-glyph")
+        stop_glyph.set_valign(Gtk.Align.CENTER)
+        snap_icon = icon("camera-photo-symbolic", "")
+        primary_label = Gtk.Label(label="Record")
+        for w in (rec_dot, stop_glyph, snap_icon, primary_label):
+            primary_box.append(w)
+        primary_btn.set_child(primary_box)
         shell.append(primary_btn)
 
-        studio_btn = Gtk.Button(label="Studio")
-        studio_btn.add_css_class("pill-btn")
-        studio_btn.set_tooltip_text("Open Reaper Studio")
+        studio_btn = make_btn(icon("view-app-grid-symbolic", "Studio"), "Open Reaper", "solo")
         shell.append(studio_btn)
-
-        close_btn = Gtk.Button(label="×")
-        close_btn.add_css_class("pill-btn")
-        close_btn.set_tooltip_text("Hide Reaper Pill")
+        close_btn = make_btn(icon("window-close-symbolic", "×"), "Hide", "solo")
         shell.append(close_btn)
+
+        def set_class(widget: Gtk.Widget, cls: str, on: bool) -> None:
+            if on:
+                widget.add_css_class(cls)
+            else:
+                widget.remove_css_class(cls)
+
+        def live_elapsed() -> int:
+            if not state["recording"] or state["paused"]:
+                return int(state["elapsed_ms"])
+            return int(state["elapsed_ms"] + (time.monotonic() - state["synced_at"]) * 1000)
 
         def refresh_ui() -> None:
             for sid, btn in src_buttons.items():
-                if state["source"] == sid:
-                    btn.add_css_class("active")
-                else:
-                    btn.remove_css_class("active")
-            mode_btn.set_label("Photo" if state["mode"] == "screenshot" else "Video")
-            for btn, on in ((mic_btn, state["mic"]), (cam_btn, state["webcam"]), (zoom_btn, state["auto_zoom"])):
-                if on:
-                    btn.add_css_class("on")
-                else:
-                    btn.remove_css_class("on")
+                set_class(btn, "active", state["source"] == sid)
+                btn.set_sensitive(not state["recording"])
+            for mid, btn in mode_buttons.items():
+                set_class(btn, "active", state["mode"] == mid)
+                btn.set_sensitive(not state["recording"])
+            mic_btn.set_child(mic_on if state["mic"] else mic_off)
+            cam_btn.set_child(cam_on if state["webcam"] else cam_off)
+            set_class(mic_btn, "off", not state["mic"])
+            set_class(cam_btn, "off", not state["webcam"])
+            set_class(zoom_btn, "off", not state["auto_zoom"])
             pause_btn.set_visible(bool(state["recording"]))
-            pause_btn.set_label("Resume" if state["paused"] else "Pause")
-            primary_btn.remove_css_class("recording")
-            primary_btn.remove_css_class("photo")
+            pause_btn.set_child(resume_icon if state["paused"] else pause_icon)
+            pause_btn.set_tooltip_text("Resume" if state["paused"] else "Pause")
+            set_class(primary_btn, "recording", bool(state["recording"]))
+            primary_btn.set_sensitive(not state["busy"])
+            rec_dot.set_visible(not state["recording"] and state["mode"] == "video")
+            snap_icon.set_visible(not state["recording"] and state["mode"] == "screenshot")
+            stop_glyph.set_visible(bool(state["recording"]))
             if state["recording"]:
-                primary_btn.add_css_class("recording")
-                primary_btn.set_label(f"■ {format_timer(state['elapsed_ms'])}")
-            elif state["mode"] == "screenshot":
-                primary_btn.add_css_class("photo")
-                primary_btn.set_label("Snap")
+                primary_label.set_label(format_timer(live_elapsed()))
+                primary_btn.set_tooltip_text("Stop recording")
             else:
-                primary_btn.set_label("● Record")
+                primary_label.set_label("Capture" if state["mode"] == "screenshot" else "Record")
+                primary_btn.set_tooltip_text(None)
 
-        def run_async(fn) -> None:
+        def apply_status(st: dict) -> None:
+            state.update(
+                recording=bool(st.get("recording")),
+                paused=bool(st.get("paused")),
+                elapsed_ms=int(st.get("elapsed_ms", 0)),
+                synced_at=time.monotonic(),
+            )
+
+        def run_async(fn, on_error, epoch_bound: bool = True) -> None:
+            epoch = state["epoch"]
+
             def worker() -> None:
                 try:
                     res = fn()
                 except Exception as exc:
                     print(f"reaper-pill: {exc}", file=sys.stderr)
+                    GLib.idle_add(lambda: (on_error(), refresh_ui(), False)[-1])
                     return
-                GLib.idle_add(lambda: (res(), False)[1])
+
+                def apply() -> bool:
+                    if not epoch_bound or epoch == state["epoch"]:
+                        res()
+                    refresh_ui()
+                    return False
+
+                GLib.idle_add(apply)
 
             threading.Thread(target=worker, daemon=True).start()
 
-        grip.connect(
-            "clicked",
-            lambda *_: (
-                state.__setitem__("anchor_idx", (state["anchor_idx"] + 1) % len(anchors)),
-                apply_anchor(win, anchors[state["anchor_idx"]]),
-            ),
-        )
+        def user_action(fn) -> None:
+            if state["busy"]:
+                return
+            state["epoch"] += 1
+            state["busy"] = True
+            refresh_ui()
+
+            def wrapped():
+                res = fn()
+
+                def done() -> None:
+                    state["busy"] = False
+                    res()
+
+                return done
+
+            run_async(wrapped, lambda: state.update(busy=False))
+            schedule_tick()
+
+        def cycle_anchor(*_) -> None:
+            state["anchor_idx"] = (state["anchor_idx"] + 1) % len(ANCHORS)
+            apply_anchor(win, ANCHORS[state["anchor_idx"]])
+
+        grip.connect("clicked", cycle_anchor)
         for sid, btn in src_buttons.items():
             btn.connect("clicked", lambda *_, s=sid: (state.__setitem__("source", s), refresh_ui()))
-        mode_btn.connect(
-            "clicked",
-            lambda *_: (
-                state.__setitem__("mode", "screenshot" if state["mode"] == "video" else "video"),
-                refresh_ui(),
-            ),
-        )
+        for mid, btn in mode_buttons.items():
+            btn.connect("clicked", lambda *_, m=mid: (state.__setitem__("mode", m), refresh_ui()))
         mic_btn.connect("clicked", lambda *_: (state.__setitem__("mic", not state["mic"]), refresh_ui()))
         cam_btn.connect("clicked", lambda *_: (state.__setitem__("webcam", not state["webcam"]), refresh_ui()))
         zoom_btn.connect("clicked", lambda *_: (state.__setitem__("auto_zoom", not state["auto_zoom"]), refresh_ui()))
         reaper_cli = str(Path(__file__).resolve().parent / "reaper")
-        studio_btn.connect(
-            "clicked",
-            lambda *_: subprocess.Popen([reaper_cli, "studio"], start_new_session=True),
-        )
+        studio_btn.connect("clicked", lambda *_: subprocess.Popen([reaper_cli, "studio"], start_new_session=True))
         close_btn.connect("clicked", lambda *_: win.close())
 
         def on_pause(*_) -> None:
             def task():
                 st = bridge_request("POST", "/api/record/pause", {})
-                return lambda: (
-                    state.update(
-                        recording=bool(st.get("recording")),
-                        paused=bool(st.get("paused")),
-                        elapsed_ms=int(st.get("elapsed_ms", 0)),
-                    ),
-                    refresh_ui(),
-                )
-            run_async(task)
+                return lambda: apply_status(st)
+
+            user_action(task)
 
         def on_primary(*_) -> None:
             if state["recording"]:
                 def stop_task():
                     bridge_request("POST", "/api/record/stop", {})
-                    return lambda: (
-                        state.update(recording=False, paused=False, elapsed_ms=0),
-                        refresh_ui(),
-                    )
-                run_async(stop_task)
+                    return lambda: state.update(recording=False, paused=False, elapsed_ms=0)
+
+                user_action(stop_task)
                 return
 
             if state["mode"] == "screenshot":
                 def snap_task():
                     bridge_request("POST", "/api/screenshot", {"source": state["source"], "copy_raw": True})
-                    return lambda: refresh_ui()
-                run_async(snap_task)
+                    return lambda: None
+
+                user_action(snap_task)
                 return
 
+            payload = {
+                "source": state["source"],
+                "fps": 60,
+                "audio": "both" if state["mic"] else "system",
+                "preset": "sharp",
+                "track_cursor": True,
+                "auto_zoom": state["auto_zoom"],
+                "webcam_enabled": state["webcam"],
+            }
+
             def start_task():
-                st = bridge_request(
-                    "POST",
-                    "/api/record/start",
-                    {
-                        "source": state["source"],
-                        "fps": 60,
-                        "audio": "both" if state["mic"] else "system",
-                        "preset": "sharp",
-                        "track_cursor": True,
-                        "auto_zoom": state["auto_zoom"],
-                        "webcam_enabled": state["webcam"],
-                    },
-                )
-                return lambda: (
-                    state.update(
-                        recording=bool(st.get("recording")),
-                        paused=bool(st.get("paused")),
-                        elapsed_ms=int(st.get("elapsed_ms", 0)),
-                    ),
-                    refresh_ui(),
-                )
-            run_async(start_task)
+                st = bridge_request("POST", "/api/record/start", payload)
+                return lambda: apply_status(st)
+
+            user_action(start_task)
 
         pause_btn.connect("clicked", on_pause)
         primary_btn.connect("clicked", on_primary)
 
-        def poll_status() -> bool:
+        timer = {"id": 0, "last_sync": 0.0}
+
+        def poll() -> None:
+            if state["polling"] or state["busy"]:
+                return
+            state["polling"] = True
+            timer["last_sync"] = time.monotonic()
+
+            epoch = state["epoch"]
+
             def task():
                 st = bridge_request("GET", "/api/status")
-                return lambda: (
-                    state.update(
-                        recording=bool(st.get("recording")),
-                        paused=bool(st.get("paused")),
-                        elapsed_ms=int(st.get("elapsed_ms", 0)),
-                    ),
-                    refresh_ui(),
-                )
-            run_async(task)
-            return True
 
-        GLib.timeout_add(750, poll_status)
+                def done() -> None:
+                    state["polling"] = False
+                    if epoch != state["epoch"] or state["busy"]:
+                        return
+                    was_recording = state["recording"]
+                    apply_status(st)
+                    if was_recording != state["recording"]:
+                        schedule_tick()
+
+                return done
+
+            run_async(task, lambda: state.update(polling=False), epoch_bound=False)
+
+        def tick() -> bool:
+            timer["id"] = 0
+            if state["recording"]:
+                if time.monotonic() - timer["last_sync"] >= RECORDING_SYNC_MS / 1000:
+                    poll()
+                refresh_ui()
+            else:
+                poll()
+            schedule_tick()
+            return False
+
+        def schedule_tick() -> None:
+            if timer["id"]:
+                GLib.source_remove(timer["id"])
+            interval = RECORDING_TICK_MS if state["recording"] or state["busy"] else IDLE_POLL_MS
+            timer["id"] = GLib.timeout_add(interval, tick)
+
+        pad_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        pad_wrap.add_css_class("pill-pad")
+        pad_wrap.append(shell)
+
+        def sync_input_region() -> bool:
+            surf = win.get_surface()
+            w = shell.get_width()
+            h = shell.get_height()
+            if surf is not None and w > 0 and h > 0:
+                try:
+                    import cairo
+                    reg = cairo.Region(cairo.RectangleInt(18, 18, w, h))
+                    surf.set_input_region(reg)
+                except Exception:
+                    pass
+            return False
+
         refresh_ui()
-        win.set_child(shell)
+        win.set_child(pad_wrap)
+        win.connect("notify::default-width", lambda *_: GLib.idle_add(sync_input_region))
         win.present()
+        GLib.idle_add(sync_input_region)
+        poll()
+        schedule_tick()
 
     app.connect("activate", on_activate)
     return app.run(None)
@@ -413,7 +581,7 @@ def run_pill(anchor_pos: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Reaper native gtk4-layer-shell floating capture pill")
     parser.add_argument("--check", action="store_true", help="Verify GTK4 + gtk4-layer-shell bindings without mapping a window")
-    parser.add_argument("--anchor", default="bottom", choices=["bottom", "top", "bottom-right", "bottom-left"])
+    parser.add_argument("--anchor", default="bottom", choices=ANCHORS)
     args = parser.parse_args()
     if args.check:
         print(json.dumps(check_runtime(), indent=2))

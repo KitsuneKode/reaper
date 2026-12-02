@@ -1,9 +1,23 @@
 use crate::telemetry::{TelemetrySidecar, ZoomKeyframe};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
+
+fn project_lock(dir: &Path, safe_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = dir.join(safe_id);
+    let mut map = table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -22,18 +36,21 @@ pub struct BackdropConfig {
     pub angle: f64,
     #[serde(default)]
     pub noise: f64,
+    #[serde(default)]
+    pub halftone: bool,
 }
 
 impl Default for BackdropConfig {
     fn default() -> Self {
         Self {
             kind: "gradient".into(),
-            preset_id: "cobalt-dusk".into(),
-            color_a: "#0f172a".into(),
-            color_b: "#1d4ed8".into(),
-            color_c: "#7c3aed".into(),
-            angle: 135.0,
-            noise: 0.04,
+            preset_id: "graphite".into(),
+            color_a: "#2A2A2E".into(),
+            color_b: "#18181B".into(),
+            color_c: "#0C0C0E".into(),
+            angle: 160.0,
+            noise: 0.02,
+            halftone: false,
         }
     }
 }
@@ -62,6 +79,20 @@ impl Default for FrameStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CropFrame {
+    #[serde(default = "default_crop_zoom")]
+    pub zoom: f64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+}
+
+fn default_crop_zoom() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebcamConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -79,6 +110,12 @@ pub struct WebcamConfig {
     pub auto_shrink_on_zoom: bool,
     #[serde(default = "default_true")]
     pub border: bool,
+    #[serde(default = "default_crop_zoom")]
+    pub crop_zoom: f64,
+    #[serde(default)]
+    pub crop_x: f64,
+    #[serde(default)]
+    pub crop_y: f64,
 }
 
 fn default_webcam_shape() -> String {
@@ -108,6 +145,9 @@ impl Default for WebcamConfig {
             mirror: true,
             auto_shrink_on_zoom: true,
             border: true,
+            crop_zoom: 1.0,
+            crop_x: 0.0,
+            crop_y: 0.0,
         }
     }
 }
@@ -131,14 +171,45 @@ pub struct AnnotationItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenshotProject {
     pub id: String,
+    #[serde(default)]
+    pub revision: u64,
     pub title: String,
     pub created_at: String,
     pub image_path: String,
+    #[serde(default)]
+    pub picture_path: Option<String>,
+    #[serde(default)]
+    pub ocr_text: Option<String>,
     pub width: u32,
     pub height: u32,
     pub backdrop: BackdropConfig,
     pub frame: FrameStyle,
     pub annotations: Vec<AnnotationItem>,
+    #[serde(default)]
+    pub crop: Option<CropFrame>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MonitorTrack {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub video_path: String,
+    #[serde(default)]
+    pub proxy_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MonitorSwitch {
+    pub t_ms: u64,
+    pub from_monitor: String,
+    pub to_monitor: String,
+}
+
+fn default_monitor_transition_ms() -> u64 {
+    320
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,14 +239,26 @@ fn default_transition() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoProject {
     pub id: String,
+    #[serde(default)]
+    pub revision: u64,
     pub title: String,
     pub created_at: String,
     pub video_path: String,
     #[serde(default)]
     pub proxy_path: Option<String>,
     #[serde(default)]
+    pub peaks_path: Option<String>,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default)]
     pub webcam_path: Option<String>,
     pub telemetry_path: Option<String>,
+    #[serde(default)]
+    pub cursor_baked_in: bool,
+    #[serde(default)]
+    pub audio_tracks: Vec<String>,
+    #[serde(default)]
+    pub first_frame_mono_us: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -195,11 +278,22 @@ pub struct VideoProject {
     #[serde(default)]
     pub webcam: WebcamConfig,
     #[serde(default)]
+    pub audio_mix: reaper_audio::AudioMixConfig,
+    #[serde(default)]
+    pub preview_audio_path: Option<String>,
+    #[serde(default)]
+    pub monitor_tracks: Vec<MonitorTrack>,
+    #[serde(default)]
+    pub monitor_switches: Vec<MonitorSwitch>,
+    #[serde(default = "default_monitor_transition_ms")]
+    pub monitor_transition_ms: u64,
+    #[serde(default)]
     pub telemetry: Option<TelemetrySidecar>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)]
 pub enum ReaperProject {
     Screenshot(ScreenshotProject),
     Video(VideoProject),
@@ -224,7 +318,11 @@ pub fn sanitize_filename(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err("filename must be 1..128 characters".into());
     }
-    if trimmed.starts_with('.') || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+    if trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
         return Err("invalid filename".into());
     }
     if !trimmed
@@ -252,15 +350,20 @@ pub fn data_dir() -> PathBuf {
     base.join("reaper")
 }
 
+fn ensure_private_dir(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
 pub fn media_dir() -> PathBuf {
     let dir = data_dir().join("media");
-    let _ = fs::create_dir_all(&dir);
+    ensure_private_dir(&dir);
     dir
 }
 
 pub fn projects_dir() -> PathBuf {
     let dir = data_dir().join("projects");
-    let _ = fs::create_dir_all(&dir);
+    ensure_private_dir(&dir);
     dir
 }
 
@@ -286,21 +389,193 @@ pub fn project_file(dir: &Path, id: &str) -> Result<PathBuf, std::io::Error> {
     Ok(dir.join(format!("{safe}.reaper.json")))
 }
 
-pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std::io::Error> {
+#[derive(Debug)]
+pub enum SaveError {
+    Conflict { current: u64 },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::Conflict { current } => {
+                write!(f, "project revision conflict (current revision: {current})")
+            }
+            SaveError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+impl From<std::io::Error> for SaveError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl ReaperProject {
+    pub fn id(&self) -> &str {
+        match self {
+            ReaperProject::Screenshot(s) => &s.id,
+            ReaperProject::Video(v) => &v.id,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        match self {
+            ReaperProject::Screenshot(s) => s.revision,
+            ReaperProject::Video(v) => v.revision,
+        }
+    }
+
+    pub fn set_revision(&mut self, rev: u64) {
+        match self {
+            ReaperProject::Screenshot(s) => s.revision = rev,
+            ReaperProject::Video(v) => v.revision = rev,
+        }
+    }
+}
+
+pub fn write_file_durable(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
     fs::create_dir_all(dir)?;
-    let id = match project {
-        ReaperProject::Screenshot(s) => &s.id,
-        ReaperProject::Video(v) => &v.id,
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project");
+    let tmp = dir.join(format!(".{fname}.{}.tmp", Uuid::new_v4().simple()));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, path)?;
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+fn write_revision_snapshot(dir: &Path, safe_id: &str, rev: u64, bytes: &[u8]) {
+    let rev_dir = dir.join("revisions");
+    let snap = rev_dir.join(format!("{safe_id}-r{rev:08}.json"));
+    let _ = write_file_durable(&snap, bytes);
+    let prefix = format!("{safe_id}-r");
+    let Ok(entries) = fs::read_dir(&rev_dir) else {
+        return;
     };
-    let safe = validate_project_id(id)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut matching: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
+        })
+        .collect();
+    matching.sort();
+    if matching.len() > 20 {
+        for stale in &matching[..matching.len() - 20] {
+            let _ = fs::remove_file(stale);
+        }
+    }
+}
+
+fn save_project_unlocked(
+    dir: &Path,
+    safe: &str,
+    project: &ReaperProject,
+) -> Result<PathBuf, std::io::Error> {
+    fs::create_dir_all(dir)?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let mut stored = project.clone();
+    if let ReaperProject::Video(ref mut v) = stored {
+        if v.telemetry_path.is_some() {
+            v.telemetry = None;
+        }
+    }
     let path = dir.join(format!("{safe}.reaper.json"));
-    let tmp = dir.join(format!(".{safe}.tmp"));
-    let body = serde_json::to_string_pretty(project)
+    let body = serde_json::to_string_pretty(&stored)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &path)?;
+    write_file_durable(&path, body.as_bytes())?;
+    write_revision_snapshot(dir, safe, stored.revision(), body.as_bytes());
     Ok(path)
+}
+
+pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std::io::Error> {
+    let safe = validate_project_id(project.id())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let lock = project_lock(dir, &safe);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    save_project_unlocked(dir, &safe, project)
+}
+
+pub fn save_project_cas(
+    dir: &Path,
+    project: &ReaperProject,
+    expected_revision: Option<u64>,
+) -> Result<ReaperProject, SaveError> {
+    let safe = validate_project_id(project.id())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let lock = project_lock(dir, &safe);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing_rev = match load_project(dir, &safe) {
+        Ok(p) => Some(p.revision()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(SaveError::Io(e)),
+    };
+    if let Some(expected) = expected_revision {
+        match existing_rev {
+            Some(current) if current != expected => {
+                return Err(SaveError::Conflict { current });
+            }
+            None => {
+                return Err(SaveError::Conflict { current: 0 });
+            }
+            _ => {}
+        }
+    }
+    let next_rev = existing_rev.map_or_else(|| project.revision().max(1), |c| c.saturating_add(1));
+    let mut next = project.clone();
+    next.set_revision(next_rev);
+    if let ReaperProject::Video(ref mut v) = next {
+        if v.telemetry_path.is_some() {
+            v.telemetry = None;
+        }
+    }
+    save_project_unlocked(dir, &safe, &next)?;
+    Ok(next)
+}
+
+pub fn load_project_telemetry(
+    dir: &Path,
+    id: &str,
+) -> Result<Option<TelemetrySidecar>, std::io::Error> {
+    let proj = load_project(dir, id)?;
+    match proj {
+        ReaperProject::Screenshot(_) => Ok(None),
+        ReaperProject::Video(v) => {
+            if let Some(inline) = v.telemetry {
+                return Ok(Some(inline));
+            }
+            let Some(tpath) = v.telemetry_path else {
+                return Ok(None);
+            };
+            let raw = fs::read_to_string(&tpath)?;
+            let parsed = serde_json::from_str::<TelemetrySidecar>(&raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            Ok(Some(parsed))
+        }
+    }
 }
 
 pub fn load_project(dir: &Path, id: &str) -> Result<ReaperProject, std::io::Error> {
@@ -310,7 +585,13 @@ pub fn load_project(dir: &Path, id: &str) -> Result<ReaperProject, std::io::Erro
 }
 
 pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
-    let path = project_file(dir, id)?;
+    let safe = validate_project_id(id)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let lock = project_lock(dir, &safe);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = dir.join(format!("{safe}.reaper.json"));
     if path.exists() {
         fs::remove_file(path)?;
     }
@@ -393,9 +674,12 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("reaper-proj-test-{}", Uuid::new_v4()));
         let shot = ReaperProject::Screenshot(ScreenshotProject {
             id: "shot-1".into(),
+            revision: 0,
             title: "Launch Hero".into(),
             created_at: now_iso(),
             image_path: "/tmp/hero.png".into(),
+            picture_path: None,
+            ocr_text: None,
             width: 1920,
             height: 1080,
             backdrop: BackdropConfig::default(),
@@ -412,22 +696,103 @@ mod tests {
                 text: None,
                 step_number: None,
             }],
+            crop: None,
         });
         save_project(&tmp, &shot).unwrap();
         let loaded = load_project(&tmp, "shot-1").unwrap();
         let list = list_projects(&tmp);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].annotation_count, 1);
-        match loaded {
-            ReaperProject::Screenshot(s) => assert_eq!(s.annotations[0].kind, "arrow"),
-            _ => panic!("expected screenshot"),
+        assert!(matches!(
+            loaded,
+            ReaperProject::Screenshot(ref s) if s.annotations[0].kind == "arrow"
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_project_cas_enforces_revision_and_prunes_snapshots() {
+        let tmp = std::env::temp_dir().join(format!("reaper-cas-test-{}", Uuid::new_v4()));
+        let shot = ReaperProject::Screenshot(ScreenshotProject {
+            id: "shot-cas".into(),
+            revision: 0,
+            title: "v1".into(),
+            created_at: now_iso(),
+            image_path: "/tmp/hero.png".into(),
+            picture_path: None,
+            ocr_text: None,
+            width: 1280,
+            height: 720,
+            backdrop: BackdropConfig::default(),
+            frame: FrameStyle::default(),
+            annotations: vec![],
+            crop: None,
+        });
+        let saved1 = save_project_cas(&tmp, &shot, None).unwrap();
+        assert_eq!(saved1.revision(), 1);
+        let conflict = save_project_cas(&tmp, &saved1, Some(0));
+        assert!(matches!(conflict, Err(SaveError::Conflict { current: 1 })));
+        let mut cur = saved1;
+        for _ in 0..24 {
+            cur = save_project_cas(&tmp, &cur, Some(cur.revision())).unwrap();
         }
+        assert_eq!(cur.revision(), 25);
+        let snaps: Vec<_> = fs::read_dir(tmp.join("revisions"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(snaps.len(), 20);
+
+        delete_project(&tmp, "shot-cas").unwrap();
+        let resurrect = save_project_cas(&tmp, &cur, Some(cur.revision()));
+        assert!(matches!(resurrect, Err(SaveError::Conflict { current: 0 })));
+        assert!(load_project(&tmp, "shot-cas").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_project_cas_serializes_concurrent_writers() {
+        let tmp = std::env::temp_dir().join(format!("reaper-cas-race-{}", Uuid::new_v4()));
+        let shot = ReaperProject::Screenshot(ScreenshotProject {
+            id: "shot-race".into(),
+            revision: 0,
+            title: "v1".into(),
+            created_at: now_iso(),
+            image_path: "/tmp/hero.png".into(),
+            picture_path: None,
+            ocr_text: None,
+            width: 1280,
+            height: 720,
+            backdrop: BackdropConfig::default(),
+            frame: FrameStyle::default(),
+            annotations: vec![],
+            crop: None,
+        });
+        let saved = save_project_cas(&tmp, &shot, None).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir = tmp.clone();
+            let s = saved.clone();
+            handles.push(std::thread::spawn(move || {
+                save_project_cas(&dir, &s, Some(1)).is_ok()
+            }));
+        }
+        let wins = handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(wins, 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn sanitize_filename_blocks_path_traversal_and_special_chars() {
-        assert_eq!(sanitize_filename("shot-abc123.png").unwrap(), "shot-abc123.png");
+        assert_eq!(
+            sanitize_filename("shot-abc123.png").unwrap(),
+            "shot-abc123.png"
+        );
         assert!(sanitize_filename("../.bashrc").is_err());
         assert!(sanitize_filename("/etc/passwd").is_err());
         assert!(sanitize_filename("sub/file.png").is_err());
