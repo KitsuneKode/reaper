@@ -9,7 +9,7 @@ const badgeVariants = cva(
     variants: {
       variant: {
         default: "bg-primary-soft text-primary-ink",
-        secondary: "bg-well text-ink-2 inset-ring inset-ring-line",
+        secondary: "bg-well text-ink-2",
         destructive: "bg-danger-soft text-danger-ink",
         outline: "border-line text-ink-2",
         ghost: "text-ink-3",

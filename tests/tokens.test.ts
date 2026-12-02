@@ -28,14 +28,22 @@ describe("design tokens", () => {
     expect(JSON.stringify(tokens.font)).not.toMatch(/SF ?(Pro|Mono)|SFMono/);
   });
 
-  test("primary is iOS blue in both themes", () => {
+  test("the accent is indigo in both themes", () => {
     const dark = tokens.color.dark.primary;
     const light = tokens.color.light.primary;
     if (!dark || !light) throw new Error("primary missing");
     const [dr, dg, db] = oklchToRgba(dark);
     const [lr, lg, lb] = oklchToRgba(light);
-    expect(Math.abs(dr - 10) + Math.abs(dg - 132) + Math.abs(db - 255)).toBeLessThanOrEqual(3);
-    expect(Math.abs(lr - 0) + Math.abs(lg - 122) + Math.abs(lb - 255)).toBeLessThanOrEqual(3);
+    expect(Math.abs(dr - 104) + Math.abs(dg - 128) + Math.abs(db - 248)).toBeLessThanOrEqual(3);
+    expect(Math.abs(lr - 69) + Math.abs(lg - 86) + Math.abs(lb - 217)).toBeLessThanOrEqual(3);
+  });
+
+  test("raised keys have a theme for every surface", () => {
+    for (const theme of ["dark", "light"] as const) {
+      for (const key of ["elev-key", "elev-key-soft", "elev-key-line", "elev-key-accent"]) {
+        expect(tokens.color[theme][key]).toContain("inset 0 ");
+      }
+    }
   });
 
   test("four concentric radii and three springs", () => {
@@ -79,7 +87,7 @@ describe("design tokens", () => {
 
   test("overlay tokens are GTK colours for both themes", () => {
     const overlay = renderOverlay(tokens);
-    expect(overlay).toContain("@define-color reaper_dark_primary rgb(10, 132, 255);");
+    expect(overlay).toContain("@define-color reaper_dark_primary rgb(104, 128, 248);");
     expect(overlay).toContain("@define-color reaper_light_primary");
   });
 

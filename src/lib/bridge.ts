@@ -468,3 +468,23 @@ export function subscribeExportProgress(
     es.close();
   };
 }
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("load", () => resolve(String(reader.result)));
+    reader.addEventListener("error", () =>
+      reject(reader.error ?? new Error("could not read the recording")),
+    );
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function uploadVoiceOver(projectId: string, take: Blob): Promise<string> {
+  const data_url = await blobToDataUrl(take);
+  const res = await httpJson<{ path: string }>("/api/media/voiceover", {
+    method: "POST",
+    body: JSON.stringify({ project_id: projectId, data_url }),
+  });
+  return res.path;
+}

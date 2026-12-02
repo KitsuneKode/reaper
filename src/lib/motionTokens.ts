@@ -23,4 +23,5 @@ export const DURATION_S = {
   fast: 0.12,
   base: 0.18,
   slow: 0.28,
+  press: 0.075,
 } as const;

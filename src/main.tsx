@@ -3,7 +3,6 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "@fontsource-variable/geist/index.css";
 import "@fontsource-variable/geist-mono/index.css";
-import "@fontsource/instrument-serif/latin-400.css";
 import "./styles/app.css";
 import { App } from "./App";
 

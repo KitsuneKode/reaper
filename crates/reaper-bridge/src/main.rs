@@ -15,9 +15,9 @@ use reaper_core::export::{
 use reaper_core::project::{
     data_dir, delete_project, exports_dir, list_projects_full, load_project,
     load_project_telemetry, media_dir, new_id, now_iso, projects_dir, sanitize_filename,
-    save_project_cas, screenshots_dir, validate_project_id, BackdropConfig, ChapterMarker,
-    FrameStyle, ReaperProject, SaveError, ScreenshotProject, VideoProject, VideoTrimRange,
-    WebcamConfig,
+    save_project_cas, screenshots_dir, validate_project_id, write_file_durable, BackdropConfig,
+    ChapterMarker, FrameStyle, ReaperProject, SaveError, ScreenshotProject, VideoProject,
+    VideoTrimRange, WebcamConfig,
 };
 use reaper_core::scroll::stitch_png_files;
 use reaper_core::telemetry::ZoomKeyframe;
@@ -1572,10 +1572,11 @@ fn audio_mix(
     let name = format!("{}.opus", new_id("preview-mix"));
     let temp = media.join(format!(".{name}"));
     let output = media.join(name);
+    let owned = reaper_core::project::owned_voiceovers(cfg);
     let lufs = match reaper_audio::render_studio_mix_with_tracks(
         Path::new(&video.video_path),
         &edl,
-        cfg,
+        &owned,
         &video.audio_tracks,
         &temp,
     ) {
@@ -1793,7 +1794,10 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         return;
     }
 
-    let max_body: u64 = if path_str == "/api/media/webcam" || path_str == "/api/export/png" {
+    let max_body: u64 = if path_str == "/api/media/webcam"
+        || path_str == "/api/media/voiceover"
+        || path_str == "/api/export/png"
+    {
         32 * 1024 * 1024
     } else {
         2 * 1024 * 1024
@@ -2122,6 +2126,31 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         (Method::Post, "/api/replay/stop") => match state.ctrl.stop_replay() {
             Ok(st) => json_ok(&st, origin_ref),
             Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+        },
+        (Method::Post, "/api/media/voiceover") => match serde_json::from_str::<SaveWebcamPayload>(&body) {
+            Ok(payload) => match validate_project_id(&payload.project_id) {
+                Ok(safe_id) => match decode_data_url(&payload.data_url) {
+                    Ok(bytes) if bytes.is_empty() => json_response(
+                        400,
+                        serde_json::json!({"error": "the recording is empty"}).to_string(),
+                        origin_ref,
+                    ),
+                    Ok(bytes) => {
+                        let out = media_dir().join(format!("{safe_id}.{}.webm", new_id("vo")));
+                        match write_file_durable(&out, &bytes) {
+                            Ok(()) => json_response(
+                                200,
+                                serde_json::json!({"path": out.to_string_lossy()}).to_string(),
+                                origin_ref,
+                            ),
+                            Err(e) => json_response(500, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+                        }
+                    }
+                    Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+                },
+                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+            },
+            Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
         (Method::Post, "/api/media/webcam") => match serde_json::from_str::<SaveWebcamPayload>(&body) {
             Ok(payload) => match validate_project_id(&payload.project_id) {

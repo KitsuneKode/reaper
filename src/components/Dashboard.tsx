@@ -6,6 +6,8 @@ import { matchesQuery } from "../lib/shotActions";
 import type { ScreenshotProject, VideoProject } from "../lib/types";
 import { LibraryContent } from "./dashboard/LibraryContent";
 import { LibraryHeader } from "./dashboard/LibraryHeader";
+import { LibrarySidebar } from "./dashboard/LibrarySidebar";
+import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { SettingsSheet } from "./dashboard/SettingsSheet";
 import type { DashboardProps, Space } from "./dashboard/types";
 
@@ -52,27 +54,33 @@ export function Dashboard(props: DashboardProps) {
   useSearchShortcut(searchRef, !settingsOpen);
 
   return (
-    <div className="lib">
-      <LibraryHeader
+    <SidebarProvider className="lib">
+      <LibrarySidebar
         {...props}
         space={space}
         onSpaceChange={setSpace}
         counts={lists.totals}
-        query={query}
-        onQueryChange={setQuery}
-        searchRef={searchRef}
         onOpenSettings={() => setSettingsOpen(true)}
       />
-      <LibraryContent
-        {...props}
-        space={space}
-        query={query}
-        onClearQuery={clearQuery}
-        recordings={lists.recordings}
-        shots={lists.shots}
-        totals={lists.totals}
-      />
+      <SidebarInset className="lib-main">
+        <LibraryHeader
+          {...props}
+          space={space}
+          query={query}
+          onQueryChange={setQuery}
+          searchRef={searchRef}
+        />
+        <LibraryContent
+          {...props}
+          space={space}
+          query={query}
+          onClearQuery={clearQuery}
+          recordings={lists.recordings}
+          shots={lists.shots}
+          totals={lists.totals}
+        />
+      </SidebarInset>
       <SettingsSheet {...props} open={settingsOpen} onOpenChange={setSettingsOpen} />
-    </div>
+    </SidebarProvider>
   );
 }

@@ -1,4 +1,4 @@
-import { Toggle as TogglePrimitive } from "@base-ui/react/toggle";
+import { Toggle as TogglePrimitive } from "@animate-ui/react/primitives/base-ui/toggle";
 import { type VariantProps } from "class-variance-authority";
 import { toggleVariants } from "@/components/ui/toggle-variants";
 import { cn } from "@/lib/utils";

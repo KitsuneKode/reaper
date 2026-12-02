@@ -542,10 +542,11 @@ fn render_video_gpu(
         && reaper_audio::has_unmuted_source_audio(source, &proj.audio_mix, &proj.audio_tracks)?
     {
         let temp = TempFile::unique("reaper-render-audio", "opus")?;
+        let mix = reaper_core::project::owned_voiceovers(&proj.audio_mix);
         reaper_audio::render_studio_mix_with_tracks(
             source,
             &edl,
-            &proj.audio_mix,
+            &mix,
             &proj.audio_tracks,
             &temp.path,
         )
