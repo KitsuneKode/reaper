@@ -510,14 +510,14 @@ struct BridgeState {
 
 impl BridgeState {
     fn start_recording(&self, opts: RecordStartOptions) -> Result<RecordingStatus, String> {
-        let mut recording = self
-            .recording_overlay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let overlay = self.overlay.hide();
+        let overlay = (!opts.overlay_managed).then(|| self.overlay.hide());
         let status = self.ctrl.start_recording(opts)?;
         if status.recording {
-            *recording = Some(overlay);
+            let mut recording = self
+                .recording_overlay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *recording = overlay;
         }
         Ok(status)
     }
@@ -2106,6 +2106,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "reaper-bridge: recovered {} interrupted take(s)",
             recovered.len()
         );
+    }
+    let swept = reaper_core::export::sweep_stale_temp_files(
+        &std::env::temp_dir(),
+        Duration::from_secs(24 * 3600),
+    );
+    if swept > 0 {
+        eprintln!("reaper-bridge: swept {swept} stale temp export artifact(s)");
+    }
+
+    if let Ok(mut signals) = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ]) {
+        let state_sig = Arc::clone(&state);
+        let server_sig = Arc::clone(&server);
+        let _ = std::thread::Builder::new()
+            .name("shutdown-signal".into())
+            .spawn(move || {
+                if signals.forever().next().is_some() {
+                    eprintln!("reaper-bridge: received shutdown signal, finalizing cleanly");
+                    if state_sig.ctrl.status().recording {
+                        let _ = state_sig.stop_recording();
+                    }
+                    let _ = state_sig.ctrl.stop_replay();
+                    state_sig
+                        .recording_overlay
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    server_sig.unblock();
+                }
+            });
     }
 
     let limits = RequestLimits::default();

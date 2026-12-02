@@ -3217,6 +3217,7 @@ fn build_ui(
                 app_audio: snap.selected_app_audio.clone(),
                 camera_device: snap.selected_camera.clone(),
                 follow_monitor: snap.follow_monitor && snap.source == PillSource::Screen,
+                overlay_managed: true,
             };
             let plan = plan_parking(&win_c, pos_c.get(), area);
             let hide = plan == park::Park::Hide;

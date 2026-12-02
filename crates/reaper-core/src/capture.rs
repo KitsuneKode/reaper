@@ -105,6 +105,9 @@ pub struct RecordStartOptions {
     pub follow_monitor: bool,
     #[serde(default)]
     pub use_portal: bool,
+    /// Set by `reaper-overlay` when it has already hidden pins / parked the pill and settled.
+    #[serde(default)]
+    pub overlay_managed: bool,
 }
 
 fn default_fps() -> u32 {
@@ -311,8 +314,8 @@ impl ActiveRecording {
         }
         if let Some(webcam) = &mut self.webcam_child {
             if child_running(webcam) {
-                signal_child(webcam, "-CONT");
-                signal_child(webcam, "-INT");
+                signal_child(webcam, rustix::process::Signal::CONT);
+                signal_child(webcam, rustix::process::Signal::INT);
             }
         }
         for monitor in &mut self.extra_monitors {
@@ -356,12 +359,18 @@ fn child_running(child: &mut Child) -> bool {
     !child.try_wait().is_ok_and(|status| status.is_some())
 }
 
-fn signal_child(child: &Child, signal: &str) {
-    let _ = Command::new("kill")
-        .args([signal, &child.id().to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+fn send_signal(pid: u32, signal: rustix::process::Signal) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    rustix::process::kill_process(pid, signal).is_ok()
+}
+
+fn signal_child(child: &Child, signal: rustix::process::Signal) -> bool {
+    send_signal(child.id(), signal)
 }
 
 fn request_gsr_stop(child: &mut Child, socket: &Path, ipc_id: Option<u64>) {
@@ -371,7 +380,7 @@ fn request_gsr_stop(child: &mut Child, socket: &Path, ipc_id: Option<u64>) {
                 && send_gsr_ipc(socket, id, "stop", None, Duration::from_secs(5)).is_ok()
         })
     {
-        signal_child(child, "-INT");
+        signal_child(child, rustix::process::Signal::INT);
     }
 }
 
@@ -410,7 +419,7 @@ impl ActiveReplay {
                 && send_gsr_ipc(&self.ipc_socket, seq, "stop", None, Duration::from_secs(3))
                     .is_ok();
             if !ipc_ok {
-                signal_child(&self.child, "-INT");
+                signal_child(&self.child, rustix::process::Signal::INT);
             }
             reap_child(
                 &mut self.child,
@@ -521,17 +530,7 @@ pub fn parse_first_frame_ts(path: &Path) -> Option<(u64, u64)> {
 }
 
 pub fn is_software_cursor_active() -> bool {
-    let Ok(out) = Command::new("hyprctl")
-        .args(["getoption", "cursor:no_hardware_cursors", "-j"])
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    serde_json::from_slice::<serde_json::Value>(&out.stdout)
-        .ok()
+    crate::hypr::get_option_json("cursor:no_hardware_cursors")
         .and_then(|v| v.get("int").and_then(|n| n.as_i64()))
         .is_some_and(|n| n != 0)
 }
@@ -1987,15 +1986,8 @@ impl RecorderController {
                 Duration::from_secs(2),
             )
             .is_ok();
-        if !ipc_ok {
-            let pid = rec.child.id();
-            let st = Command::new("kill")
-                .args(["-USR2", &pid.to_string()])
-                .status()
-                .map_err(|e| format!("failed to signal pause: {e}"))?;
-            if !st.success() {
-                return Err("recorder process is no longer running".into());
-            }
+        if !ipc_ok && !signal_child(&rec.child, rustix::process::Signal::USR2) {
+            return Err("recorder process is no longer running".into());
         }
         for em in &rec.extra_monitors {
             let _ = send_gsr_ipc(
@@ -2007,10 +1999,12 @@ impl RecorderController {
             );
         }
         if let Some(ref wc) = rec.webcam_child {
-            let sig = if next_paused { "-STOP" } else { "-CONT" };
-            let _ = Command::new("kill")
-                .args([sig, &wc.id().to_string()])
-                .status();
+            let sig = if next_paused {
+                rustix::process::Signal::STOP
+            } else {
+                rustix::process::Signal::CONT
+            };
+            signal_child(wc, sig);
         }
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
@@ -2118,12 +2112,7 @@ impl RecorderController {
                 return Ok(rp.output_dir.to_string_lossy().into_owned());
             }
         }
-        let pid = rp.child.id();
-        let st = Command::new("kill")
-            .args(["-USR1", &pid.to_string()])
-            .status()
-            .map_err(|e| format!("failed to trigger replay save: {e}"))?;
-        if !st.success() {
+        if !signal_child(&rp.child, rustix::process::Signal::USR1) {
             return Err("replay process did not accept save signal".into());
         }
         Ok(rp.output_dir.to_string_lossy().into_owned())
@@ -2672,6 +2661,7 @@ mod tests {
             camera_device: None,
             follow_monitor: false,
             use_portal: false,
+            overlay_managed: false,
         };
         let (args, tracks) = build_gsr_args_with_ipc(
             "region",
@@ -2769,7 +2759,7 @@ mod tests {
         let mut primary = Command::new("sh").args(["-c", "exit 1"]).spawn()?;
         assert!(!primary.wait()?.success());
         let webcam_child = Command::new("sleep").arg("30").spawn()?;
-        signal_child(&webcam_child, "-STOP");
+        signal_child(&webcam_child, rustix::process::Signal::STOP);
         let mut companions = Vec::new();
         let mut companion_artifacts = Vec::new();
         for name in ["DP-1", "DP-2"] {
@@ -2874,7 +2864,7 @@ mod tests {
         fs::remove_dir_all(base)?;
 
         let mut stuck_child = Command::new("sleep").arg("30").spawn()?;
-        signal_child(&stuck_child, "-STOP");
+        signal_child(&stuck_child, rustix::process::Signal::STOP);
         reap_child(&mut stuck_child, Instant::now());
         assert_eq!(stuck_child.wait()?.signal(), Some(9));
         Ok(())
@@ -3011,6 +3001,7 @@ mod tests {
             camera_device: None,
             follow_monitor: false,
             use_portal: false,
+            overlay_managed: false,
         };
         assert!(validate_and_select_audio(&mut opts, &inv).is_err());
         opts.system_audio_device = Some("alsa_output.live".into());

@@ -701,6 +701,58 @@ fn build_export_args_with_encoder(
     Ok(args)
 }
 
+/// Removes orphaned Reaper temp artifacts in `dir` owned by the current user and older than
+/// `max_age`, without touching active jobs or other users' files.
+pub fn sweep_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    const PREFIXES: &[&str] = &[
+        "reaper-job-",
+        "reaper-gif-frames-",
+        "reaper-gif-palette-",
+        "reaper-encoder-probe-",
+        "reaper-render-audio-",
+        "reaper-export-",
+    ];
+    let my_uid = rustix::process::getuid().as_raw();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !PREFIXES.iter().any(|prefix| name_str.starts_with(prefix)) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.uid() != my_uid {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if !stale {
+            continue;
+        }
+        let removed = if meta.is_dir() {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if removed {
+            swept += 1;
+        }
+    }
+    swept
+}
+
 pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<ExportResult, String> {
     if !Path::new(&project.video_path).exists() {
         return Err("source video file does not exist on disk".into());
@@ -1211,6 +1263,30 @@ mod tests {
         );
         let meta = fs::metadata(&out_mp4).unwrap();
         assert!(meta.len() > 1000, "exported mp4 was unexpectedly tiny");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sweep_stale_temp_files_removes_only_matching_stale_entries() {
+        let tmp = std::env::temp_dir().join(format!("reaper-sweep-test-{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&tmp);
+        let stale_job = tmp.join("reaper-job-old.json");
+        let stale_dir = tmp.join("reaper-gif-frames-old");
+        let unrelated = tmp.join("keep-me.txt");
+        let _ = fs::write(&stale_job, "{}");
+        let _ = fs::create_dir_all(&stale_dir);
+        let _ = fs::write(stale_dir.join("frames.nut"), "x");
+        let _ = fs::write(&unrelated, "keep");
+
+        assert_eq!(
+            sweep_stale_temp_files(&tmp, std::time::Duration::from_secs(3600)),
+            0
+        );
+        assert!(stale_job.exists() && stale_dir.exists() && unrelated.exists());
+
+        assert_eq!(sweep_stale_temp_files(&tmp, std::time::Duration::ZERO), 2);
+        assert!(!stale_job.exists() && !stale_dir.exists());
+        assert!(unrelated.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

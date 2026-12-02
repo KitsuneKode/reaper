@@ -165,7 +165,7 @@ impl SegmentDecoder {
             "tpad=stop_mode=clone:stop=-1,fps={source_fps:.9}:start_time=0:round=up"
         ));
         if let Some((w, h)) = size {
-            filter.push_str(&format!(",scale={w}:{h}"));
+            filter.push_str(&format!(",scale={w}:{h}:flags=lanczos"));
         }
         let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
             let mut c = Command::new("/usr/bin/setpriv");
@@ -208,7 +208,9 @@ impl SegmentDecoder {
             .stderr(Stdio::inherit())
             .spawn()
             .with_context(|| format!("starting video decoder for {}", path.display()))?;
-        let output = BufReader::new(process.stdout.take().context("missing decoder output")?);
+        let stdout = process.stdout.take().context("missing decoder output")?;
+        let _ = rustix::pipe::fcntl_setpipe_size(&stdout, 1024 * 1024);
+        let output = BufReader::with_capacity(4 * 1024 * 1024, stdout);
         Ok(Self { process, output })
     }
 

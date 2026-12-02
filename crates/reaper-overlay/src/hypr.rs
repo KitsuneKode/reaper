@@ -43,6 +43,24 @@ pub fn json<T: for<'de> Deserialize<'de>>(command: &str) -> Option<T> {
     serde_json::from_slice(&json_bytes(command)?).ok()
 }
 
+/// `hyprctl getoption <name> -j` directly over Hyprland's request socket, falling back to `hyprctl`.
+pub fn option_json(name: &str) -> Option<serde_json::Value> {
+    if let Some(raw) = via_socket(&format!("j/getoption {name}")) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            return Some(value);
+        }
+    }
+    let output = Command::new("hyprctl")
+        .args(["getoption", name, "-j"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&output.stdout).ok())
+        .flatten()
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 pub struct CursorPos {
     pub x: f64,
