@@ -207,6 +207,31 @@ impl EditDecisionList {
         self.speed
     }
 
+    pub fn source_to_output_ms(&self, src_ms: f64) -> f64 {
+        let fallback: Vec<(u64, u64, f64)>;
+        let timed = if self.timed_segments.is_empty() {
+            fallback = self
+                .segments_ms
+                .iter()
+                .map(|&(a, b)| (a, b, self.speed))
+                .collect();
+            &fallback
+        } else {
+            &self.timed_segments
+        };
+        let mut out = 0.0;
+        for &(a, b, seg_speed) in timed {
+            if src_ms < a as f64 {
+                return out;
+            }
+            if src_ms < b as f64 {
+                return out + (src_ms - a as f64) / seg_speed;
+            }
+            out += b.saturating_sub(a) as f64 / seg_speed;
+        }
+        out
+    }
+
     pub fn output_to_source_ms(&self, out_ms: f64) -> Option<f64> {
         if !self.timed_segments.is_empty() {
             let mut rem_out = out_ms.max(0.0);
@@ -679,6 +704,31 @@ mod tests {
         easing_curves: Vec<EasingCurve>,
         overlap: OverlapCase,
         cursor: CursorCase,
+        speed_ramps: RampCase,
+    }
+
+    #[derive(Deserialize)]
+    struct RampTrim {
+        start_ms: u64,
+        end_ms: u64,
+        cuts: Vec<[u64; 2]>,
+        speed: f64,
+        speed_ramps: Vec<SpeedRamp>,
+    }
+
+    #[derive(Deserialize)]
+    struct RampProbe {
+        source_ms: f64,
+        output_ms: f64,
+        speed: f64,
+    }
+
+    #[derive(Deserialize)]
+    struct RampCase {
+        trim: RampTrim,
+        timed_segments: Vec<(u64, u64, f64)>,
+        output_duration_ms: u64,
+        probes: Vec<RampProbe>,
     }
 
     #[derive(Deserialize)]
@@ -765,6 +815,47 @@ mod tests {
             }
             for p in &curve.probes {
                 assert_zoom(&curve.easing, &zooms, p);
+            }
+        }
+    }
+
+    #[test]
+    fn speed_ramp_timing_matches_golden_fixture() {
+        let case = fixture().speed_ramps;
+        let t = &case.trim;
+        let edl = EditDecisionList::build_with_ramps(
+            t.start_ms,
+            t.end_ms,
+            &t.cuts,
+            t.speed,
+            &t.speed_ramps,
+        );
+        assert_eq!(edl.timed_segments, case.timed_segments);
+        assert_eq!(edl.output_duration_ms, case.output_duration_ms);
+        for p in &case.probes {
+            let out = edl.source_to_output_ms(p.source_ms);
+            assert!(
+                (out - p.output_ms).abs() < EXACT,
+                "{} -> {out}",
+                p.source_ms
+            );
+            assert_eq!(
+                edl.speed_at_source_ms(p.source_ms),
+                p.speed,
+                "speed at {}",
+                p.source_ms
+            );
+            let kept = edl
+                .timed_segments
+                .iter()
+                .any(|&(a, b, _)| p.source_ms >= a as f64 && p.source_ms < b as f64);
+            if kept {
+                let back = edl.output_to_source_ms(p.output_ms).unwrap_or(-1.0);
+                assert!(
+                    (back - p.source_ms).abs() < 1e-6,
+                    "{} round trip {back}",
+                    p.output_ms
+                );
             }
         }
     }

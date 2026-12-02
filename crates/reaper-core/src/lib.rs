@@ -18,7 +18,7 @@ pub use capture::{
 };
 pub use export::{
     build_nvenc_export_args, export_video, export_video_with_progress, ExportOptions, ExportPreset,
-    ExportProgress, ExportResult,
+    ExportProgress, ExportResult, EXPORT_CANCELLED,
 };
 pub use hypr::{HyprClient, HyprMonitor, Rect};
 pub use project::{

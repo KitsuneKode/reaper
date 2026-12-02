@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "description": "Golden vectors shared by reaper-scene (Rust) and src/lib/spring.ts: zoom easing, overlap winner, cut skipping, cursor click scale and idle fade.",
+  "description": "Golden vectors shared by reaper-scene (Rust) and src/lib/spring.ts: zoom easing, overlap winner, cut skipping, cursor click scale and idle fade, speed-ramp timing.",
   "zooms": [
     {
       "id": "z-golden-1",
@@ -487,6 +487,102 @@
         "t_ms": 5000,
         "expected_click_scale": 1,
         "expected_opacity": 1
+      }
+    ]
+  },
+  "speed_ramps": {
+    "trim": {
+      "start_ms": 0,
+      "end_ms": 12000,
+      "cuts": [[3000, 4000]],
+      "speed": 1.0,
+      "speed_ramps": [
+        {
+          "id": "r1",
+          "start_ms": 2000,
+          "end_ms": 5000,
+          "speed": 2.0
+        },
+        {
+          "id": "r2",
+          "start_ms": 7000,
+          "end_ms": 9000,
+          "speed": 4.0
+        },
+        {
+          "id": "r3",
+          "start_ms": 8000,
+          "end_ms": 8500,
+          "speed": 0.5
+        }
+      ]
+    },
+    "timed_segments": [
+      [0, 2000, 1.0],
+      [2000, 3000, 2.0],
+      [4000, 5000, 2.0],
+      [5000, 7000, 1.0],
+      [7000, 8000, 4.0],
+      [8000, 8500, 0.5],
+      [8500, 9000, 4.0],
+      [9000, 12000, 1.0]
+    ],
+    "output_duration_ms": 9375,
+    "probes": [
+      {
+        "source_ms": 0,
+        "output_ms": 0,
+        "speed": 1.0
+      },
+      {
+        "source_ms": 1000,
+        "output_ms": 1000,
+        "speed": 1.0
+      },
+      {
+        "source_ms": 2500,
+        "output_ms": 2250,
+        "speed": 2.0
+      },
+      {
+        "source_ms": 3500,
+        "output_ms": 2500,
+        "speed": 1.0
+      },
+      {
+        "source_ms": 4500,
+        "output_ms": 2750,
+        "speed": 2.0
+      },
+      {
+        "source_ms": 6000,
+        "output_ms": 4000,
+        "speed": 1.0
+      },
+      {
+        "source_ms": 7600,
+        "output_ms": 5150,
+        "speed": 4.0
+      },
+      {
+        "source_ms": 8200,
+        "output_ms": 5650,
+        "speed": 0.5
+      },
+      {
+        "source_ms": 8800,
+        "output_ms": 6325,
+        "speed": 4.0
+      },
+      {
+        "source_ms": 11000,
+        "output_ms": 8375,
+        "speed": 1.0
+      },
+      {
+        "source_ms": 12000,
+        "output_ms": 9375,
+        "speed": 1.0
       }
     ]
   }

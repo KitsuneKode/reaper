@@ -1549,6 +1549,10 @@ pub fn flatten(img: &Image, snap: &Snapshot) -> Result<cairo::ImageSurface> {
 
 /// Wraps a flattened screenshot surface in a CleanShot-style studio gradient backdrop,
 /// soft drop shadow, and rounded corners (when `pad_px > 0`).
+pub fn frame_pad_for(width: i32, height: i32) -> i32 {
+    ((f64::from(width.min(height)) * 0.06).round() as i32).clamp(32, 96)
+}
+
 pub fn frame_surface(inner: &cairo::ImageSurface, pad_px: i32) -> Result<cairo::ImageSurface> {
     let pad = pad_px.max(0);
     if pad == 0 {
@@ -1889,8 +1893,7 @@ fn export(
 ) -> Result<Exported> {
     let raw_flat = flatten(img, snap)?;
     let flat = if framed {
-        let pad =
-            ((raw_flat.width().min(raw_flat.height()) as f64 * 0.06).round() as i32).clamp(32, 96);
+        let pad = frame_pad_for(raw_flat.width(), raw_flat.height());
         frame_surface(&raw_flat, pad)?
     } else {
         raw_flat
@@ -2660,6 +2663,20 @@ impl Editor {
         } else {
             self.sync();
         }
+    }
+
+    fn toggle_frame(self: &Rc<Self>) {
+        let next = !self.framed.get();
+        self.framed.set(next);
+        mark_active(&self.frame_btn, next);
+        self.say(
+            if next {
+                "Frame on: exports get a studio backdrop, rounded corners and a shadow (G)"
+            } else {
+                "Frame off: exports the plain screenshot (G)"
+            },
+            Some(2200),
+        );
     }
 
     fn toggle_maximized(&self) {
@@ -3503,7 +3520,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
     top.append(&expand_btn);
     let frame_btn = chip(
         "Frame",
-        "Add studio gradient backdrop, rounded corners, and shadow on export",
+        "G · Add a studio gradient backdrop, rounded corners and a shadow on export",
     );
     let ocr_btn = chip(
         "OCR",
@@ -3718,17 +3735,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
     pin_btn.connect_clicked(with(|ed| ed.finish(Commit::Pin)));
     studio_btn.connect_clicked(with(|ed| ed.finish(Commit::Studio)));
     ocr_btn.connect_clicked(with(|ed| ed.ocr()));
-    frame_btn.connect_clicked(with(|ed| {
-        let next = !ed.framed.get();
-        ed.framed.set(next);
-        if next {
-            ed.frame_btn.add_css_class("is-active");
-            ed.say("Studio frame backdrop on", Some(1400));
-        } else {
-            ed.frame_btn.remove_css_class("is-active");
-            ed.say("Studio frame backdrop off", Some(1400));
-        }
-    }));
+    frame_btn.connect_clicked(with(|ed| ed.toggle_frame()));
     apply_btn.connect_clicked(with(|ed| ed.apply_crop()));
     expand_btn.connect_clicked(with(|ed| ed.toggle_maximized()));
     undo_btn.connect_clicked(with(|ed| ed.step_history(false)));
@@ -4201,6 +4208,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
                     }
                 }
                 (false, 'f') if !alt => ed.toggle_maximized(),
+                (false, 'g') if !alt => ed.toggle_frame(),
                 (false, 's') if !alt => ed.apply(Restyle::Size(ed.size.get().next())),
                 (false, c) if !alt => match Tool::from_key(c) {
                     Some(tool) => ed.set_tool(tool),
@@ -4334,6 +4342,57 @@ mod tests {
                 Some(u32::from_ne_bytes(p))
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn frame_surface_pads_and_rounds_the_framed_screenshot() -> Res {
+        let (w, h) = (200, 120);
+        let inner = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+        {
+            let cr = cairo::Context::new(&inner)?;
+            cr.set_source_rgb(1.0, 0.0, 0.0);
+            cr.paint()?;
+        }
+        inner.flush();
+        let pad = frame_pad_for(w, h);
+        assert_eq!(pad, 32, "small shots get the minimum studio margin");
+        assert_eq!(frame_pad_for(4000, 3000), 96, "large shots cap the margin");
+        assert_eq!(frame_pad_for(1000, 1000), 60);
+
+        let mut framed = frame_surface(&inner, pad)?;
+        assert_eq!(
+            (framed.width(), framed.height()),
+            (w + pad * 2, h + pad * 2)
+        );
+        let red = 0xffff_0000u32;
+        let (p, wu, hu) = (pad as usize, w as usize, h as usize);
+        assert_eq!(
+            pixel(&mut framed, p + wu / 2, p + hu / 2),
+            red,
+            "the shot itself is untouched"
+        );
+        assert_eq!(
+            pixel(&mut framed, p + 30, p + 3),
+            red,
+            "edges stay sharp inside the border"
+        );
+        let corner = pixel(&mut framed, p, p);
+        assert_ne!(corner, red, "the shot's corner is rounded off");
+        assert_ne!(pixel(&mut framed, p + wu - 1, p + hu - 1), red);
+        let backdrop = pixel(&mut framed, 0, 0);
+        assert_eq!(backdrop >> 24, 0xff, "the studio backdrop is opaque");
+        assert_ne!(backdrop, red);
+        let below = pixel(&mut framed, p + wu / 2, p + hu + 6);
+        let above = pixel(&mut framed, p + wu / 2, p - 6);
+        let luma = |px: u32| ((px >> 16) & 0xff) + ((px >> 8) & 0xff) + (px & 0xff);
+        assert!(
+            luma(below) < luma(above) + 8,
+            "the drop shadow falls below the shot"
+        );
+
+        let same = frame_surface(&inner, 0)?;
+        assert_eq!((same.width(), same.height()), (w, h));
+        Ok(())
     }
 
     fn mark(shape: Shape, color: Rgba) -> Mark {

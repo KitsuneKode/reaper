@@ -219,9 +219,14 @@ impl Selection {
     fn probe(&self, size: (u32, u32), fps: u32, bitrate: Option<u32>) -> Result<()> {
         let out = TempFile::unique("reaper-encoder-probe", "mp4")?;
         let mut cmd = self.command();
+        let input_fmt = if self.depth == BitDepth::Ten {
+            "rgba64le"
+        } else {
+            "rgba"
+        };
         cmd.args(["-f", "lavfi", "-i"])
             .arg(format!(
-                "color=c=gray:s={}x{}:r={fps},format=rgba",
+                "color=c=gray:s={}x{}:r={fps},format={input_fmt}",
                 size.0, size.1
             ))
             .args(["-frames:v", "2"]);

@@ -9,15 +9,32 @@ pub struct RgbaImage {
     pub pixels: Vec<u8>,
 }
 
+pub const MAX_SCROLL_FRAMES: usize = 32;
+pub const MAX_FRAME_EDGE: u32 = 8192;
+pub const MAX_STITCHED_PIXELS: u64 = 128 * 1024 * 1024;
+
 /// Finds the vertical overlap (in pixels) between the bottom of `top` and the top of `bottom`
 /// using center-band mean absolute pixel difference (ignoring 10% left/right scrollbar margins).
 pub fn find_vertical_overlap(top: &RgbaImage, bottom: &RgbaImage) -> Option<u32> {
-    if top.width == 0 || top.width != bottom.width || top.height < 16 || bottom.height < 16 {
+    if top.width != bottom.width {
         return None;
     }
-    let w = top.width as usize;
-    let th = top.height as usize;
-    let bh = bottom.height as usize;
+    overlap_rows(
+        &top.pixels,
+        top.height,
+        &bottom.pixels,
+        bottom.height,
+        top.width,
+    )
+}
+
+fn overlap_rows(top: &[u8], top_h: u32, bottom: &[u8], bottom_h: u32, width: u32) -> Option<u32> {
+    if width == 0 || top_h < 16 || bottom_h < 16 {
+        return None;
+    }
+    let w = width as usize;
+    let th = top_h as usize;
+    let bh = bottom_h as usize;
     let min_overlap = 24usize.min(th / 2).min(bh / 2);
     let max_overlap = (th.min(bh) * 9 / 10).max(min_overlap);
     if min_overlap == 0 || max_overlap < min_overlap {
@@ -43,10 +60,10 @@ pub fn find_vertical_overlap(top: &RgbaImage, bottom: &RgbaImage) -> Option<u32>
             while x < x1 {
                 let ti = tr + x * 4;
                 let bi = br + x * 4;
-                if ti + 2 < top.pixels.len() && bi + 2 < bottom.pixels.len() {
-                    diff_sum += u64::from(top.pixels[ti].abs_diff(bottom.pixels[bi]))
-                        + u64::from(top.pixels[ti + 1].abs_diff(bottom.pixels[bi + 1]))
-                        + u64::from(top.pixels[ti + 2].abs_diff(bottom.pixels[bi + 2]));
+                if ti + 2 < top.len() && bi + 2 < bottom.len() {
+                    diff_sum += u64::from(top[ti].abs_diff(bottom[bi]))
+                        + u64::from(top[ti + 1].abs_diff(bottom[bi + 1]))
+                        + u64::from(top[ti + 2].abs_diff(bottom[bi + 2]));
                     samples += 3;
                 }
                 x += x_step;
@@ -68,48 +85,93 @@ pub fn find_vertical_overlap(top: &RgbaImage, bottom: &RgbaImage) -> Option<u32>
     best_overlap.map(|(ov, _)| ov as u32)
 }
 
+struct Stitcher {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    max_pixels: u64,
+}
+
+impl Stitcher {
+    fn new(first: RgbaImage) -> Result<Self, String> {
+        Self::with_limit(first, MAX_STITCHED_PIXELS)
+    }
+
+    fn with_limit(first: RgbaImage, max_pixels: u64) -> Result<Self, String> {
+        if first.width == 0 || first.height == 0 {
+            return Err("empty frame dimensions".into());
+        }
+        check_frame_buffer(&first)?;
+        Ok(Self {
+            width: first.width,
+            height: first.height,
+            pixels: first.pixels,
+            max_pixels,
+        })
+    }
+
+    fn push(&mut self, next: &RgbaImage) -> Result<(), String> {
+        if next.width != self.width {
+            return Err(format!(
+                "scroll frame width mismatch: expected {}, got {}",
+                self.width, next.width
+            ));
+        }
+        check_frame_buffer(next)?;
+        let row_bytes = self.width as usize * 4;
+        let tail_rows = self.height.min(next.height);
+        let tail_start = (self.height - tail_rows) as usize * row_bytes;
+        let overlap = overlap_rows(
+            &self.pixels[tail_start..],
+            tail_rows,
+            &next.pixels,
+            next.height,
+            self.width,
+        )
+        .unwrap_or(0);
+        if overlap >= next.height {
+            return Ok(());
+        }
+        let append_rows = next.height - overlap;
+        let new_height = self.height.saturating_add(append_rows);
+        if u64::from(new_height) * u64::from(self.width) > self.max_pixels {
+            return Err("stitched screenshot is too large".into());
+        }
+        let start_byte = overlap as usize * row_bytes;
+        let end_byte = start_byte + append_rows as usize * row_bytes;
+        self.pixels
+            .extend_from_slice(&next.pixels[start_byte..end_byte]);
+        self.height = new_height;
+        Ok(())
+    }
+
+    fn finish(self) -> RgbaImage {
+        RgbaImage {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels,
+        }
+    }
+}
+
+fn check_frame_buffer(img: &RgbaImage) -> Result<(), String> {
+    let expected = img.width as usize * img.height as usize * 4;
+    if img.pixels.len() != expected {
+        return Err("scroll frame buffer does not match its dimensions".into());
+    }
+    Ok(())
+}
+
 /// Stitches an ordered sequence of vertically scrolled RGBA screenshots into one seamless image.
 pub fn stitch_vertical_frames(frames: &[RgbaImage]) -> Result<RgbaImage, String> {
     let Some(first) = frames.first() else {
         return Err("at least one frame is required to stitch".into());
     };
-    if first.width == 0 || first.height == 0 {
-        return Err("empty frame dimensions".into());
-    }
-    let width = first.width;
-    let row_bytes = width as usize * 4;
-    let mut out_pixels = first.pixels.clone();
-    let mut out_height = first.height;
-
+    let mut stitcher = Stitcher::new(first.clone())?;
     for next in &frames[1..] {
-        if next.width != width {
-            return Err(format!(
-                "scroll frame width mismatch: expected {width}, got {}",
-                next.width
-            ));
-        }
-        let current = RgbaImage {
-            width,
-            height: out_height,
-            pixels: out_pixels.clone(),
-        };
-        let overlap = find_vertical_overlap(&current, next).unwrap_or(0);
-        if overlap >= next.height {
-            continue;
-        }
-        let append_rows = (next.height - overlap) as usize;
-        let start_byte = (overlap as usize).saturating_mul(row_bytes);
-        let end_byte = start_byte.saturating_add(append_rows.saturating_mul(row_bytes));
-        if end_byte <= next.pixels.len() {
-            out_pixels.extend_from_slice(&next.pixels[start_byte..end_byte]);
-            out_height = out_height.saturating_add(append_rows as u32);
-        }
+        stitcher.push(next)?;
     }
-    Ok(RgbaImage {
-        width,
-        height: out_height,
-        pixels: out_pixels,
-    })
+    Ok(stitcher.finish())
 }
 
 fn decode_png_rgba(path: &Path) -> Result<RgbaImage, String> {
@@ -123,6 +185,10 @@ fn decode_png_rgba(path: &Path) -> Result<RgbaImage, String> {
             "stream=width,height",
             "-of",
             "csv=p=0:s=x",
+            "-f",
+            "image2",
+            "-pattern_type",
+            "none",
         ])
         .arg(path)
         .stdin(Stdio::null())
@@ -137,8 +203,21 @@ fn decode_png_rgba(path: &Path) -> Result<RgbaImage, String> {
     };
     let width: u32 = ws.parse().map_err(|_| "invalid image width".to_string())?;
     let height: u32 = hs.parse().map_err(|_| "invalid image height".to_string())?;
+    if width == 0 || height == 0 || width > MAX_FRAME_EDGE || height > MAX_FRAME_EDGE {
+        return Err(format!(
+            "scroll frames must be between 1 and {MAX_FRAME_EDGE} pixels on each side"
+        ));
+    }
     let raw = crate::capture::pdeathsig_command("ffmpeg")
-        .args(["-loglevel", "error", "-i"])
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "image2",
+            "-pattern_type",
+            "none",
+            "-i",
+        ])
         .arg(path)
         .args([
             "-frames:v",
@@ -215,11 +294,22 @@ pub fn stitch_png_files(
     if inputs.is_empty() {
         return Err("no screenshot frames provided".into());
     }
-    let mut frames = Vec::with_capacity(inputs.len());
-    for path in inputs {
-        frames.push(decode_png_rgba(path.as_ref())?);
+    if inputs.len() > MAX_SCROLL_FRAMES {
+        return Err(format!(
+            "at most {MAX_SCROLL_FRAMES} scroll frames can be stitched"
+        ));
     }
-    let stitched = stitch_vertical_frames(&frames)?;
+    let mut stitcher: Option<Stitcher> = None;
+    for path in inputs {
+        let frame = decode_png_rgba(path.as_ref())?;
+        match stitcher.as_mut() {
+            Some(s) => s.push(&frame)?,
+            None => stitcher = Some(Stitcher::new(frame)?),
+        }
+    }
+    let stitched = stitcher
+        .ok_or_else(|| "no screenshot frames provided".to_string())?
+        .finish();
     encode_png_rgba(&stitched, out_path)?;
     Ok((stitched.width, stitched.height))
 }
@@ -269,5 +359,41 @@ mod tests {
         assert_eq!(stitched.width, width);
         assert_eq!(stitched.height, 200);
         assert_eq!(stitched.pixels, page);
+    }
+
+    #[test]
+    fn stitcher_rejects_mismatched_frames_and_oversized_results() {
+        let width = 80;
+        let page = synthetic_stripe_page(width, 120);
+        let first = slice_page(&page, width, 0, 100);
+        let narrow = RgbaImage {
+            width: 40,
+            height: 10,
+            pixels: vec![0; 40 * 10 * 4],
+        };
+        assert!(stitch_vertical_frames(&[first.clone(), narrow]).is_err());
+        let truncated = RgbaImage {
+            width,
+            height: 100,
+            pixels: vec![0; 10],
+        };
+        assert!(stitch_vertical_frames(&[first.clone(), truncated]).is_err());
+        assert!(stitch_vertical_frames(&[]).is_err());
+
+        let mut capped = Stitcher::with_limit(first.clone(), u64::from(width) * 150).unwrap();
+        let unrelated = RgbaImage {
+            width,
+            height: 100,
+            pixels: vec![200; width as usize * 100 * 4],
+        };
+        assert_eq!(
+            capped.push(&unrelated).err().as_deref(),
+            Some("stitched screenshot is too large")
+        );
+        let none: [&str; 0] = [];
+        assert!(stitch_png_files(&none, Path::new("/nonexistent/out.png")).is_err());
+        let many = vec!["/nonexistent.png"; MAX_SCROLL_FRAMES + 1];
+        assert!(stitch_png_files(&many, Path::new("/nonexistent/out.png"))
+            .is_err_and(|e| e.contains("at most")));
     }
 }

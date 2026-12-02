@@ -1,5 +1,5 @@
 import { Copy, Upload, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Hint } from "../../components/hint";
@@ -44,14 +44,6 @@ function progressLabel(p: ExportProgress | null): string {
   return pct > 0 ? `${pct}%` : "Exporting";
 }
 
-async function handleCancel() {
-  try {
-    await cancelVideoExport();
-  } catch {
-    // ignore if already finished
-  }
-}
-
 export function ExportControls({
   project,
   preset,
@@ -64,6 +56,17 @@ export function ExportControls({
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [lastExportPath, setLastExportPath] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const unsubRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      unsubRef.current?.();
+      unsubRef.current = null;
+    };
+  }, []);
   const hint = social?.hint ?? EXPORT_PRESETS.find((p) => p.value === preset)?.hint ?? "";
 
   const runExport = async () => {
@@ -72,8 +75,12 @@ export function ExportControls({
       return;
     }
     setExporting(true);
+    setCancelling(false);
     setProgress(null);
-    const unsub = subscribeExportProgress(project.id, setProgress);
+    unsubRef.current?.();
+    unsubRef.current = subscribeExportProgress(project.id, (p) => {
+      if (mountedRef.current) setProgress(p);
+    });
     try {
       const rev = onFlushSave ? await onFlushSave(project.id) : project.revision;
       const res = await exportVideoRemote(
@@ -81,16 +88,31 @@ export function ExportControls({
         exportOptionsFor(preset, project.fps, social),
         rev,
       );
-      setLastExportPath(res.output_path);
+      if (mountedRef.current) setLastExportPath(res.output_path);
       onExported?.(res.output_path);
       onNote({ text: exportSummary(res), revealPath: res.output_path });
     } catch (err) {
       const msg = errorText(err, "Export failed");
       onNote({ text: msg, error: msg !== "Export cancelled" });
     } finally {
-      unsub();
-      setExporting(false);
-      setProgress(null);
+      unsubRef.current?.();
+      unsubRef.current = null;
+      if (mountedRef.current) {
+        setExporting(false);
+        setCancelling(false);
+        setProgress(null);
+      }
+    }
+  };
+
+  const handleCancel = async () => {
+    setCancelling(true);
+    try {
+      const res = await cancelVideoExport();
+      if (!res.cancelled && mountedRef.current) setCancelling(false);
+    } catch (err) {
+      if (mountedRef.current) setCancelling(false);
+      onNote({ text: errorText(err, "Couldn’t cancel the export"), error: true });
     }
   };
 
@@ -149,7 +171,9 @@ export function ExportControls({
         ) : (
           <Upload data-icon="inline-start" strokeWidth={2} />
         )}
-        <span className="tnum">{exporting ? progressLabel(progress) : "Export"}</span>
+        <span className="tnum">
+          {exporting ? (cancelling ? "Cancelling…" : progressLabel(progress)) : "Export"}
+        </span>
       </Button>
       {exporting && (
         <Hint label="Cancel export" side="bottom">
@@ -157,6 +181,7 @@ export function ExportControls({
             variant="ghost"
             size="icon"
             aria-label="Cancel export"
+            disabled={cancelling}
             onClick={() => void handleCancel()}
           >
             <X strokeWidth={2} />

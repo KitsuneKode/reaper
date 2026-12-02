@@ -4,11 +4,15 @@ import {
   editSegments,
   evaluateCamera,
   evaluateZoomAt,
+  outputDurationMs,
   skipCutAt,
   sourceToMixMs,
+  sourceToOutputMs,
+  speedAtSourceMs,
+  timedSegments,
   ZOOM_MAX_SCALE,
 } from "../src/lib/spring";
-import type { CursorSample, EasingStyle, ZoomKeyframe } from "../src/lib/types";
+import type { CursorSample, EasingStyle, VideoTrimRange, ZoomKeyframe } from "../src/lib/types";
 import golden from "./fixtures/scene-golden.json";
 
 const EXACT = 9;
@@ -91,5 +95,24 @@ describe("studio mix timeline", () => {
     expect(sourceToMixMs(3600, segments)).toBe(1400);
     expect(sourceToMixMs(5000, segments)).toBe(2200);
     expect(sourceToMixMs(9500, segments)).toBe(6200);
+  });
+
+  test("speed ramps split segments, time the output clock and match reaper-scene", () => {
+    const ramp = golden.speed_ramps;
+    const trim = ramp.trim as VideoTrimRange;
+    expect(timedSegments(trim)).toEqual(ramp.timed_segments as [number, number, number][]);
+    expect(outputDurationMs(trim)).toBe(ramp.output_duration_ms);
+    for (const probe of ramp.probes) {
+      expect(sourceToOutputMs(probe.source_ms, trim)).toBeCloseTo(probe.output_ms, EXACT);
+      expect(speedAtSourceMs(probe.source_ms, trim)).toBe(probe.speed);
+    }
+    const flat = { ...trim, speed: 2, speed_ramps: [] };
+    expect(sourceToOutputMs(6000, flat)).toBeCloseTo(
+      sourceToMixMs(
+        6000,
+        timedSegments(flat).map(([a, b]) => [a, b]),
+      ) / 2,
+      EXACT,
+    );
   });
 });

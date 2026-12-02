@@ -1,6 +1,7 @@
 import type {
   CaptionCue,
   CursorSample,
+  CursorStyle,
   EasingStyle,
   KeystrokeEvent,
   VideoTrimRange,
@@ -434,17 +435,97 @@ export function evaluateCamera(
   };
 }
 
-export function speedAtSourceMs(tMs: number, trim: VideoTrimRange): number {
-  const ramps = trim.speed_ramps;
-  if (ramps && ramps.length > 0) {
-    for (let i = ramps.length - 1; i >= 0; i--) {
-      const r = ramps[i];
-      if (r && r.end_ms > r.start_ms && tMs >= r.start_ms && tMs < r.end_ms) {
-        return Math.max(0.25, Math.min(8, r.speed));
-      }
+export type TimedSegment = [startMs: number, endMs: number, speed: number];
+
+const timedCache = new WeakMap<VideoTrimRange, TimedSegment[]>();
+
+function baseSpeed(trim: VideoTrimRange): number {
+  return Math.max(0.25, Math.min(4, Number.isFinite(trim.speed) ? trim.speed : 1));
+}
+
+export function timedSegments(trim: VideoTrimRange): TimedSegment[] {
+  const cached = timedCache.get(trim);
+  if (cached) return cached;
+  const speed = baseSpeed(trim);
+  const ramps = (trim.speed_ramps ?? [])
+    .filter((r) => r.end_ms > r.start_ms && Number.isFinite(r.speed))
+    .map((r): TimedSegment => [r.start_ms, r.end_ms, Math.max(0.25, Math.min(8, r.speed))]);
+  const out: TimedSegment[] = [];
+  for (const [segA, segB] of editSegments(trim)) {
+    if (ramps.length === 0) {
+      out.push([segA, segB, speed]);
+      continue;
+    }
+    const bounds = [segA, segB];
+    for (const [ra, rb] of ramps) {
+      if (ra > segA && ra < segB) bounds.push(ra);
+      if (rb > segA && rb < segB) bounds.push(rb);
+    }
+    const sorted = [...new Set(bounds)].toSorted((x, y) => x - y);
+    for (let i = 0; i + 1 < sorted.length; i++) {
+      const a = sorted[i] ?? 0;
+      const b = sorted[i + 1] ?? 0;
+      if (b <= a) continue;
+      const mid = a + Math.floor((b - a) / 2);
+      const hit = ramps.findLast(([ra, rb]) => mid >= ra && mid < rb);
+      const segSpeed = hit ? hit[2] : speed;
+      const last = out[out.length - 1];
+      if (last && last[1] === a && Math.abs(last[2] - segSpeed) < 1e-6) last[1] = b;
+      else out.push([a, b, segSpeed]);
     }
   }
-  return Math.max(0.25, Math.min(4, trim.speed));
+  timedCache.set(trim, out);
+  return out;
+}
+
+export function speedAtSourceMs(tMs: number, trim: VideoTrimRange): number {
+  for (const [a, b, s] of timedSegments(trim)) {
+    if (tMs >= a && tMs < b) return s;
+  }
+  return baseSpeed(trim);
+}
+
+export function sourceToOutputMs(tMs: number, trim: VideoTrimRange): number {
+  let out = 0;
+  for (const [a, b, s] of timedSegments(trim)) {
+    if (tMs < a) return out;
+    if (tMs < b) return out + (tMs - a) / s;
+    out += (b - a) / s;
+  }
+  return out;
+}
+
+export function outputDurationMs(trim: VideoTrimRange): number {
+  return Math.round(timedSegments(trim).reduce((acc, [a, b, s]) => acc + (b - a) / s, 0));
+}
+
+const CURSOR_SHAPES: Record<string, CursorStyle> = {
+  pointer: "pointer",
+  hand: "pointer",
+  grab: "pointer",
+  ibeam: "ibeam",
+  text: "ibeam",
+  dot: "dot",
+  ring: "dot",
+  spotlight: "dot",
+};
+
+export function cursorStyleAt(
+  tMs: number,
+  samples: readonly CursorSample[],
+  style: CursorStyle | undefined,
+): CursorStyle {
+  if (style && style !== "default") return style;
+  if (samples.length === 0) return "default";
+  let lo = 0;
+  let hi = samples.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((samples[mid]?.t_ms ?? Infinity) <= tMs) lo = mid + 1;
+    else hi = mid;
+  }
+  const shape = samples[Math.max(0, lo - 1)]?.shape?.trim().toLowerCase() ?? "";
+  return Object.hasOwn(CURSOR_SHAPES, shape) ? (CURSOR_SHAPES[shape] ?? "default") : "default";
 }
 
 export interface WebcamLayout {

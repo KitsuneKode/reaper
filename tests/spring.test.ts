@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   activeCaptionAt,
   chapterTitleAt,
+  cursorStyleAt,
   computeWebcamBubbleScale,
   cursorClickScaleAndOpacity,
   cursorTrackOf,
@@ -178,5 +179,21 @@ describe("Reaper spring & camera motion", () => {
     const active = activeCaptionAt(1800, cues);
     expect(active?.activeWord).toBe(1);
     expect(active?.alpha).toBeCloseTo(1, 3);
+  });
+
+  test("the preview cursor follows the recorded shape unless a style is forced", () => {
+    const samples: CursorSample[] = [
+      { t_ms: 0, x: 0.1, y: 0.1, clicked: false, shape: "text" },
+      { t_ms: 500, x: 0.2, y: 0.2, clicked: false, shape: "hand" },
+      { t_ms: 900, x: 0.3, y: 0.3, clicked: false, shape: "constructor" },
+      { t_ms: 1200, x: 0.3, y: 0.3, clicked: false },
+    ];
+    expect(cursorStyleAt(-50, samples, "default")).toBe("ibeam");
+    expect(cursorStyleAt(250, samples, undefined)).toBe("ibeam");
+    expect(cursorStyleAt(500, samples, "default")).toBe("pointer");
+    expect(cursorStyleAt(1000, samples, "default")).toBe("default");
+    expect(cursorStyleAt(1300, samples, "default")).toBe("default");
+    expect(cursorStyleAt(250, samples, "dot")).toBe("dot");
+    expect(cursorStyleAt(250, [], "default")).toBe("default");
   });
 });
