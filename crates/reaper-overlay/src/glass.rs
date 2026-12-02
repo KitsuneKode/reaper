@@ -209,6 +209,10 @@ pub fn state_home() -> PathBuf {
         .unwrap_or_else(|| glib::home_dir().join(".local/state"))
 }
 
+pub fn reaper_appearance_file() -> PathBuf {
+    state_home().join("reaper/appearance.json")
+}
+
 pub fn kuwai_look_dir() -> PathBuf {
     state_home().join("kuwai/look")
 }
@@ -223,6 +227,12 @@ fn json_mode(path: &Path) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let mode = value.get("mode")?.as_str()?;
     parse_theme_word(mode).map(|_| mode.to_owned())
+}
+
+/// Adapter-published light/dark mode (`$XDG_STATE_HOME/reaper/appearance.json`),
+/// falling back to kuwai's native look files when present.
+pub fn adapter_mode(state: &Path) -> Option<String> {
+    json_mode(&state.join("reaper/appearance.json")).or_else(|| kuwai_mode(state))
 }
 
 /// kuwai's resolved light/dark mode, if this desktop is kuwai.
@@ -248,9 +258,9 @@ pub fn color_scheme_settings() -> Option<gio::Settings> {
 
 pub fn detect_theme(pref: ThemePref, settings: Option<&gio::Settings>) -> GlassTheme {
     let env = std::env::var("REAPER_THEME").ok();
-    let kuwai = kuwai_mode(&state_home());
+    let adapter = adapter_mode(&state_home());
     let scheme = settings.map(|s| s.string("color-scheme").to_string());
-    resolve_theme(env.as_deref(), pref, kuwai.as_deref(), scheme.as_deref())
+    resolve_theme(env.as_deref(), pref, adapter.as_deref(), scheme.as_deref())
 }
 
 pub fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {

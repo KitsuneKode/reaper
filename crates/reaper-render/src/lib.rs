@@ -1,7 +1,9 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use reaper_core::{project::WebcamConfig, telemetry::KeystrokeEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::sync::mpsc;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -24,7 +26,8 @@ pub struct CompositorUniforms {
     pub hud_rect: [f32; 4],
     pub hud_alpha: f32,
     pub scene_alpha: f32,
-    pub _pad1: [f32; 2],
+    pub browser_bar_height: f32,
+    pub _pad1: f32,
 }
 
 /// How the area around the frame is painted, as `paintBackdrop` in `src/editor/composite.ts`.
@@ -64,9 +67,9 @@ pub fn per_output_frame(per_source_second: f64, speed: f64, fps: u32) -> f32 {
 
 #[derive(Debug, Clone)]
 pub struct FrameRenderParams<'a> {
-    pub out_width: u32,
-    pub out_height: u32,
     pub padding: f32,
+    pub content_size: Option<[f32; 2]>,
+    pub browser_bar: bool,
     pub radius: f32,
     /// Frame shadow strength (0 is none): opacity `0.18 + 0.5 s`, blur `64 s` px, drop `22 s` px.
     pub shadow: f32,
@@ -94,6 +97,12 @@ pub struct FrameRenderParams<'a> {
     pub scene_alpha: f32,
     pub webcam: Option<WebcamFrame<'a>>,
     pub hud: Option<ActiveKeystroke<'a>>,
+}
+
+pub const BROWSER_BAR_RATIO: f32 = 0.026;
+
+pub fn browser_bar_height(width: f32) -> f32 {
+    (width * BROWSER_BAR_RATIO).round()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -400,6 +409,19 @@ fn upload_frame(
     Ok(())
 }
 
+struct PendingReadback {
+    slot: usize,
+    submitted: wgpu::SubmissionIndex,
+    mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+struct FrameBindings {
+    screen: wgpu::TextureView,
+    webcam: wgpu::TextureView,
+    hud: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 /// Short-lived wgpu Vulkan compositor. Allocates GPU resources only for the
 /// lifetime of an export job and releases 100% of VRAM on Drop.
 pub struct GpuCompositor {
@@ -412,7 +434,11 @@ pub struct GpuCompositor {
     out_width: u32,
     out_height: u32,
     target_tex: wgpu::Texture,
-    readback_buf: wgpu::Buffer,
+    target_view: wgpu::TextureView,
+    readback_bufs: [wgpu::Buffer; 2],
+    pending: VecDeque<PendingReadback>,
+    next_slot: usize,
+    bindings: Option<FrameBindings>,
     padded_bytes_per_row: u32,
     adapter_name: String,
     dummy: wgpu::TextureView,
@@ -554,12 +580,15 @@ impl GpuCompositor {
         let unpadded = out_width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded.div_ceil(align) * align;
-        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reaper-readback"),
-            size: (padded_bytes_per_row as u64) * (out_height as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        let readback_bufs = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reaper-readback"),
+                size: (padded_bytes_per_row as u64) * (out_height as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
         });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let dummy = sampled_texture(&device, 1, 1);
         Ok(Self {
@@ -577,7 +606,11 @@ impl GpuCompositor {
             out_width,
             out_height,
             target_tex,
-            readback_buf,
+            target_view,
+            readback_bufs,
+            pending: VecDeque::with_capacity(2),
+            next_slot: 0,
+            bindings: None,
             padded_bytes_per_row,
             adapter_name,
         })
@@ -594,6 +627,27 @@ impl GpuCompositor {
         src_height: u32,
         params: &FrameRenderParams<'_>,
     ) -> Result<Vec<u8>> {
+        ensure!(
+            self.pending.is_empty(),
+            "GPU readback queue already has pending frames"
+        );
+        self.submit_frame_rgba(src_rgba, src_width, src_height, params)?;
+        let mut out = Vec::with_capacity(self.out_width as usize * self.out_height as usize * 4);
+        self.read_frame_rgba(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn submit_frame_rgba(
+        &mut self,
+        src_rgba: &[u8],
+        src_width: u32,
+        src_height: u32,
+        params: &FrameRenderParams<'_>,
+    ) -> Result<()> {
+        ensure!(
+            self.pending.len() < self.readback_bufs.len(),
+            "GPU readback queue is full"
+        );
         upload_frame(
             &self.device,
             &self.queue,
@@ -631,8 +685,20 @@ impl GpuCompositor {
             ];
         }
         let pad = params.padding.max(0.0);
-        let fw = (self.out_width as f32 - pad * 2.0).max(2.0);
-        let fh = (self.out_height as f32 - pad * 2.0).max(2.0);
+        let [fw, mut fh] = params.content_size.unwrap_or([
+            (self.out_width as f32 - pad * 2.0).max(2.0),
+            (self.out_height as f32 - pad * 2.0).max(2.0),
+        ]);
+        let bar = if params.browser_bar {
+            browser_bar_height(fw)
+        } else {
+            0.0
+        };
+        if params.content_size.is_none() {
+            fh = (fh - bar).max(2.0);
+        }
+        let fx = ((self.out_width as f32 - fw) * 0.5).round();
+        let fy = ((self.out_height as f32 - fh - bar) * 0.5).round() + bar;
         let unit = fh / 1080.0;
         let font_px = (22.0 * unit).round().max(1.0) as u32;
         if font_px != self.hud_font_px {
@@ -662,7 +728,7 @@ impl GpuCompositor {
                 let w = view.texture().width() as f32;
                 let h = view.texture().height() as f32;
                 hud_view = view;
-                hud_rect = [pad + (fw - w) / 2.0, pad + fh - h - 36.0 * unit, w, h];
+                hud_rect = [fx + (fw - w) / 2.0, fy + fh - h - 36.0 * unit, w, h];
                 hud_alpha = hud.alpha.clamp(0.0, 1.0);
             }
         }
@@ -675,8 +741,9 @@ impl GpuCompositor {
             hud_rect,
             hud_alpha,
             scene_alpha: params.scene_alpha.clamp(0.0, 1.0),
-            _pad1: [0.0; 2],
-            frame_rect: [pad, pad, fw, fh],
+            browser_bar_height: bar,
+            _pad1: 0.0,
+            frame_rect: [fx, fy, fw, fh],
             cam_params: [
                 params.scale,
                 params.center_x,
@@ -717,41 +784,55 @@ impl GpuCompositor {
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let target_view = self
-            .target_tex
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let webcam_view = if webcam.is_some() {
+            &self.webcam
+        } else {
+            &self.dummy
+        };
+        if self.bindings.as_ref().is_none_or(|bindings| {
+            bindings.screen != self.screen
+                || bindings.webcam != *webcam_view
+                || bindings.hud != *hud_view
+        }) {
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("reaper-compositor-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.screen),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(webcam_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(hud_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("reaper-compositor-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.screen),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(if webcam.is_some() {
-                        &self.webcam
-                    } else {
-                        &self.dummy
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(hud_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-
+            self.bindings = Some(FrameBindings {
+                screen: self.screen.clone(),
+                webcam: webcam_view.clone(),
+                hud: hud_view.clone(),
+                bind_group,
+            });
+        }
+        let bindings = self
+            .bindings
+            .as_ref()
+            .context("missing compositor bindings")?;
+        let slot = self.next_slot;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -761,7 +842,7 @@ impl GpuCompositor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("reaper-compositor-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
+                    view: &self.target_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -775,7 +856,7 @@ impl GpuCompositor {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &bindings.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -787,7 +868,7 @@ impl GpuCompositor {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback_buf,
+                buffer: &self.readback_bufs[slot],
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.padded_bytes_per_row),
@@ -800,32 +881,58 @@ impl GpuCompositor {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(Some(encoder.finish()));
+        let submitted = self.queue.submit(Some(encoder.finish()));
 
-        let slice = self.readback_buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
+        let (tx, mapped) = mpsc::channel();
+        self.readback_bufs[slot]
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        self.pending.push_back(PendingReadback {
+            slot,
+            submitted,
+            mapped,
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .context("gpu readback channel closed")?
-            .map_err(|e| anyhow!("gpu map_async failed: {e:?}"))?;
+        self.next_slot = (slot + 1) % self.readback_bufs.len();
+        Ok(())
+    }
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| anyhow!("gpu get_mapped_range failed: {e:?}"))?;
-        let row_bytes = (self.out_width * 4) as usize;
-        let mut out = vec![0u8; row_bytes * (self.out_height as usize)];
-        for y in 0..(self.out_height as usize) {
-            let src_start = y * (self.padded_bytes_per_row as usize);
-            let dst_start = y * row_bytes;
-            out[dst_start..dst_start + row_bytes]
-                .copy_from_slice(&mapped[src_start..src_start + row_bytes]);
-        }
-        drop(mapped);
-        self.readback_buf.unmap();
-        Ok(out)
+    pub fn read_frame_rgba(&mut self, mut out: impl Write) -> Result<bool> {
+        let Some(pending) = self.pending.pop_front() else {
+            return Ok(false);
+        };
+        let buffer = &self.readback_bufs[pending.slot];
+        let result = (|| -> Result<()> {
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(pending.submitted),
+                    timeout: None,
+                })
+                .context("waiting for GPU readback")?;
+            pending
+                .mapped
+                .recv()
+                .context("gpu readback channel closed")?
+                .map_err(|e| anyhow!("gpu map_async failed: {e:?}"))?;
+            let mapped = buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| anyhow!("gpu get_mapped_range failed: {e:?}"))?;
+            let row_bytes = self.out_width as usize * 4;
+            let stride = self.padded_bytes_per_row as usize;
+            if stride == row_bytes {
+                out.write_all(&mapped)?;
+            } else {
+                for row in mapped.chunks_exact(stride) {
+                    out.write_all(&row[..row_bytes])?;
+                }
+            }
+            Ok(())
+        })();
+        buffer.unmap();
+        result?;
+        Ok(true)
     }
 }
 
@@ -844,9 +951,9 @@ mod tests {
 
     fn params<'a>() -> FrameRenderParams<'a> {
         FrameRenderParams {
-            out_width: 640,
-            out_height: 360,
             padding: 36.0,
+            content_size: None,
+            browser_bar: false,
             radius: 16.0,
             shadow: 0.6,
             backdrop_kind: BackdropKind::Gradient,
@@ -1207,10 +1314,7 @@ mod tests {
         let mut small = GpuCompositor::new(640, 360).unwrap();
         let (n_small, _, _) = cursor_pixels(&mut small, &p);
         let mut big = GpuCompositor::new(1280, 720).unwrap();
-        let mut pb = p.clone();
-        pb.out_width = 1280;
-        pb.out_height = 720;
-        let (n_big, dark, white) = cursor_pixels(&mut big, &pb);
+        let (n_big, dark, white) = cursor_pixels(&mut big, &p);
         assert!(dark > 40 && white > 20, "dark {dark} white {white}");
         let ratio = n_big as f32 / n_small as f32;
         assert!((3.0..5.0).contains(&ratio), "resolution ratio {ratio}");
@@ -1249,8 +1353,6 @@ mod tests {
         let r_small = (8.0 + 0.5 * 26.0) * 360.0 / 1080.0;
         assert!(rgb(&s, 640, 320 + r_small as usize, 180)[0] > 150);
         let mut big = GpuCompositor::new(1280, 720).unwrap();
-        p.out_width = 1280;
-        p.out_height = 720;
         let b = big.render_frame_rgba(&src, 1, 1, &p).unwrap();
         assert!(rgb(&b, 1280, 640 + (2.0 * r_small) as usize, 360)[0] > 150);
         assert_eq!(
@@ -1289,6 +1391,48 @@ mod tests {
         let zooming = comp.render_frame_rgba(&src, 64, 64, &p).unwrap();
         assert_ne!(still, zooming);
         assert_eq!(rgb(&zooming, 640, 320, 180), rgb(&still, 640, 320, 180));
+    }
+
+    #[test]
+    fn browser_bar_renders_above_video_with_dark_and_light_chrome() -> Result<()> {
+        let _guard = gpu_lock();
+        let mut compositor = GpuCompositor::new(640, 360)?;
+        let mut p = plain();
+        p.browser_bar = true;
+        p.content_size = Some([600.0, 300.0]);
+        let source = [120, 120, 120, 255];
+        let dark = compositor.render_frame_rgba(&source, 1, 1, &p)?;
+        assert_eq!(rgb(&dark, 640, 31, 30), [255, 95, 87]);
+        assert_eq!(rgb(&dark, 640, 38, 30), [254, 188, 46]);
+        assert_eq!(rgb(&dark, 640, 45, 30), [40, 200, 64]);
+        assert_eq!(rgb(&dark, 640, 120, 30), [28, 28, 31]);
+        assert_eq!(rgb(&dark, 640, 120, 50), source[..3]);
+        p.color_a = [0.95; 3];
+        let light = compositor.render_frame_rgba(&source, 1, 1, &p)?;
+        assert_eq!(rgb(&light, 640, 120, 30), [235, 235, 239]);
+        Ok(())
+    }
+
+    #[test]
+    fn ping_pong_readback_preserves_each_frame_and_drains_in_submission_order() -> Result<()> {
+        let _guard = gpu_lock();
+        let mut comp = GpuCompositor::new(70, 40)?;
+        let mut p = plain();
+        p.padding = 0.0;
+        let from = [[150, 0, 0, 255], [0, 150, 0, 255], [0, 0, 150, 255]];
+        let mut received = Vec::new();
+        comp.submit_frame_rgba(&from[0], 1, 1, &p)?;
+        comp.submit_frame_rgba(&from[1], 1, 1, &p)?;
+        assert!(comp.read_frame_rgba(&mut received)?);
+        comp.submit_frame_rgba(&from[2], 1, 1, &p)?;
+        assert!(comp.read_frame_rgba(&mut received)?);
+        assert!(comp.read_frame_rgba(&mut received)?);
+        assert!(!comp.read_frame_rgba(&mut received)?);
+        assert_eq!(received.len(), 3 * 70 * 40 * 4);
+        for (frame, expected) in received.as_chunks::<{ 70 * 40 * 4 }>().0.iter().zip(from) {
+            assert_eq!(rgb(frame, 70, 35, 20), expected[..3]);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1332,7 +1476,14 @@ mod tests {
             .types
             .iter()
             .find_map(|(_, ty)| (ty.name.as_deref() == Some("Uniforms")).then_some(&ty.inner));
-        if let Some(naga::TypeInner::Struct { span, .. }) = uniforms_ty {
+        if let Some(naga::TypeInner::Struct { members, span }) = uniforms_ty {
+            let bar = members
+                .iter()
+                .find(|member| member.name.as_deref() == Some("browser_bar_height"));
+            assert_eq!(
+                bar.map(|member| member.offset as usize),
+                Some(std::mem::offset_of!(CompositorUniforms, browser_bar_height)),
+            );
             let aligned_wgsl = (*span as usize).div_ceil(16) * 16;
             assert_eq!(
                 aligned_wgsl,

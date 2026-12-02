@@ -3,7 +3,7 @@ use ebur128::{EbuR128, Mode};
 use nnnoiseless::DenoiseState;
 use reaper_scene::EditDecisionList;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -243,34 +243,69 @@ pub fn normalize_ebu_r128(interleaved: &mut [f32], target_lufs: f64) -> Result<f
     Ok(after.loudness_global().unwrap_or(integrated))
 }
 
-fn decode_audio_stream_f32(input_path: &Path, stream_index: usize) -> Option<Vec<f32>> {
+fn probe_audio_stream_count(input_path: &Path) -> Result<usize> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(input_path)
+        .output()
+        .context("failed to spawn ffprobe for audio stream count")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "ffprobe failed for {}: {}",
+            input_path.display(),
+            stderr.trim()
+        );
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    Ok(count)
+}
+
+fn decode_audio_stream_f32(input_path: &Path, stream_index: usize) -> Result<Vec<f32>> {
     let map = format!("0:a:{stream_index}");
-    let mut child = Command::new("ffmpeg")
+    let out = Command::new("ffmpeg")
         .args(["-loglevel", "error", "-i"])
         .arg(input_path)
         .args([
             "-map", &map, "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut bytes = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_end(&mut bytes);
+        .output()
+        .with_context(|| format!("failed to spawn ffmpeg decode for stream {stream_index}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "ffmpeg audio decode failed for stream {stream_index} of {}: {}",
+            input_path.display(),
+            stderr.trim()
+        );
     }
-    let status = child.wait().ok()?;
-    if !status.success() || bytes.len() < 8 {
-        return None;
+    if out.stdout.len() < 8 {
+        bail!(
+            "ffmpeg decoded empty audio stream {stream_index} from {}",
+            input_path.display()
+        );
     }
-    let samples: Vec<f32> = bytes
+    let samples: Vec<f32> = out
+        .stdout
         .as_chunks::<4>()
         .0
         .iter()
         .map(|&b| f32::from_le_bytes(b))
         .collect();
-    Some(samples)
+    Ok(samples)
 }
 
 fn atempo_filter(mut speed: f64) -> Result<Option<String>> {
@@ -347,28 +382,40 @@ fn decode_studio_tracks(
     video_path: &Path,
     audio_tracks: &[String],
 ) -> Result<(Vec<f32>, Vec<f32>)> {
+    let stream_count = probe_audio_stream_count(video_path)?;
+    if stream_count == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
     if audio_tracks.is_empty() {
-        let system = decode_audio_stream_f32(video_path, 0).unwrap_or_default();
-        let mic = decode_audio_stream_f32(video_path, 1).unwrap_or_default();
+        let system = decode_audio_stream_f32(video_path, 0)?;
+        let mic = if stream_count > 1 {
+            decode_audio_stream_f32(video_path, 1)?
+        } else {
+            Vec::new()
+        };
         return Ok((system, mic));
     }
 
+    let has_discrete = audio_tracks.iter().any(|r| r == "system" || r == "mic");
     let mut system = Vec::new();
     let mut mic = Vec::new();
     for (index, role) in audio_tracks.iter().enumerate() {
         let track = match role.as_str() {
-            "system" => &mut system,
+            "mix" if has_discrete => continue,
+            "mix" | "system" => &mut system,
             "mic" => &mut mic,
             _ => bail!("unknown audio track role: {role}"),
         };
-        if let Some(pcm) = decode_audio_stream_f32(video_path, index) {
-            if track.is_empty() {
-                *track = pcm;
-            } else {
-                track.resize(track.len().max(pcm.len()), 0.0);
-                for (sample, input) in track.iter_mut().zip(pcm) {
-                    *sample += input;
-                }
+        if index >= stream_count {
+            continue;
+        }
+        let pcm = decode_audio_stream_f32(video_path, index)?;
+        if track.is_empty() {
+            *track = pcm;
+        } else {
+            track.resize(track.len().max(pcm.len()), 0.0);
+            for (sample, input) in track.iter_mut().zip(pcm) {
+                *sample += input;
             }
         }
     }
@@ -424,8 +471,10 @@ pub fn render_studio_mix_with_tracks(
         *out_s = s + m;
     }
 
-    if let Some(music_p) = cfg.music_path.as_deref().filter(|s| !s.is_empty()) {
-        if let Some(music_pcm) = decode_audio_stream_f32(Path::new(music_p), 0) {
+    if cfg.music_gain > 0.0 {
+        if let Some(music_p) = cfg.music_path.as_deref().filter(|s| !s.is_empty()) {
+            let music_pcm = decode_audio_stream_f32(Path::new(music_p), 0)
+                .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
             mix_with_ducked_music(
                 &mut mixed,
                 if mic_gain > 0.0 { &mic } else { &[] },

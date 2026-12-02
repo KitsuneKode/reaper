@@ -18,7 +18,12 @@
     "browser": true,
     "es2024": true
   },
-  "ignorePatterns": ["dist/**", "target/**", "node_modules/**", "crates/**"],
+  "ignorePatterns": [
+    "dist/**",
+    "target/**",
+    "node_modules/**",
+    "crates/**"
+  ],
   "rules": {
     "react/rules-of-hooks": "error",
     "react/exhaustive-deps": "error",
@@ -32,7 +37,15 @@
     "react/react-in-jsx-scope": "off",
     "typescript/no-explicit-any": "error",
     "oxc/no-const-enum": "error",
-    "no-console": ["warn", { "allow": ["warn", "error"] }],
+    "no-console": [
+      "warn",
+      {
+        "allow": [
+          "warn",
+          "error"
+        ]
+      }
+    ],
     "no-underscore-dangle": "off",
     "no-await-in-loop": "off",
     "import/no-unassigned-import": "off",
@@ -41,6 +54,62 @@
     "react-perf/jsx-no-new-object-as-prop": "off",
     "react-perf/jsx-no-new-array-as-prop": "off",
     "react-perf/jsx-no-new-function-as-prop": "off",
-    "react-perf/jsx-no-jsx-as-prop": "off"
-  }
+    "react-perf/jsx-no-jsx-as-prop": "off",
+    "shadcn/no-raw-colors": "error",
+    "shadcn/no-arbitrary-values": "error",
+    "shadcn/no-unknown-classes": "error",
+    "shadcn/require-static-classes": "error",
+    "shadcn/no-restyle": [
+      "error",
+      {
+        "allow": [
+          "layout"
+        ],
+        "contracts": [
+          {
+            "pattern": "^Button$",
+            "allow": [
+              "layout",
+              "rounded-l-none",
+              "rounded-r-none",
+              "ve-cta",
+              "ve-hide-sm",
+              "ve-hide-compact",
+              "lib-hide-sm"
+            ]
+          },
+          {
+            "pattern": "^Separator$",
+            "allow": [
+              "layout",
+              "ve-sep",
+              "lib-sep",
+              "ve-hide-sm"
+            ]
+          },
+          {
+            "pattern": "^Tabs$",
+            "allow": [
+              "layout",
+              "gap-0",
+              "ve-inspector-inner"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "jsPlugins": [
+    "@shadcn/lint"
+  ],
+  "overrides": [
+    {
+      "files": [
+        "src/components/ui/**"
+      ],
+      "rules": {
+        "shadcn/no-restyle": "off"
+      }
+    }
+  ]
 }

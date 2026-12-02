@@ -1,6 +1,5 @@
 import type { LibrarySpace } from "../../lib/files";
 import type {
-  AccentId,
   CaptureCapabilities,
   CaptureSource,
   HyprWindow,
@@ -25,10 +24,10 @@ export interface DashboardProps {
   webcamEnabled: boolean;
   autoZoom: boolean;
   theme: ThemeMode;
-  accent: AccentId;
+  checkingEngine: boolean;
   lastExportPath: string | null;
   onThemeChange: (t: ThemeMode) => void;
-  onAccentChange: (a: AccentId) => void;
+  onRetryEngine: () => void;
   onSourceChange: (s: CaptureSource) => void;
   onSelectWindow: (addr: string | null) => void;
   onToggleMic: () => void;

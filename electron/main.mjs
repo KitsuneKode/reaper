@@ -1,0 +1,162 @@
+import { app, BrowserWindow, ipcMain, shell } from "node:electron";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const DESKTOP_NAME = "io.github.kitsunekode.Reaper";
+const BRIDGE_PORT = Number(process.env.REAPER_BRIDGE_PORT || "1421");
+const BRIDGE_ORIGIN = `http://127.0.0.1:${BRIDGE_PORT}`;
+const RUNTIME_DIR = path.join(
+  process.env.XDG_RUNTIME_DIR || path.join(app.getPath("home"), ".local/share"),
+  "reaper",
+);
+const TOKEN_FILE = path.join(RUNTIME_DIR, "bridge.token");
+
+// Prefer native Wayland via Ozone with automatic fallback to XWayland
+app.commandLine.appendSwitch("ozone-platform-hint", "auto");
+app.commandLine.appendSwitch("enable-features", "UseOzonePlatform,WaylandWindowDecorations");
+if (typeof app.setDesktopName === "function") {
+  app.setDesktopName(`${DESKTOP_NAME}.desktop`);
+}
+
+function parseProjectArg(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--project" && argv[i + 1]) {
+      const id = argv[i + 1].trim();
+      if (/^[A-Za-z0-9_-]{1,96}$/.test(id)) return id;
+    }
+    if (argv[i]?.startsWith("--project=")) {
+      const id = argv[i].slice("--project=".length).trim();
+      if (/^[A-Za-z0-9_-]{1,96}$/.test(id)) return id;
+    }
+  }
+  return null;
+}
+
+async function fetchOneTimeAuthUrl(projectId) {
+  const token = fs.readFileSync(TOKEN_FILE, "utf8").trim();
+  const res = await fetch(`${BRIDGE_ORIGIN}/api/auth/code`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Reaper-Token": token,
+    },
+    body: "{}",
+  });
+  if (!res.ok) {
+    throw new Error(`bridge auth code failed (${res.status})`);
+  }
+  const data = await res.json();
+  if (!data?.code) {
+    throw new Error("bridge returned empty auth code");
+  }
+  const params = new URLSearchParams({ code: data.code });
+  if (projectId) params.set("project", projectId);
+  return `${BRIDGE_ORIGIN}/?${params.toString()}`;
+}
+
+async function notifyBridgeOpenProject(projectId) {
+  if (!projectId) return;
+  try {
+    const token = fs.readFileSync(TOKEN_FILE, "utf8").trim();
+    await fetch(`${BRIDGE_ORIGIN}/api/studio/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Reaper-Token": token,
+      },
+      body: JSON.stringify({ project_id: projectId }),
+    });
+  } catch {
+    // Non-fatal: the renderer can still navigate via URL
+  }
+}
+
+let mainWindow = null;
+
+async function createWindow(projectId) {
+  const win = new BrowserWindow({
+    width: 1380,
+    height: 880,
+    minWidth: 920,
+    minHeight: 620,
+    show: false,
+    title: "Reaper Studio",
+    backgroundColor: "#0e1014",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.mjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith("https://") || url.startsWith("http://") || url.startsWith("mailto:")) {
+      if (!url.startsWith(BRIDGE_ORIGIN)) {
+        void shell.openExternal(url);
+      }
+    }
+    return { action: "deny" };
+  });
+
+  win.once("ready-to-show", () => {
+    win.show();
+  });
+
+  win.on("closed", () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
+  const url = await fetchOneTimeAuthUrl(projectId);
+  await win.loadURL(url);
+  mainWindow = win;
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", (_event, argv) => {
+    const projectId = parseProjectArg(argv);
+    if (projectId) {
+      void notifyBridgeOpenProject(projectId);
+    }
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  ipcMain.handle("reaper:platform-info", () => ({
+    runtime: "electron",
+    desktopName: DESKTOP_NAME,
+    bridgeOrigin: BRIDGE_ORIGIN,
+  }));
+
+  ipcMain.handle("reaper:reveal-path", (_event, targetPath) => {
+    if (typeof targetPath !== "string" || !targetPath.startsWith("/")) return false;
+    execFile("xdg-open", [targetPath], () => {});
+    return true;
+  });
+
+  app.whenReady().then(async () => {
+    try {
+      await createWindow(parseProjectArg(process.argv));
+    } catch (err) {
+      console.error("reaper-studio-app: startup failed:", err);
+      app.quit();
+    }
+  });
+
+  // Strict 0 MB promise: exit completely when the last Studio window closes.
+  // Recordings, replay buffer, and exports live in the independent Rust bridge.
+  app.on("window-all-closed", () => {
+    app.quit();
+  });
+}

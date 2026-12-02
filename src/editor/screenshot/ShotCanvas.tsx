@@ -70,7 +70,7 @@ function TextEditor({
         placeholder="Label"
         aria-label="Label text"
         maxLength={240}
-        className="h-8 min-w-[160px] max-w-[min(420px,70vw)] rounded-[8px] border-0 px-2.5 text-[13px] font-semibold outline-none"
+        className="h-8 min-w-40 max-w-105 rounded-md border-0 px-2.5 text-sm font-semibold outline-none"
         style={{ background: color, color: inkOn(color), boxShadow: "var(--shadow-pop)" }}
       />
     </div>
@@ -117,7 +117,7 @@ export function ShotCanvas({
   return (
     <div
       ref={stageRef}
-      className="card stage relative flex h-[236px] shrink-0 items-center justify-center overflow-hidden sm:h-[312px] lg:h-auto lg:min-w-0 lg:flex-1"
+      className="card stage relative flex h-59 shrink-0 items-center justify-center overflow-hidden sm:h-78 lg:h-auto lg:min-w-0 lg:flex-1"
     >
       <div className="relative" style={{ width: box.w, height: box.h }}>
         <canvas ref={canvasRef} className="block h-full w-full" />

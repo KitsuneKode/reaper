@@ -1,5 +1,7 @@
 import { Wand2 } from "lucide-react";
-import { SliderField, Spinner, SwitchRow } from "../../../components/ui";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { SliderField, SwitchRow } from "../../../components/fields";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 const percent = (v: number) => `${Math.round(v * 100)}%`;
@@ -75,15 +77,19 @@ function StudioMixGroup({ tasks }: InspectorContext) {
       <p className="insp-note">
         Render a mastered preview with the chain above. Export uses the same mix.
       </p>
-      <button
-        type="button"
-        className="btn btn-secondary pressable w-full"
+      <Button
+        variant="secondary"
+        className="w-full"
         disabled={tasks.mixing}
         onClick={() => void tasks.masterMix()}
       >
-        {tasks.mixing ? <Spinner /> : <Wand2 className="jiggle-icon" strokeWidth={1.75} />}
+        {tasks.mixing ? (
+          <Spinner data-icon="inline-start" />
+        ) : (
+          <Wand2 data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />
+        )}
         {tasks.mixing ? "Mastering…" : "Master studio mix"}
-      </button>
+      </Button>
     </InspectorGroup>
   );
 }

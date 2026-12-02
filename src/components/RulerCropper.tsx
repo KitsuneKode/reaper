@@ -1,5 +1,7 @@
 import { RotateCcw } from "lucide-react";
 import { useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Hint } from "./hint";
 
 export interface CropValue {
   zoom: number;
@@ -121,19 +123,20 @@ export function RulerCropper({
   return (
     <div className="ruler-cropper" role="group" aria-label={label}>
       <div className="row" style={{ minHeight: 20 }}>
-        <span className="text-[12px] ink-2">{label}</span>
+        <span className="text-xs ink-2">{label}</span>
         <div className="flex items-center gap-1.5">
-          <span className="mono row-value w-[40px] text-right">{zoom.toFixed(2)}×</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon btn-sm pressable"
-            aria-label={`Reset ${label.toLowerCase()}`}
-            title="Reset framing"
-            disabled={disabled || isDefault}
-            onClick={() => onChange({ zoom: 1, x: 0, y: 0 })}
-          >
-            <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
-          </button>
+          <span className="mono row-value w-10 text-right">{zoom.toFixed(2)}×</span>
+          <Hint label="Reset framing">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={`Reset ${label.toLowerCase()}`}
+              disabled={disabled || isDefault}
+              onClick={() => onChange({ zoom: 1, x: 0, y: 0 })}
+            >
+              <RotateCcw strokeWidth={1.75} />
+            </Button>
+          </Hint>
         </div>
       </div>
 

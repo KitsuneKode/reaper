@@ -1,17 +1,22 @@
-import { Moon, Sun, X } from "lucide-react";
-import { m } from "motion/react";
-import { type ReactNode, useEffect, useRef } from "react";
+import { Moon, Sun } from "lucide-react";
+import type { ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { Separator } from "@/components/ui/separator";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { folderRevealTarget } from "../../lib/files";
-import { ACCENTS } from "../../lib/presets";
 import type { ThemeMode } from "../../lib/types";
-import { Segmented } from "../ui";
+import { type ChoiceOption, SegmentedControl } from "../fields";
 import { FolderHint } from "./LibraryParts";
 import { capabilityRows, engineSummary } from "./model";
 import type { DashboardProps, Space } from "./types";
 
-type SettingsSheetProps = DashboardProps & { onClose: () => void };
+type SettingsSheetProps = DashboardProps & {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+};
 
-const THEME_OPTIONS: { value: ThemeMode; label: ReactNode }[] = [
+const THEME_OPTIONS: ChoiceOption<ThemeMode>[] = [
   {
     value: "dark",
     label: (
@@ -33,34 +38,19 @@ const THEME_OPTIONS: { value: ThemeMode; label: ReactNode }[] = [
 ];
 
 const SHORTCUTS: [string, string[]][] = [
+  ["Command palette", ["Ctrl", "K"]],
   ["Search", ["/"]],
   ["Play / pause", ["Space"]],
   ["Play at 2×", ["Hold Space"]],
-  ["Skip 5 seconds", ["←", "→"]],
+  ["Step one frame", ["←", "→"]],
+  ["Skip one second", ["Shift", "←"]],
+  ["Shuttle back / pause / forward", ["J", "K", "L"]],
+  ["Zoom the timeline", ["Ctrl", "Scroll"]],
   ["Add zoom", ["Z"]],
   ["Cut at playhead", ["S"]],
   ["Set in / out", ["I", "O"]],
   ["Undo", ["Ctrl", "Z"]],
 ];
-
-const FOCUSABLE =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-function trapTab(e: KeyboardEvent, panel: HTMLElement | null) {
-  if (e.key !== "Tab" || !panel) return;
-  const items = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)];
-  const first = items[0];
-  const last = items.at(-1);
-  if (!first || !last) return;
-  const active = document.activeElement;
-  if (e.shiftKey && (active === first || active === panel)) {
-    e.preventDefault();
-    last.focus();
-  } else if (!e.shiftKey && active === last) {
-    e.preventDefault();
-    first.focus();
-  }
-}
 
 function SheetSection({
   title,
@@ -82,36 +72,23 @@ function SheetSection({
   );
 }
 
-function AppearanceSection({ theme, accent, onThemeChange, onAccentChange }: DashboardProps) {
+function AppearanceSection({ theme, onThemeChange }: DashboardProps) {
   return (
     <SheetSection title="Appearance">
       <div className="row">
         <span>Theme</span>
-        <Segmented label="Theme" value={theme} onChange={onThemeChange} options={THEME_OPTIONS} />
-      </div>
-      <div className="row">
-        <span>Accent</span>
-        <div className="flex items-center gap-2.5" role="radiogroup" aria-label="Accent">
-          {ACCENTS.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              role="radio"
-              aria-checked={accent === a.id}
-              aria-label={a.label}
-              title={a.label}
-              className="dot-swatch"
-              style={{ background: a.swatch }}
-              onClick={() => onAccentChange(a.id)}
-            />
-          ))}
-        </div>
+        <SegmentedControl
+          label="Theme"
+          value={theme}
+          onChange={onThemeChange}
+          options={THEME_OPTIONS}
+        />
       </div>
     </SheetSection>
   );
 }
 
-function EngineSection({ capabilities }: DashboardProps) {
+function EngineSection({ capabilities, checkingEngine, onRetryEngine }: DashboardProps) {
   return (
     <SheetSection
       title="Engine"
@@ -127,9 +104,12 @@ function EngineSection({ capabilities }: DashboardProps) {
           </div>
         ))
       ) : (
-        <p className="sheet-note">
-          Start it with <code className="mono">reaper bridge</code>, then reopen this window.
-        </p>
+        <div className="row">
+          <span className="sheet-note">The engine isn’t running yet. It starts with Reaper.</span>
+          <Button variant="secondary" size="sm" disabled={checkingEngine} onClick={onRetryEngine}>
+            {checkingEngine ? "Checking…" : "Try again"}
+          </Button>
+        </div>
       )}
     </SheetSection>
   );
@@ -163,63 +143,18 @@ function FoldersSection({ capabilities, projects, lastExportPath, onToast }: Das
 }
 
 export function SettingsSheet(props: SettingsSheetProps) {
-  const { onClose, onOpenSampleVideo, onOpenSampleScreenshot } = props;
-  const panelRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef(onClose);
-
-  useEffect(() => {
-    closeRef.current = onClose;
-  }, [onClose]);
-
-  useEffect(() => {
-    const prev = document.activeElement as HTMLElement | null;
-    panelRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeRef.current();
-      else trapTab(e, panelRef.current);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      prev?.focus?.();
-    };
-  }, []);
-
+  const { open, onOpenChange, onOpenSampleVideo, onOpenSampleScreenshot } = props;
+  const openSample = (fn: () => void) => () => {
+    onOpenChange(false);
+    fn();
+  };
   return (
-    <>
-      <m.div
-        className="sheet-scrim"
-        role="presentation"
-        aria-hidden="true"
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        transition={{ duration: 0.18 }}
-        onClick={onClose}
-      />
-      <m.div
-        ref={panelRef}
-        className="sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Settings"
-        tabIndex={-1}
-        initial={{ x: 24, opacity: 0 }}
-        animate={{ x: 0, opacity: 1 }}
-        exit={{ x: 24, opacity: 0, transition: { duration: 0.16 } }}
-        transition={{ type: "spring", stiffness: 480, damping: 42 }}
-      >
-        <div className="sheet-head">
-          <span className="sheet-title">Settings</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon pressable"
-            aria-label="Close settings"
-            onClick={onClose}
-          >
-            <X strokeWidth={1.75} />
-          </button>
-        </div>
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right">
+        <SheetHeader>
+          <SheetTitle>Settings</SheetTitle>
+        </SheetHeader>
+        <Separator />
         <div className="sheet-body scroll-y">
           <AppearanceSection {...props} />
           <EngineSection {...props} />
@@ -228,20 +163,12 @@ export function SettingsSheet(props: SettingsSheetProps) {
             <div className="row">
               <span>Try the editors</span>
               <span className="flex gap-1.5">
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm pressable"
-                  onClick={onOpenSampleVideo}
-                >
+                <Button variant="secondary" size="sm" onClick={openSample(onOpenSampleVideo)}>
                   Recording
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm pressable"
-                  onClick={onOpenSampleScreenshot}
-                >
+                </Button>
+                <Button variant="secondary" size="sm" onClick={openSample(onOpenSampleScreenshot)}>
                   Screenshot
-                </button>
+                </Button>
               </span>
             </div>
           </SheetSection>
@@ -249,19 +176,17 @@ export function SettingsSheet(props: SettingsSheetProps) {
             {SHORTCUTS.map(([label, keys]) => (
               <div key={label} className="row">
                 <span>{label}</span>
-                <span className="flex gap-1">
+                <KbdGroup>
                   {keys.map((k) => (
-                    <kbd key={k} className="kbd">
-                      {k}
-                    </kbd>
+                    <Kbd key={k}>{k}</Kbd>
                   ))}
-                </span>
+                </KbdGroup>
               </div>
             ))}
           </SheetSection>
           <p className="sheet-foot mono tnum">Reaper {__APP_VERSION__}</p>
         </div>
-      </m.div>
-    </>
+      </SheetContent>
+    </Sheet>
   );
 }

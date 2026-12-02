@@ -9,13 +9,13 @@ import {
 import { chapterTitleAt, formatTimecode } from "../../lib/spring";
 import { drawVideoComposite, outputGeometry } from "../composite";
 import { HOVER_W } from "./constants";
-import { clampTimelineZoom } from "./timeline";
+import { clampTimelineZoom, wheelZoomAnchor } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
 
 export function useTrackLayout(player: VideoPlayer) {
   const { trackWidthRef, tlScrollRef, tlZoomRef, playheadRef, projectRef, syncUi } = player;
   const tracksRef = useRef<HTMLDivElement>(null);
-  const recenterRef = useRef(false);
+  const anchorRef = useRef<{ frac: number; offset: number } | "playhead" | null>(null);
   const [trackWidth, setTrackWidth] = useState(800);
   const [tlZoom, setTlZoom] = useState(1);
 
@@ -28,10 +28,15 @@ export function useTrackLayout(player: VideoPlayer) {
       trackWidthRef.current = w;
       setTrackWidth(w);
       const sc = tlScrollRef.current;
-      if (recenterRef.current && sc) {
-        recenterRef.current = false;
-        const x = (playheadRef.current / Math.max(1, projectRef.current.duration_ms)) * w;
-        sc.scrollLeft = Math.max(0, x - sc.clientWidth / 2);
+      const anchor = anchorRef.current;
+      if (anchor && sc) {
+        anchorRef.current = null;
+        if (anchor === "playhead") {
+          const x = (playheadRef.current / Math.max(1, projectRef.current.duration_ms)) * w;
+          sc.scrollLeft = Math.max(0, x - sc.clientWidth / 2);
+        } else {
+          sc.scrollLeft = Math.max(0, anchor.frac * w - anchor.offset);
+        }
       }
       syncUi(playheadRef.current);
     };
@@ -41,16 +46,44 @@ export function useTrackLayout(player: VideoPlayer) {
     return () => ro.disconnect();
   }, [syncUi, trackWidthRef, tlScrollRef, playheadRef, projectRef]);
 
-  const setTimelineZoom = useCallback(
-    (z: number) => {
+  const applyZoom = useCallback(
+    (z: number, anchor: { frac: number; offset: number } | "playhead") => {
       const next = clampTimelineZoom(z);
       if (next === tlZoomRef.current) return;
       tlZoomRef.current = next;
-      recenterRef.current = true;
+      anchorRef.current = anchor;
       setTlZoom(next);
     },
     [tlZoomRef],
   );
+
+  const setTimelineZoom = useCallback((z: number) => applyZoom(z, "playhead"), [applyZoom]);
+
+  useEffect(() => {
+    const sc = tlScrollRef.current;
+    if (!sc) return;
+    let acc = 0;
+    const onWheel = (e: WheelEvent) => {
+      const content = tracksRef.current;
+      if (!content) return;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        acc += e.deltaY;
+        if (Math.abs(acc) < 24) return;
+        const dir = acc < 0 ? 1 : -1;
+        acc = 0;
+        const r = content.getBoundingClientRect();
+        const anchor = wheelZoomAnchor(e.clientX, r, sc.getBoundingClientRect().left);
+        applyZoom(tlZoomRef.current * (dir > 0 ? 1.25 : 0.8), anchor);
+        return;
+      }
+      if (tlZoomRef.current <= 1 || e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      e.preventDefault();
+      sc.scrollLeft += e.deltaY;
+    };
+    sc.addEventListener("wheel", onWheel, { passive: false });
+    return () => sc.removeEventListener("wheel", onWheel);
+  }, [applyZoom, tlScrollRef, tlZoomRef]);
 
   const msAtClientX = useCallback(
     (clientX: number) => {

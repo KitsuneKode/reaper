@@ -135,7 +135,7 @@ describe("trim summaries", () => {
 
   test("timeline zoom snaps to quarters within bounds", () => {
     expect(clampTimelineZoom(0)).toBe(1);
-    expect(clampTimelineZoom(9)).toBe(4);
+    expect(clampTimelineZoom(9)).toBe(8);
     expect(clampTimelineZoom(2.1)).toBe(2);
     expect(clampTimelineZoom(2.2)).toBe(2.25);
     expect(timelineZoomLabel(2)).toBe("2×");
@@ -144,7 +144,16 @@ describe("trim summaries", () => {
 });
 
 describe("aim viewport", () => {
-  const geo = { outW: 1000, outH: 600, pad: 100, frameW: 800, frameH: 400 };
+  const geo = {
+    outW: 1000,
+    outH: 600,
+    pad: 100,
+    frameX: 100,
+    frameY: 100,
+    frameW: 800,
+    frameH: 400,
+    barH: 0,
+  };
 
   test("viewport stays inside the frame at the corners", () => {
     const style = aimViewportStyle(

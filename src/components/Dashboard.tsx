@@ -1,7 +1,7 @@
-import { AnimatePresence } from "motion/react";
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTyping } from "../lib/dom";
 import { readRawPref, writeRawPref } from "../lib/prefs";
+import { isSearchShortcut } from "../lib/shortcuts";
 import { matchesQuery } from "../lib/shotActions";
 import type { ScreenshotProject, VideoProject } from "../lib/types";
 import { LibraryContent } from "./dashboard/LibraryContent";
@@ -18,9 +18,7 @@ function useSearchShortcut(searchRef: RefObject<HTMLInputElement | null>, enable
   useEffect(() => {
     if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
-      const k = e.key.toLowerCase();
-      const combo = k === "k" && (e.ctrlKey || e.metaKey);
-      if (!combo && (e.key !== "/" || isTyping(e.target))) return;
+      if (!isSearchShortcut(e, isTyping(e.target))) return;
       e.preventDefault();
       searchRef.current?.focus();
       searchRef.current?.select();
@@ -48,7 +46,6 @@ export function Dashboard(props: DashboardProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const lists = useLibraryLists(props.projects, query);
-  const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const clearQuery = useCallback(() => setQuery(""), []);
 
   useEffect(() => writeRawPref(SPACE_KEY, space), [space]);
@@ -64,7 +61,6 @@ export function Dashboard(props: DashboardProps) {
         query={query}
         onQueryChange={setQuery}
         searchRef={searchRef}
-        settingsOpen={settingsOpen}
         onOpenSettings={() => setSettingsOpen(true)}
       />
       <LibraryContent
@@ -76,9 +72,7 @@ export function Dashboard(props: DashboardProps) {
         shots={lists.shots}
         totals={lists.totals}
       />
-      <AnimatePresence>
-        {settingsOpen && <SettingsSheet {...props} onClose={closeSettings} />}
-      </AnimatePresence>
+      <SettingsSheet {...props} open={settingsOpen} onOpenChange={setSettingsOpen} />
     </div>
   );
 }

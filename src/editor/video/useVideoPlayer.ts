@@ -9,7 +9,9 @@ import {
 } from "../../lib/spring";
 import type { VideoProject } from "../../lib/types";
 import { drawVideoComposite } from "../composite";
+import { SHUTTLE_MAX } from "./constants";
 import { shouldForgetPlayhead } from "./projectEdits";
+import { frameStepTarget, nextShuttle, reverseTarget } from "./timeline";
 
 export type HoldSource = "space" | "pointer";
 
@@ -25,6 +27,13 @@ const IDLE_HOLD: HoldState = { active: false, wasPlaying: false, source: null };
 const OSD_MS = 900;
 const SPINNER_DELAY_MS = 300;
 const HOLD_RATE = 2;
+
+interface ShuttleState {
+  dir: -1 | 0 | 1;
+  rate: number;
+}
+
+const IDLE_SHUTTLE: ShuttleState = { dir: 0, rate: 1 };
 
 function eachMonitor(videos: MonitorVideos, fn: (v: HTMLVideoElement) => void) {
   for (const v of Object.values(videos)) if (v) fn(v);
@@ -51,14 +60,45 @@ function nextFrameMs(
   from: number,
   dt: number,
   rate: number,
+  presentedMs?: number,
 ) {
   if (vid && !p.demo_mode && vid.readyState >= 2) {
-    const at = vid.currentTime * 1000;
+    const at = presentedMs ?? vid.currentTime * 1000;
     const skipped = skipCutAt(at, p.trim.cuts);
     if (skipped !== at) vid.currentTime = skipped / 1000;
     return skipped;
   }
   return skipCutAt(from + Math.min(64, dt) * rate, p.trim.cuts);
+}
+
+type FrameTick = (now: number, presentedMs?: number) => void;
+
+export function canFollowVideoClock(
+  vid: HTMLVideoElement | null,
+  demo: boolean | undefined,
+): vid is HTMLVideoElement {
+  return Boolean(
+    vid &&
+    !demo &&
+    typeof vid.requestVideoFrameCallback === "function" &&
+    vid.readyState >= 2 &&
+    !vid.paused &&
+    !vid.seeking &&
+    !vid.ended,
+  );
+}
+
+function scheduleFrame(
+  vid: HTMLVideoElement | null,
+  demo: boolean | undefined,
+  tick: FrameTick,
+): () => void {
+  if (canFollowVideoClock(vid, demo)) {
+    const id = vid.requestVideoFrameCallback((now, meta) => tick(now, meta.mediaTime * 1000));
+    return () => vid.cancelVideoFrameCallback(id);
+  }
+  const id = requestAnimationFrame((now) => tick(now));
+  return () => cancelAnimationFrame(id);
 }
 
 interface PlayerOptions {
@@ -95,6 +135,8 @@ export function useVideoPlayer({
   const tlZoomRef = useRef(1);
   const chapterRef = useRef<string | null>(null);
   const scrubRef = useRef<{ id: number; wasPlaying: boolean } | null>(null);
+  const shuttleRef = useRef<ShuttleState>(IDLE_SHUTTLE);
+  const reverseRafRef = useRef(0);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -127,7 +169,7 @@ export function useVideoPlayer({
 
   const followPlayhead = useCallback((x: number) => {
     const sc = tlScrollRef.current;
-    if (!sc || tlZoomRef.current <= 1 || !playingRef.current || scrubRef.current) return;
+    if (!sc || tlZoomRef.current <= 1 || scrubRef.current) return;
     const left = sc.scrollLeft;
     if (x < left || x > left + sc.clientWidth - 48) sc.scrollLeft = Math.max(0, x - 48);
   }, []);
@@ -189,31 +231,116 @@ export function useVideoPlayer({
     }
   }, [storageKey]);
 
+  const stopReverse = useCallback(() => {
+    cancelAnimationFrame(reverseRafRef.current);
+    reverseRafRef.current = 0;
+  }, []);
+
+  const playbackRate = useCallback((speed = projectRef.current.trim.speed) => {
+    const base = holdRef.current.active ? HOLD_RATE : speed;
+    const s = shuttleRef.current;
+    return s.dir > 0 ? base * s.rate : base;
+  }, []);
+
   const togglePlay = useCallback(() => {
+    stopReverse();
+    shuttleRef.current = IDLE_SHUTTLE;
     const { trim } = projectRef.current;
     if (!playingRef.current && playheadRef.current >= trim.end_ms - 30) seekTo(trim.start_ms);
     setPlayingBoth(!playingRef.current);
-  }, [seekTo, setPlayingBoth]);
+  }, [seekTo, setPlayingBoth, stopReverse]);
 
-  const applyMediaRate = useCallback((speed = projectRef.current.trim.speed) => {
-    const rate = holdRef.current.active ? HOLD_RATE : speed;
-    const vid = videoRef.current;
-    if (vid) {
-      vid.playbackRate = rate;
-      vid.volume = volumeRef.current;
-      vid.muted = mutedRef.current || mixActiveRef.current;
-    }
-    eachMonitor(monitorVideosRef.current, (mv) => {
-      mv.playbackRate = rate;
-      mv.muted = true;
-    });
-    const mix = mixAudioRef.current;
-    if (mix) {
-      mix.playbackRate = rate / Math.max(0.25, speed);
-      mix.volume = volumeRef.current;
-      mix.muted = mutedRef.current || !mixActiveRef.current;
-    }
-  }, []);
+  const applyMediaRate = useCallback(
+    (speed = projectRef.current.trim.speed) => {
+      const rate = playbackRate(speed);
+      const vid = videoRef.current;
+      if (vid) {
+        vid.playbackRate = rate;
+        vid.volume = volumeRef.current;
+        vid.muted = mutedRef.current || mixActiveRef.current;
+      }
+      eachMonitor(monitorVideosRef.current, (mv) => {
+        mv.playbackRate = rate;
+        mv.muted = true;
+      });
+      const mix = mixAudioRef.current;
+      if (mix) {
+        mix.playbackRate = rate / Math.max(0.25, speed);
+        mix.volume = volumeRef.current;
+        mix.muted = mutedRef.current || !mixActiveRef.current;
+      }
+    },
+    [playbackRate],
+  );
+
+  const stepFrames = useCallback(
+    (frames: number) => {
+      stopReverse();
+      shuttleRef.current = IDLE_SHUTTLE;
+      if (playingRef.current) setPlayingBoth(false);
+      const p = projectRef.current;
+      return seekTo(frameStepTarget(playheadRef.current, frames, p.fps));
+    },
+    [seekTo, setPlayingBoth, stopReverse],
+  );
+
+  const runReverse = useCallback(() => {
+    if (reverseRafRef.current) return;
+    let last = performance.now();
+    const step = (now: number) => {
+      const s = shuttleRef.current;
+      const { trim } = projectRef.current;
+      if (s.dir >= 0 || scrubRef.current) {
+        reverseRafRef.current = 0;
+        if (s.dir < 0) shuttleRef.current = IDLE_SHUTTLE;
+        return;
+      }
+      const dt = Math.min(64, now - last);
+      last = now;
+      const wanted = reverseTarget(playheadRef.current - dt * s.rate * trim.speed, trim.cuts);
+      const landed = seekTo(Math.max(trim.start_ms, wanted));
+      if (landed <= trim.start_ms) {
+        shuttleRef.current = IDLE_SHUTTLE;
+        reverseRafRef.current = 0;
+        return;
+      }
+      reverseRafRef.current = requestAnimationFrame(step);
+    };
+    reverseRafRef.current = requestAnimationFrame(step);
+  }, [seekTo]);
+
+  const shuttle = useCallback(
+    (dir: -1 | 0 | 1): ShuttleState => {
+      if (dir === 0) {
+        stopReverse();
+        shuttleRef.current = IDLE_SHUTTLE;
+        applyMediaRate();
+        setPlayingBoth(false);
+        return IDLE_SHUTTLE;
+      }
+      const wasForward = shuttleRef.current.dir > 0 && playingRef.current;
+      const next = nextShuttle(
+        wasForward || shuttleRef.current.dir < 0 ? shuttleRef.current : IDLE_SHUTTLE,
+        dir,
+        SHUTTLE_MAX,
+      );
+      shuttleRef.current = next;
+      if (dir > 0) {
+        stopReverse();
+        const { trim } = projectRef.current;
+        if (!playingRef.current && playheadRef.current >= trim.end_ms - 30) seekTo(trim.start_ms);
+        applyMediaRate();
+        if (!playingRef.current) setPlayingBoth(true);
+        return next;
+      }
+      if (playingRef.current) setPlayingBoth(false);
+      runReverse();
+      return next;
+    },
+    [applyMediaRate, runReverse, seekTo, setPlayingBoth, stopReverse],
+  );
+
+  const isMoving = useCallback(() => playingRef.current || shuttleRef.current.dir < 0, []);
 
   const beginHold = useCallback(
     (source: HoldSource) => {
@@ -294,6 +421,7 @@ export function useVideoPlayer({
       renderAt(endMs);
       syncUi(endMs);
       holdRef.current = IDLE_HOLD;
+      shuttleRef.current = IDLE_SHUTTLE;
       setHoldFast(false);
       setPlayingBoth(false);
     },
@@ -349,12 +477,20 @@ export function useVideoPlayer({
       renderAt(playheadRef.current);
       return;
     }
-    let raf = 0;
+    const vid = videoRef.current;
+    let cancel: (() => void) | null = null;
     let last = performance.now();
-    const tick = (now: number) => {
+    const tick: FrameTick = (now, presentedMs) => {
       const p = projectRef.current;
-      const rate = holdRef.current.active ? HOLD_RATE : p.trim.speed;
-      const next = nextFrameMs(p, videoRef.current, playheadRef.current, now - last, rate);
+      const rate = playbackRate(p.trim.speed);
+      const next = nextFrameMs(
+        p,
+        videoRef.current,
+        playheadRef.current,
+        now - last,
+        rate,
+        presentedMs,
+      );
       last = now;
       if (next >= p.trim.end_ms) {
         stopAtEnd(p.trim.end_ms);
@@ -367,11 +503,28 @@ export function useVideoPlayer({
       });
       renderAt(next);
       syncUi(next);
-      raf = requestAnimationFrame(tick);
+      schedule();
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [playing, renderAt, syncUi, syncMixAudio, stopAtEnd]);
+    function schedule() {
+      cancel = scheduleFrame(videoRef.current, projectRef.current.demo_mode, tick);
+    }
+    const wake = () => {
+      cancel?.();
+      schedule();
+    };
+    schedule();
+    vid?.addEventListener("pause", wake);
+    vid?.addEventListener("ended", wake);
+    vid?.addEventListener("seeking", wake);
+    return () => {
+      cancel?.();
+      vid?.removeEventListener("pause", wake);
+      vid?.removeEventListener("ended", wake);
+      vid?.removeEventListener("seeking", wake);
+    };
+  }, [playing, renderAt, syncUi, syncMixAudio, stopAtEnd, playbackRate]);
+
+  useEffect(() => stopReverse, [stopReverse]);
 
   const speed = project.trim.speed;
   useEffect(() => {
@@ -428,6 +581,9 @@ export function useVideoPlayer({
     setPlayingBoth,
     seekTo,
     togglePlay,
+    stepFrames,
+    shuttle,
+    isMoving,
     applyMediaRate,
     beginHold,
     endHold,

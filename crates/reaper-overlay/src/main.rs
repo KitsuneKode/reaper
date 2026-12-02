@@ -588,6 +588,8 @@ fn watch_theme(ui: &Rc<Ui>) {
     }
     let pending = Rc::new(Cell::new(false));
     let watched = [
+        gio::File::for_path(glass::reaper_appearance_file())
+            .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE),
         gio::File::for_path(glass::kuwai_look_dir())
             .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE),
         gio::File::for_path(glass::kuwai_theme_file())
@@ -3215,7 +3217,7 @@ fn main() {
     let initial = action;
 
     let app = Application::builder()
-        .application_id("dev.kuwai.reaper.overlay")
+        .application_id("io.github.kitsunekode.Reaper.Overlay")
         .build();
     app.connect_activate(move |app| {
         if app.windows().is_empty() {

@@ -116,6 +116,43 @@ export function clampTimelineZoom(z: number): number {
   return Math.max(TL_ZOOM_MIN, Math.min(TL_ZOOM_MAX, Math.round(z * 4) / 4));
 }
 
+export function steppedTimelineZoom(z: number, dir: 1 | -1, factor = 1.5): number {
+  return clampTimelineZoom(dir > 0 ? z * factor : z / factor);
+}
+
+export function frameMs(fps: number): number {
+  return 1000 / Math.max(1, Number.isFinite(fps) ? fps : 60);
+}
+
+export function frameStepTarget(ms: number, frames: number, fps: number): number {
+  const f = frameMs(fps);
+  return (Math.round(ms / f) + frames) * f;
+}
+
+export function reverseTarget(ms: number, cuts: [number, number][]): number {
+  for (const [start, end] of cuts) {
+    if (ms >= start && ms < end) return Math.max(0, start - 1);
+  }
+  return ms;
+}
+
+export function nextShuttle(
+  cur: { dir: -1 | 0 | 1; rate: number },
+  dir: -1 | 1,
+  max: number,
+): { dir: -1 | 1; rate: number } {
+  return { dir, rate: cur.dir === dir ? Math.min(max, cur.rate * 2) : 1 };
+}
+
+export function wheelZoomAnchor(
+  clientX: number,
+  content: { left: number; width: number },
+  viewportLeft: number,
+): { frac: number; offset: number } {
+  const frac = Math.max(0, Math.min(1, (clientX - content.left) / Math.max(1, content.width)));
+  return { frac, offset: clientX - viewportLeft };
+}
+
 export function timelineZoomLabel(z: number): string {
   return `${z.toFixed(z % 1 === 0 ? 0 : 2)}×`;
 }
@@ -131,8 +168,8 @@ export function aimViewportStyle(zoom: ZoomKeyframe, geo: OutputGeometry) {
   const cx = Math.max(vw / 2, Math.min(geo.frameW - vw / 2, zoom.target_x * geo.frameW));
   const cy = Math.max(vh / 2, Math.min(geo.frameH - vh / 2, zoom.target_y * geo.frameH));
   return {
-    left: `${((geo.pad + cx - vw / 2) / geo.outW) * 100}%`,
-    top: `${((geo.pad + cy - vh / 2) / geo.outH) * 100}%`,
+    left: `${((geo.frameX + cx - vw / 2) / geo.outW) * 100}%`,
+    top: `${((geo.frameY + cy - vh / 2) / geo.outH) * 100}%`,
     width: `${(vw / geo.outW) * 100}%`,
     height: `${(vh / geo.outH) * 100}%`,
   };

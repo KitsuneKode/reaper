@@ -1,6 +1,6 @@
 import { Crosshair } from "lucide-react";
 import { useEffect } from "react";
-import { Spinner } from "../../components/ui";
+import { Spinner } from "@/components/ui/spinner";
 import { useFitBox } from "../../hooks/useFitBox";
 import type { ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
@@ -67,7 +67,7 @@ export function VideoStage({ player, edits, geo, aimZoom }: VideoStageProps) {
       )}
       {player.showSpinner && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">
-          <Spinner className="!h-6 !w-6" />
+          <Spinner className="size-6" />
         </div>
       )}
     </div>

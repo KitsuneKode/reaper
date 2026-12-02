@@ -27,7 +27,16 @@ const trim = (over: Partial<VideoTrimRange> = {}): VideoTrimRange => ({
   ...over,
 });
 
-const geo = { outW: 1000, outH: 600, pad: 100, frameW: 800, frameH: 400 };
+const geo = {
+  outW: 1000,
+  outH: 600,
+  pad: 100,
+  frameX: 100,
+  frameY: 100,
+  frameW: 800,
+  frameH: 400,
+  barH: 0,
+};
 
 describe("video patches", () => {
   test("changing the edit drops a stale mastered mix", () => {

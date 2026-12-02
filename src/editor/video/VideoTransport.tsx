@@ -1,5 +1,17 @@
-import { Maximize2, Pause, PictureInPicture2, Play, Volume1, Volume2, VolumeX } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Maximize2,
+  Pause,
+  PictureInPicture2,
+  Play,
+  Volume1,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import type { CSSProperties } from "react";
+import { Button } from "@/components/ui/button";
+import { Hint } from "../../components/hint";
 import { formatTimecode } from "../../lib/spring";
 import type { VideoProject } from "../../lib/types";
 import { nextSpeed } from "./timeline";
@@ -24,6 +36,25 @@ function VolumeSlider({ player, className }: { player: VideoPlayer; className: s
       onChange={(e) => player.setVolumeBoth(Number(e.target.value))}
       style={{ "--fill": `${level * 100}%` } as CSSProperties}
     />
+  );
+}
+
+function FrameStep({ player, dir }: { player: VideoPlayer; dir: 1 | -1 }) {
+  const label = dir > 0 ? "Next frame" : "Previous frame";
+  return (
+    <Hint label={label} keys={[dir > 0 ? "→" : "←"]}>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label={label}
+        onClick={() => {
+          player.stepFrames(dir);
+          player.flashOsd(`${dir > 0 ? "+" : "−"}1 frame`);
+        }}
+      >
+        {dir > 0 ? <ChevronRight strokeWidth={2} /> : <ChevronLeft strokeWidth={2} />}
+      </Button>
+    </Hint>
   );
 }
 
@@ -55,58 +86,67 @@ export function VideoTransport({
         <span ref={player.chapterElRef} className="ve-transport-chapter" />
       </div>
       <div className="ve-transport-c">
-        <button
-          type="button"
-          className="ve-play pressable"
-          aria-label={playing ? "Pause" : "Play"}
-          title={playing ? "Pause (Space)" : "Play (Space)"}
-          onClick={player.togglePlay}
-        >
-          {playing ? (
-            <Pause strokeWidth={2} fill="currentColor" />
-          ) : (
-            <Play strokeWidth={2} fill="currentColor" />
-          )}
-        </button>
+        <FrameStep player={player} dir={-1} />
+        <Hint label={playing ? "Pause" : "Play"} keys={["Space"]}>
+          <button
+            type="button"
+            className="ve-play pressable"
+            aria-label={playing ? "Pause" : "Play"}
+            onClick={player.togglePlay}
+          >
+            {playing ? (
+              <Pause strokeWidth={2} fill="currentColor" />
+            ) : (
+              <Play strokeWidth={2} fill="currentColor" />
+            )}
+          </button>
+        </Hint>
+        <FrameStep player={player} dir={1} />
       </div>
       <div className="ve-transport-ctrls">
-        <button
-          type="button"
-          className={`ve-chip is-button mono tnum pressable ${holdFast ? "is-hot" : ""}`}
-          title="Playback speed · hold Space for 2×"
-          aria-label={`Playback speed ${speed}×, switch to ${upcoming}×`}
-          onClick={() => onSpeedChange(upcoming)}
-        >
-          {holdFast ? "2×" : `${speed}×`}
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon btn-sm pressable"
-          aria-label={muted ? "Unmute" : "Mute"}
-          title="Mute (M)"
-          onClick={player.toggleMute}
-        >
-          <VolumeGlyph muted={muted} volume={player.volume} />
-        </button>
+        <Hint label="Playback speed · hold Space for 2×">
+          <button
+            type="button"
+            className="ve-chip is-button mono tnum pressable"
+            data-hot={holdFast ? "true" : undefined}
+            aria-label={`Playback speed ${speed}×, switch to ${upcoming}×`}
+            onClick={() => onSpeedChange(upcoming)}
+          >
+            {holdFast ? "2×" : `${speed}×`}
+          </button>
+        </Hint>
+        <Hint label={muted ? "Unmute" : "Mute"} keys={["M"]}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={muted ? "Unmute" : "Mute"}
+            onClick={player.toggleMute}
+          >
+            <VolumeGlyph muted={muted} volume={player.volume} />
+          </Button>
+        </Hint>
         <VolumeSlider player={player} className="range ve-volume" />
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon btn-sm pressable ve-hide-sm"
-          aria-label="Picture in picture"
-          title="Picture in picture (Shift+I)"
-          onClick={() => void player.togglePip()}
-        >
-          <PictureInPicture2 strokeWidth={1.75} />
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon btn-sm pressable"
-          aria-label="Fullscreen"
-          title="Fullscreen (F)"
-          onClick={player.toggleFullscreen}
-        >
-          <Maximize2 strokeWidth={1.75} />
-        </button>
+        <Hint label="Picture in picture" keys={["Shift", "I"]}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="ve-hide-sm"
+            aria-label="Picture in picture"
+            onClick={() => void player.togglePip()}
+          >
+            <PictureInPicture2 strokeWidth={1.75} />
+          </Button>
+        </Hint>
+        <Hint label="Fullscreen" keys={["F"]}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Fullscreen"
+            onClick={player.toggleFullscreen}
+          >
+            <Maximize2 strokeWidth={1.75} />
+          </Button>
+        </Hint>
       </div>
     </div>
   );

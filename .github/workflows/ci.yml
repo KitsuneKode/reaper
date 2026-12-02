@@ -22,8 +22,21 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install system tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg shellcheck
+      - name: Install Linux & GTK4/Vulkan system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            shellcheck \
+            pkg-config \
+            libgtk-4-dev \
+            libgtk4-layer-shell-dev \
+            libcairo2-dev \
+            libpango1.0-dev \
+            libgdk-pixbuf-2.0-dev \
+            libwayland-dev \
+            mesa-vulkan-drivers \
+            vulkan-tools
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -33,17 +46,26 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Rust tests
+      - name: Rust tests (software Vulkan lane)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: cargo test --workspace
 
-      - name: Frontend checks & build
+      - name: Frontend lint, tokens, React Doctor, tests & build
         run: |
+          bun run tokens:check
           bunx tsc --noEmit
-          bunx biome lint src tests
+          bunx oxfmt --check src tests
+          bunx oxlint --deny-warnings src tests
           bun test
           bun run build
+          bunx react-doctor . --no-dead-code
 
-      - name: Shell & Python checks
+      - name: Shell script lint & ephemeral bridge contract
         run: |
-          shellcheck -x bin/reaper bin/reaper-gate
-          python3 -m py_compile bin/reaper-pill
+          shellcheck -x bin/reaper bin/reaper-gate bin/reaper-rehearse \
+            adapters/omarchy/theme-hook.sh \
+            packaging/flatpak/reaper-studio-flatpak.sh \
+            packaging/appimage/build-appimage.sh
+          cargo build -p reaper-bridge
+          ./bin/reaper-rehearse

@@ -1,17 +1,19 @@
 import { AppWindow, Mic, Monitor, Sparkles, SquareDashed, Video } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import type { CaptureSource } from "../../lib/types";
-import { Segmented, Switch } from "../ui";
+import { type ChoiceOption, SegmentedControl } from "../fields";
 import type { DashboardProps } from "./types";
 
-const REPLAY_OPTIONS = [
+const REPLAY_OPTIONS: ChoiceOption<number>[] = [
   { value: 30, label: "30s" },
   { value: 60, label: "1m" },
   { value: 120, label: "2m" },
   { value: 180, label: "3m" },
 ];
 
-const SOURCE_OPTIONS: { value: CaptureSource; label: ReactNode }[] = [
+const SOURCE_OPTIONS: ChoiceOption<CaptureSource>[] = [
   {
     value: "screen",
     label: (
@@ -58,7 +60,7 @@ function MenuSwitch({
         {icon}
         {label}
       </span>
-      <Switch checked={checked} onChange={onChange} label={label} />
+      <Switch checked={checked} onCheckedChange={onChange} aria-label={label} />
     </div>
   );
 }
@@ -100,37 +102,33 @@ function ReplayControls({
       <div className="menu-row">
         <span className="menu-live">Buffering</span>
         <span className="flex gap-1.5">
-          <button type="button" className="btn btn-ghost btn-sm pressable" onClick={onStopReplay}>
+          <Button variant="ghost" size="sm" onClick={onStopReplay}>
             Stop
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm pressable"
-            onClick={onSaveReplay}
-          >
+          </Button>
+          <Button variant="secondary" size="sm" onClick={onSaveReplay}>
             Save clip
-          </button>
+          </Button>
         </span>
       </div>
     );
   }
   return (
     <div className="menu-row">
-      <Segmented
+      <SegmentedControl
         label="Buffer length"
-        size="sm"
+        size="xs"
         value={seconds}
         options={REPLAY_OPTIONS}
         onChange={setSeconds}
       />
-      <button
-        type="button"
-        className="btn btn-secondary btn-sm pressable"
+      <Button
+        variant="secondary"
+        size="sm"
         disabled={busy || status.recording}
         onClick={() => onStartReplay(seconds)}
       >
         Start
-      </button>
+      </Button>
     </div>
   );
 }
@@ -140,7 +138,7 @@ export function CaptureMenu(props: DashboardProps) {
     <>
       <div className="menu-group">
         <span className="menu-label">Source</span>
-        <Segmented<CaptureSource>
+        <SegmentedControl<CaptureSource>
           label="Capture source"
           full
           value={props.source}

@@ -1,6 +1,6 @@
 import type { ReactElement } from "react";
-import { Segmented } from "../../components/ui";
-import { INSPECTOR_TABS, type InspectorTab } from "./constants";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { INSPECTOR_TABS, type InspectorTab, isInspectorTab } from "./constants";
 import { AudioTab } from "./inspector/AudioTab";
 import { CameraTab } from "./inspector/CameraTab";
 import { CanvasTab } from "./inspector/CanvasTab";
@@ -22,23 +22,35 @@ interface VideoInspectorProps {
 }
 
 export function VideoInspector({ visible, tab, onTabChange, context }: VideoInspectorProps) {
-  const Panel = PANELS[tab];
   return (
     <aside className="ve-inspector" id="ve-inspector" aria-label="Inspector" inert={!visible}>
-      <div className="ve-inspector-inner">
+      <Tabs
+        className="ve-inspector-inner gap-0"
+        value={tab}
+        onValueChange={(next) => {
+          if (isInspectorTab(next)) onTabChange(next);
+        }}
+      >
         <div className="ve-insp-tabs">
-          <Segmented<InspectorTab>
-            label="Inspector"
-            full
-            value={tab}
-            onChange={onTabChange}
-            options={INSPECTOR_TABS}
-          />
+          <TabsList aria-label="Inspector" className="w-full">
+            {INSPECTOR_TABS.map((t) => (
+              <TabsTrigger key={t.value} value={t.value}>
+                {t.label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
         </div>
-        <div className="ve-insp-scroll scroll-y">
-          <Panel {...context} />
-        </div>
-      </div>
+        {INSPECTOR_TABS.map((t) => {
+          const Panel = PANELS[t.value];
+          return (
+            <TabsContent key={t.value} value={t.value} className="flex min-h-0 flex-col">
+              <div className="ve-insp-scroll scroll-y">
+                <Panel {...context} />
+              </div>
+            </TabsContent>
+          );
+        })}
+      </Tabs>
     </aside>
   );
 }

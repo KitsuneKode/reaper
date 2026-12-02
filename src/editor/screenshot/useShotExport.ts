@@ -1,17 +1,11 @@
 import { type RefObject, useCallback, useRef, useState } from "react";
-import { useFlash } from "../../hooks/useFlash";
+import type { EditorNote } from "../../hooks/useEditorNote";
 import { exportPng, ocrImageRemote } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { fileName, isAbsolutePath } from "../../lib/files";
 import { safeFileName } from "../../lib/shotActions";
 import type { ScreenshotProject } from "../../lib/types";
 import { renderShotComposite } from "../annotations";
-
-export interface ShotBanner {
-  text: string;
-  error?: boolean;
-  revealPath?: string | null;
-}
 
 export type ShotTask = "copy" | "save" | "ocr";
 
@@ -20,18 +14,13 @@ interface ExportDeps {
   img: HTMLImageElement | null;
   onChange: (next: ScreenshotProject) => void;
   onBack: () => void;
+  notify: (note: EditorNote) => void;
 }
 
-function bannerMs(b: ShotBanner): number {
-  if (b.error) return 5000;
-  return b.revealPath ? 7000 : 3000;
-}
-
-export function useShotExport({ projectRef, img, onChange, onBack }: ExportDeps) {
+export function useShotExport({ projectRef, img, onChange, onBack, notify }: ExportDeps) {
   const [busy, setBusy] = useState<ShotTask | null>(null);
   const busyRef = useRef(false);
-  const { value: banner, show } = useFlash<ShotBanner>();
-  const flash = useCallback((b: ShotBanner) => show(b, bannerMs(b)), [show]);
+  const flash = notify;
 
   const exportImage = useCallback(
     async (copy: boolean, closeAfter = false) => {
@@ -90,7 +79,7 @@ export function useShotExport({ projectRef, img, onChange, onBack }: ExportDeps)
     }
   }, [flash, onChange, projectRef]);
 
-  return { busy, banner, flash, exportImage, recognizeText };
+  return { busy, flash, exportImage, recognizeText };
 }
 
 export type ShotExport = ReturnType<typeof useShotExport>;

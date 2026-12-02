@@ -1,0 +1,15 @@
+{
+  "name": "reaper-studio-app",
+  "version": "0.0.4-alpha.1",
+  "private": true,
+  "description": "On-demand Ozone-Wayland Electron shell for Reaper Studio (0 MB during recording)",
+  "main": "main.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}

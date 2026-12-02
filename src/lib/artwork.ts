@@ -1,5 +1,5 @@
-const SANS = `"Inter", "Geist", ui-sans-serif, system-ui, sans-serif`;
-const MONO = `"Geist Mono", "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace`;
+const SANS = `"Geist Variable", "Geist", "Inter", ui-sans-serif, system-ui, sans-serif`;
+const MONO = `"Geist Mono Variable", "Geist Mono", "JetBrains Mono", ui-monospace, monospace`;
 
 type Ctx = CanvasRenderingContext2D;
 

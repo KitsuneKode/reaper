@@ -102,6 +102,8 @@ pub struct RecordStartOptions {
     pub camera_device: Option<String>,
     #[serde(default)]
     pub follow_monitor: bool,
+    #[serde(default)]
+    pub use_portal: bool,
 }
 
 fn default_fps() -> u32 {
@@ -111,7 +113,7 @@ fn default_audio() -> String {
     "system".into()
 }
 fn default_preset() -> String {
-    "sharp".into()
+    "share".into()
 }
 fn default_true() -> bool {
     true
@@ -140,6 +142,8 @@ pub struct RecordingStatus {
     pub recording: bool,
     pub paused: bool,
     pub replay_active: bool,
+    #[serde(default)]
+    pub phase: String,
     pub elapsed_ms: u64,
     pub active_project_id: Option<String>,
     pub source: Option<CaptureSource>,
@@ -303,6 +307,7 @@ type CatalogCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct RecorderController {
     starting: AtomicBool,
+    stopping: AtomicBool,
     active: Mutex<Option<ActiveRecording>>,
     replay: Mutex<Option<ActiveReplay>>,
     on_catalog_change: Mutex<Option<CatalogCallback>>,
@@ -927,6 +932,7 @@ impl RecorderController {
     pub fn new() -> Self {
         Self {
             starting: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             active: Mutex::new(None),
             replay: Mutex::new(None),
             on_catalog_change: Mutex::new(None),
@@ -1003,11 +1009,20 @@ impl RecorderController {
             }
         }
         let replay_active = rguard.is_some();
+        let starting_now = self.starting.load(Ordering::SeqCst);
+        let stopping_now = self.stopping.load(Ordering::SeqCst);
         let status = match guard.as_ref() {
             Some(rec) => RecordingStatus {
                 recording: true,
                 paused: rec.paused_at.is_some(),
                 replay_active,
+                phase: if stopping_now {
+                    "stopping".into()
+                } else if rec.paused_at.is_some() {
+                    "paused".into()
+                } else {
+                    "recording".into()
+                },
                 elapsed_ms: rec.current_elapsed_ms(),
                 active_project_id: Some(rec.project_id.clone()),
                 source: Some(rec.source),
@@ -1018,11 +1033,18 @@ impl RecorderController {
                 recording: false,
                 paused: false,
                 replay_active,
+                phase: if stopping_now {
+                    "stopping".into()
+                } else if starting_now {
+                    "starting".into()
+                } else {
+                    "idle".into()
+                },
                 elapsed_ms: 0,
                 active_project_id: None,
                 source: None,
                 fps: 60,
-                preset: "sharp".into(),
+                preset: "share".into(),
             },
         };
         drop(rguard);
@@ -1178,40 +1200,51 @@ impl RecorderController {
             .map(|m| (m.width.max(2) as u32, m.height.max(2) as u32))
             .unwrap_or((1920, 1080));
 
-        let window_arg = match opts.source {
-            CaptureSource::Screen => selected_mon
-                .as_ref()
-                .map(|m| m.name.clone())
-                .ok_or_else(|| "no Hyprland monitor found".to_string())?,
-            CaptureSource::Window => {
-                let win =
-                    if let Some(addr) = opts.window_address.as_deref().filter(|s| !s.is_empty()) {
+        let mut region_rect = logical_bounds;
+        let window_arg = if opts.use_portal {
+            "portal".to_string()
+        } else {
+            match opts.source {
+                CaptureSource::Screen => selected_mon
+                    .as_ref()
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "portal".to_string()),
+                CaptureSource::Window => {
+                    let win = if let Some(addr) =
+                        opts.window_address.as_deref().filter(|s| !s.is_empty())
+                    {
                         find_window_by_address(addr)
                             .ok_or_else(|| "selected window is no longer available".to_string())?
                     } else {
                         active_window()
                             .ok_or_else(|| "no target window found for capture".to_string())?
                     };
-                logical_bounds = win.rect();
-                capture_dims = (
-                    logical_bounds.width.max(2) as u32,
-                    logical_bounds.height.max(2) as u32,
-                );
-                "region".into()
-            }
-            CaptureSource::Region => {
-                let out = Command::new("slurp")
-                    .output()
-                    .map_err(|e| format!("slurp failed: {e}"))?;
-                if !out.status.success() {
-                    return Err("selection cancelled".into());
+                    logical_bounds = win.rect();
+                    region_rect = scale_logical_rect_for_monitor(&logical_bounds, &mons);
+                    capture_dims = (
+                        region_rect.width.max(2) as u32,
+                        region_rect.height.max(2) as u32,
+                    );
+                    "region".into()
                 }
-                let geom = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let r = parse_slurp_rect(&geom)
-                    .ok_or_else(|| "invalid selection geometry".to_string())?;
-                logical_bounds = r;
-                capture_dims = (r.width.max(2) as u32, r.height.max(2) as u32);
-                "region".into()
+                CaptureSource::Region => {
+                    let out = Command::new("slurp")
+                        .output()
+                        .map_err(|e| format!("slurp failed: {e}"))?;
+                    if !out.status.success() {
+                        return Err("selection cancelled".into());
+                    }
+                    let geom = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let r = parse_slurp_rect(&geom)
+                        .ok_or_else(|| "invalid selection geometry".to_string())?;
+                    logical_bounds = r;
+                    region_rect = scale_logical_rect_for_monitor(&logical_bounds, &mons);
+                    capture_dims = (
+                        region_rect.width.max(2) as u32,
+                        region_rect.height.max(2) as u32,
+                    );
+                    "region".into()
+                }
             }
         };
 
@@ -1220,7 +1253,7 @@ impl RecorderController {
             &window_arg,
             &opts,
             &video_path,
-            logical_bounds,
+            region_rect,
             Some(&ipc_socket),
         );
 
@@ -1532,15 +1565,29 @@ impl RecorderController {
     }
 
     pub fn stop_recording(&self) -> Result<VideoProject, String> {
+        if self.stopping.swap(true, Ordering::SeqCst) {
+            return Err("recording is already stopping".into());
+        }
+        struct StopGuard<'a>(&'a AtomicBool);
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _stop_guard = StopGuard(&self.stopping);
+
         let mut rec = lock_unpoison(&self.active)
             .take()
             .ok_or_else(|| "no active recording".to_string())?;
         rec.stop_telemetry.store(true, Ordering::Relaxed);
         let elapsed_ms = rec.current_elapsed_ms();
 
-        // Stop native V4L2 webcam if running
+        // Stop native V4L2 webcam if running (resume first if paused via SIGSTOP)
         if let Some(mut wc) = rec.webcam_child.take() {
             let pid = wc.id();
+            let _ = Command::new("kill")
+                .args(["-CONT", &pid.to_string()])
+                .status();
             let _ = Command::new("kill")
                 .args(["-INT", &pid.to_string()])
                 .status();
@@ -1852,6 +1899,12 @@ impl RecorderController {
                 Duration::from_secs(2),
             );
         }
+        if let Some(ref wc) = rec.webcam_child {
+            let sig = if next_paused { "-STOP" } else { "-CONT" };
+            let _ = Command::new("kill")
+                .args([sig, &wc.id().to_string()])
+                .status();
+        }
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
             rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed);
@@ -2017,12 +2070,40 @@ pub fn resolve_audio_tracks(
         "system" => out.push((sys, "system".into())),
         "mic" => out.push((mic, "mic".into())),
         "both" => {
+            out.push((format!("{sys}|{mic}"), "mix".into()));
             out.push((sys, "system".into()));
             out.push((mic, "mic".into()));
         }
         _ => {}
     }
     out
+}
+
+pub fn scale_logical_rect_for_monitor(rect: &Rect, monitors: &[HyprMonitor]) -> Rect {
+    let cx = rect.x + rect.width / 2;
+    let cy = rect.y + rect.height / 2;
+    let mon = monitors.iter().find(|m| {
+        let lr = m.logical_rect();
+        cx >= lr.x && cx < lr.x + lr.width && cy >= lr.y && cy < lr.y + lr.height
+    });
+    let Some(m) = mon else {
+        return *rect;
+    };
+    let s = if m.scale > 0.0 { m.scale } else { 1.0 };
+    if (s - 1.0).abs() < 0.001 {
+        return *rect;
+    }
+    let lr = m.logical_rect();
+    let rel_x = ((rect.x - lr.x) as f64 * s).round() as i32;
+    let rel_y = ((rect.y - lr.y) as f64 * s).round() as i32;
+    let pw = ((rect.width as f64 * s).round() as i32).max(2) & !1;
+    let ph = ((rect.height as f64 * s).round() as i32).max(2) & !1;
+    Rect {
+        x: m.x + rel_x,
+        y: m.y + rel_y,
+        width: pw.max(2),
+        height: ph.max(2),
+    }
 }
 
 pub fn build_gsr_args(
@@ -2041,17 +2122,19 @@ pub fn build_gsr_args_with_ipc(
     rect: Rect,
     ipc_socket: Option<&Path>,
 ) -> (Vec<String>, Vec<String>) {
+    let clamped_fps = opts.fps.clamp(24, 120);
+    let keyint = clamped_fps.to_string();
     let (codec, pixfmt, quality) = match opts.preset.as_str() {
-        "share" => ("h264", "yuv420", "very_high"),
+        "sharp" => ("hevc", "yuv444", "very_high"),
         "showcase" => ("av1", "yuv420", "very_high"),
         "hdr" => ("hevc_hdr", "yuv420", "very_high"),
-        _ => ("hevc", "yuv444", "very_high"),
+        _ => ("h264", "yuv420", "very_high"),
     };
     let mut args = vec![
         "-w".into(),
         window_arg.into(),
         "-f".into(),
-        opts.fps.clamp(24, 120).to_string(),
+        clamped_fps.to_string(),
         "-k".into(),
         codec.into(),
         "-pixfmt".into(),
@@ -2063,7 +2146,7 @@ pub fn build_gsr_args_with_ipc(
         "-fm".into(),
         "cfr".into(),
         "-keyint".into(),
-        "1".into(),
+        keyint,
         "-c".into(),
         "mp4".into(),
         "-ffmpeg-opts".into(),
@@ -2132,54 +2215,72 @@ fn probe_video_metadata(path: &Path) -> Option<(u32, u32, u64)> {
     Some((w.max(2), h.max(2), (dur_s * 1000.0).round() as u64))
 }
 
+fn patch_project_derivatives(
+    project_id: &str,
+    proxy: Option<&PathBuf>,
+    peaks: Option<&PathBuf>,
+    poster: Option<&PathBuf>,
+    on_change: &Option<CatalogCallback>,
+) {
+    if proxy.is_none() && peaks.is_none() && poster.is_none() {
+        return;
+    }
+    let pdir = projects_dir();
+    for _ in 0..4 {
+        let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, project_id)
+        else {
+            return;
+        };
+        let expected = Some(vp.revision);
+        if let Some(p) = proxy {
+            let ps = p.to_string_lossy().into_owned();
+            vp.proxy_path = Some(ps.clone());
+            for tr in &mut vp.monitor_tracks {
+                if tr.video_path == vp.video_path {
+                    tr.proxy_path = Some(ps.clone());
+                }
+            }
+        }
+        if let Some(p) = peaks {
+            vp.peaks_path = Some(p.to_string_lossy().into_owned());
+        }
+        if let Some(p) = poster {
+            vp.poster_path = Some(p.to_string_lossy().into_owned());
+        }
+        match save_project_cas(&pdir, &ReaperProject::Video(vp), expected) {
+            Ok(_) => {
+                if let Some(cb) = on_change {
+                    cb();
+                }
+                return;
+            }
+            Err(crate::project::SaveError::Conflict { .. }) => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 fn spawn_post_capture_jobs(
     project_id: String,
     video_path: PathBuf,
     on_change: Option<CatalogCallback>,
 ) {
     thread::spawn(move || {
-        let proxy = generate_preview_proxy(&video_path, &project_id);
-        let peaks = generate_audio_peaks(&video_path, &project_id, 600);
+        // Publish fast poster first so Library cards render immediately
         let poster = generate_poster_frame(&video_path, &project_id);
+        patch_project_derivatives(&project_id, None, None, poster.as_ref(), &on_change);
 
-        if proxy.is_none() && peaks.is_none() && poster.is_none() {
-            return;
-        }
-        let pdir = projects_dir();
-        for _ in 0..4 {
-            let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, &project_id)
-            else {
-                return;
-            };
-            let expected = Some(vp.revision);
-            if let Some(ref p) = proxy {
-                let ps = p.to_string_lossy().into_owned();
-                vp.proxy_path = Some(ps.clone());
-                for tr in &mut vp.monitor_tracks {
-                    if tr.video_path == vp.video_path {
-                        tr.proxy_path = Some(ps.clone());
-                    }
-                }
-            }
-            if let Some(ref p) = peaks {
-                vp.peaks_path = Some(p.to_string_lossy().into_owned());
-            }
-            if let Some(ref p) = poster {
-                vp.poster_path = Some(p.to_string_lossy().into_owned());
-            }
-            match save_project_cas(&pdir, &ReaperProject::Video(vp), expected) {
-                Ok(_) => {
-                    if let Some(ref cb) = on_change {
-                        cb();
-                    }
-                    return;
-                }
-                Err(crate::project::SaveError::Conflict { .. }) => {
-                    thread::sleep(Duration::from_millis(80));
-                }
-                Err(_) => return,
-            }
-        }
+        let peaks = generate_audio_peaks(&video_path, &project_id, 600);
+        let proxy = generate_preview_proxy(&video_path, &project_id);
+        patch_project_derivatives(
+            &project_id,
+            proxy.as_ref(),
+            peaks.as_ref(),
+            None,
+            &on_change,
+        );
     });
 }
 
@@ -2278,6 +2379,48 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
         .is_ok_and(|s| s.success());
     if nvenc_ok && proxy_path.exists() {
         return Some(proxy_path);
+    }
+    let vaapi_dev = std::fs::read_dir("/dev/dri").ok().and_then(|rd| {
+        rd.flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("renderD"))
+            })
+            .map(|e| e.path())
+    });
+    if let Some(dev) = vaapi_dev {
+        let vaapi_ok = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-vaapi_device"])
+            .arg(&dev)
+            .args(["-i"])
+            .arg(video_path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-vf",
+                "scale=-2:min(ih\\,1080),format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-qp",
+                "23",
+                "-g",
+                "30",
+                "-movflags",
+                "+faststart",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+            ])
+            .arg(&proxy_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if vaapi_ok && proxy_path.exists() {
+            return Some(proxy_path);
+        }
     }
     let sw_ok = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
@@ -2390,6 +2533,7 @@ mod tests {
             app_audio: Some("firefox".into()),
             camera_device: None,
             follow_monitor: false,
+            use_portal: false,
         };
         let (args, tracks) = build_gsr_args_with_ipc(
             "region",
@@ -2402,13 +2546,49 @@ mod tests {
         assert!(args.contains(&"yuv444".to_string()));
         assert!(args.contains(&"limited".to_string()));
         assert!(args.contains(&"cfr".to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "-keyint" && w[1] == "60"));
         assert!(args.contains(&"movflags=+hybrid_fragmented+frag_keyframe".to_string()));
         assert!(args.contains(&"-write-first-frame-ts".to_string()));
         assert!(args.contains(&"/tmp/gsr.sock".to_string()));
+        assert!(args.contains(&"app:firefox|default_input".to_string()));
         assert!(args.contains(&"app:firefox".to_string()));
         assert!(args.contains(&"default_input".to_string()));
-        assert_eq!(args.iter().filter(|a| *a == "-a").count(), 2);
-        assert_eq!(tracks, vec!["system".to_string(), "mic".to_string()]);
+        assert_eq!(args.iter().filter(|a| *a == "-a").count(), 3);
+        assert_eq!(
+            tracks,
+            vec!["mix".to_string(), "system".to_string(), "mic".to_string()]
+        );
+    }
+
+    #[test]
+    fn scale_logical_rect_converts_fractional_monitor_coordinates() {
+        let mon = HyprMonitor {
+            name: "eDP-1".into(),
+            x: 0,
+            y: 0,
+            width: 2880,
+            height: 1800,
+            scale: 1.5,
+            refresh_rate: 60.0,
+            transform: 0,
+            focused: true,
+        };
+        let logical = Rect {
+            x: 100,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+        let phys = scale_logical_rect_for_monitor(&logical, &[mon]);
+        assert_eq!(
+            phys,
+            Rect {
+                x: 150,
+                y: 300,
+                width: 1200,
+                height: 900
+            }
+        );
     }
 
     #[test]
@@ -2550,6 +2730,7 @@ mod tests {
             app_audio: None,
             camera_device: None,
             follow_monitor: false,
+            use_portal: false,
         };
         assert!(validate_and_select_audio(&mut opts, &inv).is_err());
         opts.system_audio_device = Some("alsa_output.live".into());

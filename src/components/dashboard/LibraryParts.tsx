@@ -1,8 +1,21 @@
-import { FolderOpen } from "lucide-react";
+import { FolderOpen, PlugZap } from "lucide-react";
 import type { ReactNode } from "react";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { Spinner } from "@/components/ui/spinner";
 import { useRevealInFiles } from "../../hooks/useRevealInFiles";
 import { type FolderTarget, LIBRARY_FOLDERS } from "../../lib/files";
+import { cn } from "../../lib/utils";
 import { BrandMark } from "../Brand";
+import { Hint } from "../hint";
 import type { Space, ToastFn } from "./types";
 
 export function IconAction({
@@ -19,16 +32,17 @@ export function IconAction({
   disabled?: boolean;
 }) {
   return (
-    <button
-      type="button"
-      className={`card-action pressable ${danger ? "is-danger" : ""}`}
-      aria-label={label}
-      title={label}
-      disabled={disabled}
-      onClick={onClick}
-    >
-      {children}
-    </button>
+    <Hint label={label}>
+      <button
+        type="button"
+        className={cn("card-action pressable", danger && "is-danger")}
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+      >
+        {children}
+      </button>
+    </Hint>
   );
 }
 
@@ -41,7 +55,7 @@ export function RevealAction({ path, onToast }: { path: string; onToast: ToastFn
   );
 }
 
-export function Empty({
+export function LibraryEmpty({
   title,
   body,
   actions,
@@ -51,12 +65,41 @@ export function Empty({
   actions: ReactNode;
 }) {
   return (
-    <div className="lib-empty">
-      <BrandMark size={40} />
-      <p className="lib-empty-title">{title}</p>
-      <p className="lib-empty-body">{body}</p>
-      <div className="lib-empty-actions">{actions}</div>
-    </div>
+    <Empty className="min-h-96">
+      <EmptyHeader>
+        <EmptyMedia>
+          <BrandMark size={40} />
+        </EmptyMedia>
+        <EmptyTitle>{title}</EmptyTitle>
+        <EmptyDescription>{body}</EmptyDescription>
+      </EmptyHeader>
+      <EmptyContent className="flex-row justify-center">{actions}</EmptyContent>
+    </Empty>
+  );
+}
+
+export function EngineOfflineCard({
+  checking,
+  onRetry,
+}: {
+  checking: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <Alert role="status" className="mb-5">
+      <PlugZap strokeWidth={1.75} />
+      <AlertTitle>Reaper’s engine isn’t running yet</AlertTitle>
+      <AlertDescription>
+        Recording, exporting and your saved captures come back as soon as it starts. The samples
+        still work in the meantime.
+      </AlertDescription>
+      <AlertAction>
+        <Button variant="secondary" size="sm" disabled={checking} onClick={onRetry}>
+          {checking && <Spinner data-icon="inline-start" />}
+          {checking ? "Checking" : "Try again"}
+        </Button>
+      </AlertAction>
+    </Alert>
   );
 }
 
@@ -86,12 +129,12 @@ export function ReplayStrip({ onSave, onStop }: { onSave: () => void; onStop: ()
     <div className="replay-strip" role="status">
       <span className="replay-dot" aria-hidden="true" />
       <span className="flex-1">Replay buffer is recording the last few minutes.</span>
-      <button type="button" className="btn btn-ghost btn-sm pressable" onClick={onStop}>
+      <Button variant="ghost" size="sm" onClick={onStop}>
         Stop
-      </button>
-      <button type="button" className="btn btn-secondary btn-sm pressable" onClick={onSave}>
+      </Button>
+      <Button variant="secondary" size="sm" onClick={onSave}>
         Save clip
-      </button>
+      </Button>
     </div>
   );
 }
@@ -111,22 +154,23 @@ export function FolderHint({
   const { revealTarget, revealing } = useRevealInFiles((text) => onToast(text, { error: true }));
   if (!target) {
     return (
-      <span className={`${className} mono`} title={folder.title}>
-        {folder.path}
-      </span>
+      <Hint label={folder.title}>
+        <span className={cn(className, "mono")}>{folder.path}</span>
+      </Hint>
     );
   }
   return (
-    <button
-      type="button"
-      className={`${className} is-button mono pressable`}
-      title={`Reveal in Files · ${folder.title}`}
-      aria-label={`Reveal ${folder.path} in Files`}
-      disabled={revealing}
-      onClick={() => void revealTarget(target)}
-    >
-      <FolderOpen strokeWidth={1.75} aria-hidden="true" />
-      {folder.path}
-    </button>
+    <Hint label={`Reveal in Files · ${folder.title}`}>
+      <button
+        type="button"
+        className={cn(className, "is-button mono pressable")}
+        aria-label={`Reveal ${folder.path} in Files`}
+        disabled={revealing}
+        onClick={() => void revealTarget(target)}
+      >
+        <FolderOpen strokeWidth={1.75} aria-hidden="true" />
+        {folder.path}
+      </button>
+    </Hint>
   );
 }

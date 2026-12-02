@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Reaper Studio
-Comment=Screen recorder, instant screenshot & annotation studio for Hyprland/Wayland
+Comment=Screen recorder, instant screenshot & annotation studio for Wayland/Hyprland
 Exec=reaper-studio studio
-Icon=reaper
+Icon=io.github.kitsunekode.Reaper
 Terminal=false
 Categories=AudioVideo;Video;Recorder;Graphics;
-StartupWMClass=dev.kuwai.reaper
+StartupWMClass=io.github.kitsunekode.Reaper
 Keywords=screenshot;screen;record;video;annotate;ocr;

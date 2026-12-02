@@ -731,30 +731,31 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
     let out_path: PathBuf = dir.join(format!("{stem}.{ext}"));
     let tmp_path: PathBuf = dir.join(format!(".{stem}-{}.{ext}", Uuid::new_v4().simple()));
 
-    // Primary path: short-lived wgpu Vulkan GPU compositor + reaper-audio DSP worker
-    if opts.preset != ExportPreset::Gif {
-        if let Some(worker) = find_gpu_render_worker() {
-            let proj_tmp =
-                std::env::temp_dir().join(format!("reaper-job-{}.json", Uuid::new_v4().simple()));
-            if let Ok(json) = serde_json::to_string(project) {
-                if fs::write(&proj_tmp, json).is_ok() {
-                    let preset_name = match opts.preset {
-                        ExportPreset::Share => "share",
-                        ExportPreset::Showcase => "showcase",
-                        ExportPreset::Sharp => "sharp",
-                        ExportPreset::Gif => "gif",
-                    };
-                    let mut cmd = Command::new(&worker);
-                    cmd.arg(&proj_tmp)
-                        .arg(&tmp_path)
-                        .arg(preset_name)
-                        .arg(opts.fps.clamp(24, 120).to_string());
-                    if let Some(mh) = opts.max_height {
-                        cmd.arg(mh.to_string());
-                    }
-                    let gpu_ok = cmd.status().is_ok_and(|s| s.success());
-                    let _ = fs::remove_file(&proj_tmp);
-                    if gpu_ok && tmp_path.exists() {
+    // Primary path: short-lived encoder-agnostic wgpu compositor + reaper-audio DSP worker
+    // (covers Share/Sharp/Showcase AND GIF so cursors, clicks, and zooms are never dropped).
+    if let Some(worker) = find_gpu_render_worker() {
+        let proj_tmp =
+            std::env::temp_dir().join(format!("reaper-job-{}.json", Uuid::new_v4().simple()));
+        if let Ok(json) = serde_json::to_string(project) {
+            if fs::write(&proj_tmp, json).is_ok() {
+                let preset_name = match opts.preset {
+                    ExportPreset::Share => "share",
+                    ExportPreset::Showcase => "showcase",
+                    ExportPreset::Sharp => "sharp",
+                    ExportPreset::Gif => "gif",
+                };
+                let mut cmd = Command::new(&worker);
+                cmd.arg(&proj_tmp)
+                    .arg(&tmp_path)
+                    .arg(preset_name)
+                    .arg(opts.fps.clamp(24, 120).to_string());
+                if let Some(mh) = opts.max_height {
+                    cmd.arg(mh.to_string());
+                }
+                let out = cmd.output();
+                let _ = fs::remove_file(&proj_tmp);
+                match out {
+                    Ok(res) if res.status.success() && tmp_path.exists() => {
                         fs::rename(&tmp_path, &out_path).map_err(|e| {
                             let _ = fs::remove_file(&tmp_path);
                             format!("failed to publish GPU export: {e}")
@@ -766,7 +767,20 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
                             preset: opts.preset,
                         });
                     }
-                    let _ = fs::remove_file(&tmp_path);
+                    Ok(res) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        let stderr = String::from_utf8_lossy(&res.stderr);
+                        let tail = stderr
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("reaper-render exited with an error");
+                        return Err(format!("reaper-render failed: {tail}"));
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!("failed to launch reaper-render: {e}"));
+                    }
                 }
             }
         }

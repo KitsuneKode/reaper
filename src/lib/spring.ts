@@ -89,36 +89,78 @@ const IDLE_HOLD_MS = 2500;
 const IDLE_FADE_MS = 450;
 const IDLE_MOVE_EPS = 0.003;
 
-export function cursorClickScaleAndOpacity(
-  tMs: number,
-  samples: CursorSample[],
-): { clickScale: number; opacity: number } {
-  if (samples.length === 0) return { clickScale: 1, opacity: 1 };
-  let clickScale = 1;
-  for (const s of samples) {
-    if (!s.clicked) continue;
-    const dt = tMs - s.t_ms;
-    if (dt >= -CLICK_LEAD_MS && dt <= CLICK_TAIL_MS) {
-      const dip =
-        dt < 0
-          ? 1 - clamp01(1 + dt / CLICK_LEAD_MS) * CLICK_DIP
-          : 1 - CLICK_DIP + clamp01(dt / CLICK_TAIL_MS) * CLICK_DIP;
-      clickScale = Math.min(clickScale, dip);
-    }
+export function lowerBound(sorted: readonly number[], value: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((sorted[mid] ?? Infinity) < value) lo = mid + 1;
+    else hi = mid;
   }
-  let lastActiveMs = 0;
+  return lo;
+}
+
+export function upperBound(sorted: readonly number[], value: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((sorted[mid] ?? Infinity) <= value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+export interface CursorTrack {
+  clicksMs: number[];
+  activeMs: number[];
+}
+
+const cursorTracks = new WeakMap<readonly CursorSample[], CursorTrack>();
+
+export function cursorTrackOf(samples: readonly CursorSample[]): CursorTrack {
+  const cached = cursorTracks.get(samples);
+  if (cached) return cached;
+  const sorted = samples.toSorted((a, b) => a.t_ms - b.t_ms);
+  const clicksMs: number[] = [];
+  const activeMs: number[] = [];
   let prevX: number | null = null;
   let prevY: number | null = null;
-  for (const s of samples) {
-    if (s.t_ms > tMs) break;
+  for (const s of sorted) {
+    if (s.clicked) clicksMs.push(s.t_ms);
     const moved =
       prevX === null || prevY === null || Math.hypot(s.x - prevX, s.y - prevY) > IDLE_MOVE_EPS;
     if (moved || s.clicked) {
-      lastActiveMs = s.t_ms;
+      activeMs.push(s.t_ms);
       prevX = s.x;
       prevY = s.y;
     }
   }
+  const track = { clicksMs, activeMs };
+  cursorTracks.set(samples, track);
+  return track;
+}
+
+function clickDip(dt: number): number {
+  return dt < 0
+    ? 1 - clamp01(1 + dt / CLICK_LEAD_MS) * CLICK_DIP
+    : 1 - CLICK_DIP + clamp01(dt / CLICK_TAIL_MS) * CLICK_DIP;
+}
+
+export function cursorClickScaleAndOpacity(
+  tMs: number,
+  samples: readonly CursorSample[],
+): { clickScale: number; opacity: number } {
+  if (samples.length === 0) return { clickScale: 1, opacity: 1 };
+  const { clicksMs, activeMs } = cursorTrackOf(samples);
+  let clickScale = 1;
+  for (let i = lowerBound(clicksMs, tMs - CLICK_TAIL_MS); i < clicksMs.length; i++) {
+    const dt = tMs - (clicksMs[i] ?? 0);
+    if (dt < -CLICK_LEAD_MS) break;
+    if (dt <= CLICK_TAIL_MS) clickScale = Math.min(clickScale, clickDip(dt));
+  }
+  const seen = upperBound(activeMs, tMs);
+  const lastActiveMs = seen > 0 ? (activeMs[seen - 1] ?? 0) : 0;
   const idleMs = Math.max(0, tMs - lastActiveMs);
   const opacity = idleMs <= IDLE_HOLD_MS ? 1 : clamp01(1 - (idleMs - IDLE_HOLD_MS) / IDLE_FADE_MS);
   return { clickScale, opacity };
@@ -320,6 +362,34 @@ export function sampleCursorAt(
   return { x, y, ripple };
 }
 
+const KEYSTROKE_HOLD_MS = 1400;
+
+interface KeystrokeTrack {
+  sorted: KeystrokeEvent[];
+  times: number[];
+}
+
+const keystrokeTracks = new WeakMap<readonly KeystrokeEvent[], KeystrokeTrack>();
+
+function keystrokeTrackOf(keystrokes: readonly KeystrokeEvent[]): KeystrokeTrack {
+  const cached = keystrokeTracks.get(keystrokes);
+  if (cached) return cached;
+  const sorted = keystrokes.toSorted((a, b) => a.t_ms - b.t_ms);
+  const track = { sorted, times: sorted.map((k) => k.t_ms) };
+  keystrokeTracks.set(keystrokes, track);
+  return track;
+}
+
+export function keystrokeAt(
+  tMs: number,
+  keystrokes: readonly KeystrokeEvent[],
+): KeystrokeEvent | null {
+  if (keystrokes.length === 0) return null;
+  const { sorted, times } = keystrokeTrackOf(keystrokes);
+  const ks = sorted[upperBound(times, tMs) - 1];
+  return ks && tMs - ks.t_ms <= KEYSTROKE_HOLD_MS ? ks : null;
+}
+
 export function evaluateCamera(
   tMs: number,
   zooms: ZoomKeyframe[],
@@ -331,17 +401,13 @@ export function evaluateCamera(
   const c = sampleCursorAt(tMs, samples, smoothCursor);
   let activeKeystroke: string | null = null;
   let keystrokeAlpha = 0;
-  for (let i = keystrokes.length - 1; i >= 0; i--) {
-    const ks = keystrokes[i];
-    if (!ks) continue;
+  const ks = keystrokeAt(tMs, keystrokes);
+  if (ks) {
     const dt = tMs - ks.t_ms;
-    if (dt >= 0 && dt <= 1400) {
-      activeKeystroke = ks.label;
-      if (dt < 140) keystrokeAlpha = dt / 140;
-      else if (dt > 1160) keystrokeAlpha = Math.max(0, (1400 - dt) / 240);
-      else keystrokeAlpha = 1;
-      break;
-    }
+    activeKeystroke = ks.label;
+    if (dt < 140) keystrokeAlpha = dt / 140;
+    else if (dt > 1160) keystrokeAlpha = Math.max(0, (KEYSTROKE_HOLD_MS - dt) / 240);
+    else keystrokeAlpha = 1;
   }
   const { clickScale: cursorClickScale, opacity: cursorOpacity } = cursorClickScaleAndOpacity(
     tMs,

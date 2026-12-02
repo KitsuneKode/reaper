@@ -67,6 +67,7 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
   const [initialProject] = useState(readUrlProject);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<CaptureCapabilities>(OFFLINE_CAPABILITIES);
+  const [checkingEngine, setCheckingEngine] = useState(false);
   const projectsRef = useRef(projects);
   const urlReadyRef = useRef(!initialProject);
   const pendingDeleteRef = useRef<PendingDelete | null>(null);
@@ -153,6 +154,30 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
     syncUrlProject(activeId);
   }, [activeId, enabled]);
 
+  const retryEngine = useCallback(async () => {
+    setCheckingEngine(true);
+    try {
+      const next = await fetchCapabilities();
+      setCapabilities(next);
+      if (next.bridge_connected) await refreshCatalog(null);
+      else showToast("The engine is still starting. Give it a moment and try again.");
+    } catch {
+      showToast("The engine is still starting. Give it a moment and try again.");
+    } finally {
+      setCheckingEngine(false);
+    }
+  }, [refreshCatalog, showToast]);
+
+  const bridgeConnected = capabilities.bridge_connected;
+  useEffect(() => {
+    if (!enabled || bridgeConnected) return;
+    const onFocus = () => {
+      void fetchCapabilities().then(setCapabilities);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [enabled, bridgeConnected]);
+
   const activeProject = projects.find((p) => p.id === activeId) ?? null;
   const hasTelemetryPath = wantsTelemetry(activeProject);
   const hasTelemetry = activeProject?.kind === "video" && Boolean(activeProject.telemetry);
@@ -187,6 +212,8 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
     activeProject,
     setActiveId,
     capabilities,
+    checkingEngine,
+    retryEngine,
     queue,
     pendingDeleteRef,
   };

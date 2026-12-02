@@ -9,9 +9,7 @@ import { App } from "./App";
 
 try {
   const theme = window.localStorage.getItem("reaper:theme");
-  const accent = window.localStorage.getItem("reaper:accent");
   if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
-  if (accent) document.documentElement.dataset.accent = accent;
 } catch {
   document.documentElement.dataset.theme = "dark";
 }

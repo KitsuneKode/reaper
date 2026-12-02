@@ -101,8 +101,8 @@ export function resetTrim(trim: VideoTrimRange, durationMs: number): VideoTrimRa
 
 export function zoomFocusAt(ox: number, oy: number, geo: OutputGeometry) {
   return {
-    target_x: Math.max(0, Math.min(1, (ox - geo.pad) / geo.frameW)),
-    target_y: Math.max(0, Math.min(1, (oy - geo.pad) / geo.frameH)),
+    target_x: Math.max(0, Math.min(1, (ox - geo.frameX) / geo.frameW)),
+    target_y: Math.max(0, Math.min(1, (oy - geo.frameY) / geo.frameH)),
   };
 }
 

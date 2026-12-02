@@ -3,8 +3,8 @@ use reaper_core::ai_cut::{
 };
 use reaper_core::export::{export_video, ExportOptions, ExportPreset};
 use reaper_core::project::{
-    list_projects_full, load_project, media_dir, projects_dir, save_project, write_file_durable,
-    ReaperProject, VideoProject,
+    list_projects_full, load_project, media_dir, new_id, projects_dir, save_project_cas,
+    write_file_durable, ReaperProject, VideoProject,
 };
 use reaper_core::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
 use serde::{Deserialize, Serialize};
@@ -261,7 +261,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "string" },
-                    "patch": { "type": "object" }
+                    "patch": { "type": "object" },
+                    "expected_revision": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["project_id", "patch"]
             }
@@ -273,7 +274,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "string" },
-                    "apply": { "type": "boolean" }
+                    "apply": { "type": "boolean" },
+                    "expected_revision": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["project_id"]
             }
@@ -309,14 +311,15 @@ fn tool_definitions() -> Value {
                     "project_id": { "type": "string" },
                     "samples": { "type": "array" },
                     "keystrokes": { "type": "array" },
-                    "zoom_scale": { "type": "number" }
+                    "zoom_scale": { "type": "number" },
+                    "expected_revision": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["project_id", "samples"]
             }
         },
         {
             "name": "reaper_export_video",
-            "description": "Export a Reaper video project using the RTX 4050 GPU compositor and studio audio engine.",
+            "description": "Export a Reaper video project with the compositor and Studio audio mix.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -329,6 +332,29 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+fn load_video_for_edit(dir: &Path, id: &str, args: &Value) -> Result<VideoProject, String> {
+    let ReaperProject::Video(video) = load_project(dir, id).map_err(|e| e.to_string())? else {
+        return Err("project is not a video project".into());
+    };
+    if let Some(expected) = args.get("expected_revision") {
+        let expected = expected
+            .as_u64()
+            .ok_or("expected_revision must be a nonnegative integer")?;
+        if expected != video.revision {
+            return Err(format!(
+                "stale project revision (current revision: {})",
+                video.revision
+            ));
+        }
+    }
+    Ok(video)
+}
+
+fn save_video_edit(dir: &Path, video: VideoProject) -> Result<ReaperProject, String> {
+    let revision = video.revision;
+    save_project_cas(dir, &ReaperProject::Video(video), Some(revision)).map_err(|e| e.to_string())
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
@@ -351,25 +377,20 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "project_id required".to_string())?;
             let patch: AgentVideoPatch =
                 serde_json::from_value(args["patch"].clone()).map_err(|e| e.to_string())?;
-            let ReaperProject::Video(mut vp) =
-                load_project(&pdir, id).map_err(|e| e.to_string())?
-            else {
-                return Err("project is not a video project".into());
-            };
+            let mut vp = load_video_for_edit(&pdir, id, args)?;
             apply_agent_patch(&mut vp, patch);
-            save_project(&pdir, &ReaperProject::Video(vp.clone())).map_err(|e| e.to_string())?;
-            serde_json::to_value(vp).map_err(|e| e.to_string())
+            let saved = save_video_edit(&pdir, vp)?;
+            let ReaperProject::Video(video) = saved else {
+                return Err("saved project is not a video project".into());
+            };
+            serde_json::to_value(video).map_err(|e| e.to_string())
         }
         "reaper_analyze_silences" => {
             let id = args["project_id"]
                 .as_str()
                 .ok_or_else(|| "project_id required".to_string())?;
             let apply = args["apply"].as_bool().unwrap_or(false);
-            let ReaperProject::Video(mut vp) =
-                load_project(&pdir, id).map_err(|e| e.to_string())?
-            else {
-                return Err("project is not a video project".into());
-            };
+            let mut vp = load_video_for_edit(&pdir, id, args)?;
             let rep = analyze_video_project(
                 &vp,
                 &AnalyzeOptions {
@@ -384,7 +405,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 if vp.chapters.is_empty() {
                     vp.chapters = rep.chapters.clone();
                 }
-                save_project(&pdir, &ReaperProject::Video(vp)).map_err(|e| e.to_string())?;
+                save_video_edit(&pdir, vp)?;
             }
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
@@ -436,11 +457,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 Vec::new()
             };
             let zoom_scale = args["zoom_scale"].as_f64().unwrap_or(2.0);
-            let ReaperProject::Video(mut vp) =
-                load_project(&pdir, id).map_err(|e| e.to_string())?
-            else {
-                return Err("project is not a video project".into());
-            };
+            let mut vp = load_video_for_edit(&pdir, id, args)?;
             for s in &mut samples {
                 s.x = s.x.clamp(0.0, 1.0);
                 s.y = s.y.clamp(0.0, 1.0);
@@ -451,11 +468,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 k.t_ms = k.t_ms.min(vp.duration_ms);
             }
             keystrokes.sort_by_key(|k| k.t_ms);
-            let tel_path = vp
-                .telemetry_path
-                .clone()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| media_dir().join(format!("{}.kcap.json", vp.id)));
+            let tel_path = media_dir().join(format!("{}-{}.kcap.json", vp.id, new_id("demo")));
             let sidecar = TelemetrySidecar {
                 version: 1,
                 width: vp.width,
@@ -472,11 +485,15 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             if !keystrokes.is_empty() {
                 vp.show_keystrokes = true;
             }
-            save_project(&pdir, &ReaperProject::Video(vp.clone())).map_err(|e| e.to_string())?;
+            let zoom_count = vp.zooms.len();
+            if let Err(err) = save_video_edit(&pdir, vp) {
+                let _ = fs::remove_file(&tel_path);
+                return Err(err);
+            }
             Ok(json!({
                 "ok": true,
-                "telemetry_path": vp.telemetry_path,
-                "zoom_count": vp.zooms.len(),
+                "telemetry_path": tel_path,
+                "zoom_count": zoom_count,
                 "keystroke_count": keystrokes.len(),
             }))
         }
@@ -484,11 +501,12 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let id = args["project_id"]
                 .as_str()
                 .ok_or_else(|| "project_id required".to_string())?;
-            let preset = match args["preset"].as_str().unwrap_or("sharp") {
+            let preset = match args["preset"].as_str().unwrap_or("share") {
                 "share" => ExportPreset::Share,
+                "sharp" => ExportPreset::Sharp,
                 "showcase" => ExportPreset::Showcase,
                 "gif" => ExportPreset::Gif,
-                _ => ExportPreset::Sharp,
+                preset => return Err(format!("unknown export preset: {preset}")),
             };
             let ReaperProject::Video(vp) = load_project(&pdir, id).map_err(|e| e.to_string())?
             else {

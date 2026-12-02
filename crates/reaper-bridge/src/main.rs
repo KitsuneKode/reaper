@@ -11,23 +11,27 @@ use reaper_core::export::{export_video, ExportOptions, ExportPreset};
 use reaper_core::project::{
     data_dir, delete_project, exports_dir, list_projects_full, load_project,
     load_project_telemetry, media_dir, new_id, now_iso, projects_dir, sanitize_filename,
-    save_project, save_project_cas, screenshots_dir, validate_project_id, BackdropConfig,
-    ChapterMarker, FrameStyle, ReaperProject, SaveError, VideoProject, VideoTrimRange,
-    WebcamConfig,
+    save_project_cas, screenshots_dir, validate_project_id, BackdropConfig, ChapterMarker,
+    FrameStyle, ReaperProject, SaveError, VideoProject, VideoTrimRange, WebcamConfig,
 };
 use reaper_core::telemetry::ZoomKeyframe;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const WORKER_COUNT: usize = 8;
+const MAX_HEAVY_JOBS: usize = 2;
+const MAX_MEDIA_CLIENTS: usize = 4;
+const MAX_EVENT_CLIENTS: usize = 4;
+const EVENT_INTERVAL: Duration = Duration::from_millis(400);
+const MIX_SAVE_ATTEMPTS: usize = 4;
 const CODE_TTL_SECS: u64 = 30;
 const MAX_PENDING_CODES: usize = 32;
 
@@ -50,6 +54,12 @@ struct ExportPayload {
     options: ExportOptions,
     #[serde(default)]
     expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AudioMixPayload {
+    project_id: String,
+    config: Option<reaper_audio::AudioMixConfig>,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +253,72 @@ struct OpenState {
     project_id: Option<String>,
 }
 
+#[derive(Default)]
+struct Admission {
+    active: AtomicUsize,
+}
+
+struct Permit(Arc<Admission>);
+
+impl Admission {
+    fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<Permit> {
+        self.active
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Permit(Arc::clone(self)))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RequestLane {
+    Heavy,
+    Media,
+    Events,
+    Control,
+}
+
+fn request_lane(method: &Method, url: &str) -> RequestLane {
+    let path = url.split('?').next().unwrap_or(url);
+    match method {
+        Method::Get if path == "/api/events" => RequestLane::Events,
+        Method::Get if path.starts_with("/api/media/") => RequestLane::Media,
+        Method::Post
+            if path.starts_with("/api/export/")
+                || path == "/api/audio/mix"
+                || path == "/api/agent/compose"
+                || (path.starts_with("/api/projects/")
+                    && (path.ends_with("/analyze") || path.ends_with("/audio-mix"))) =>
+        {
+            RequestLane::Heavy
+        }
+        _ => RequestLane::Control,
+    }
+}
+
+#[derive(Default)]
+struct StatusEvents {
+    seq: u64,
+    status: serde_json::Value,
+}
+
+impl StatusEvents {
+    fn observe(&mut self, status: serde_json::Value) -> u64 {
+        if self.status != status {
+            self.seq += 1;
+            self.status = status;
+        }
+        self.seq
+    }
+}
+
 struct BridgeState {
     ctrl: RecorderController,
     port: u16,
@@ -252,6 +328,7 @@ struct BridgeState {
     last_activity_secs: AtomicU64,
     catalog_seq: AtomicU64,
     open_state: Mutex<OpenState>,
+    status_events: Mutex<StatusEvents>,
 }
 
 impl BridgeState {
@@ -761,6 +838,207 @@ fn serve_media(req: Request, raw_name: &str, origin: Option<&str>) {
     let _ = req.respond(resp);
 }
 
+fn stream_events(req: Request, state: &BridgeState, origin: Option<&str>) -> io::Result<()> {
+    let mut writer = req.into_writer();
+    write!(
+        writer,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nX-Content-Type-Options: nosniff\r\n"
+    )?;
+    if let Some(origin) = origin {
+        write!(
+            writer,
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
+        )?;
+    }
+    write!(writer, "\r\n")?;
+    let (mut last_status, mut last_catalog) = (None, None);
+    loop {
+        let mut events = String::new();
+        {
+            use std::fmt::Write as _;
+            let mut snapshot = state
+                .status_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let status_seq = snapshot
+                .observe(serde_json::to_value(state.ctrl.status()).map_err(io::Error::other)?);
+            if last_status != Some(status_seq) {
+                let data = serde_json::json!({"seq": status_seq, "status": snapshot.status});
+                let _ = write!(events, "event: status\ndata: {data}\n\n");
+                last_status = Some(status_seq);
+            }
+            let (catalog_seq, open_seq, open_project_id) = state.snapshot_sync();
+            if last_catalog != Some(catalog_seq) {
+                let data = serde_json::json!({
+                    "seq": catalog_seq,
+                    "catalog_seq": catalog_seq,
+                    "open_seq": open_seq,
+                    "open_project": open_project_id,
+                });
+                let _ = write!(events, "event: catalog\ndata: {data}\n\n");
+                last_catalog = Some(catalog_seq);
+            }
+        }
+        if events.is_empty() {
+            events.push_str(": keepalive\n\n");
+        }
+        write!(writer, "{:x}\r\n{events}\r\n", events.len())?;
+        writer.flush()?;
+        state.touch();
+        std::thread::sleep(EVENT_INTERVAL);
+    }
+}
+
+fn publish_preview_mix(
+    projects: &Path,
+    rendered: &VideoProject,
+    cfg: &reaper_audio::AudioMixConfig,
+    preview: &Path,
+) -> Result<u64, SaveError> {
+    let previous_mix = serde_json::to_value(&rendered.audio_mix).map_err(io::Error::other)?;
+    let rendered_mix = serde_json::to_value(cfg).map_err(io::Error::other)?;
+    let unchanged_audio = |current: &VideoProject| {
+        current.created_at == rendered.created_at
+            && current.video_path == rendered.video_path
+            && current.audio_tracks == rendered.audio_tracks
+            && current.trim.start_ms == rendered.trim.start_ms
+            && current.trim.end_ms == rendered.trim.end_ms
+            && current.trim.cuts == rendered.trim.cuts
+            && current.trim.speed == rendered.trim.speed
+            && serde_json::to_value(&current.audio_mix)
+                .is_ok_and(|mix| mix == previous_mix || mix == rendered_mix)
+            && current.preview_audio_path == rendered.preview_audio_path
+    };
+    let mut result = Err(SaveError::Conflict {
+        current: rendered.revision,
+    });
+    for _ in 0..MIX_SAVE_ATTEMPTS {
+        let ReaperProject::Video(mut current) = load_project(projects, &rendered.id)? else {
+            return Err(SaveError::Conflict { current: 0 });
+        };
+        let rev = current.revision;
+        if !unchanged_audio(&current) {
+            return Err(SaveError::Conflict { current: rev });
+        }
+        current.preview_audio_path = Some(preview.to_string_lossy().into_owned());
+        result = save_project_cas(projects, &ReaperProject::Video(current), Some(rev));
+        if !matches!(result, Err(SaveError::Conflict { .. })) {
+            break;
+        }
+    }
+    result.map(|saved| saved.revision())
+}
+
+fn save_project_from_client(
+    dir: &Path,
+    project: &ReaperProject,
+    expected: Option<u64>,
+) -> Result<ReaperProject, SaveError> {
+    let expected = if expected.is_none() && project.revision() == 0 {
+        match load_project(dir, project.id()) {
+            Ok(_) => Some(0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        expected.or(Some(project.revision()))
+    };
+    save_project_cas(dir, project, expected)
+}
+
+fn project_save_error(err: SaveError, origin: Option<&str>) -> Response<io::Cursor<Vec<u8>>> {
+    match err {
+        SaveError::Conflict { current } => json_response(
+            409,
+            serde_json::json!({"error": "stale project revision", "current_revision": current})
+                .to_string(),
+            origin,
+        ),
+        SaveError::Io(e) if e.kind() == io::ErrorKind::NotFound => json_response(
+            404,
+            serde_json::json!({"error": e.to_string()}).to_string(),
+            origin,
+        ),
+        SaveError::Io(e) => json_response(
+            500,
+            serde_json::json!({"error": e.to_string()}).to_string(),
+            origin,
+        ),
+    }
+}
+
+fn audio_mix(
+    state: &BridgeState,
+    id: &str,
+    override_config: Option<reaper_audio::AudioMixConfig>,
+    origin: Option<&str>,
+) -> Response<io::Cursor<Vec<u8>>> {
+    let projects = projects_dir();
+    let video = match load_project(&projects, id) {
+        Ok(ReaperProject::Video(video)) => video,
+        Ok(_) => {
+            return json_response(
+                400,
+                r#"{"error":"audio mix requires a video project"}"#.into(),
+                origin,
+            )
+        }
+        Err(e) => return project_save_error(e.into(), origin),
+    };
+    let cfg = override_config.as_ref().unwrap_or(&video.audio_mix);
+    let edl = reaper_scene::EditDecisionList::build(
+        video.trim.start_ms,
+        video.trim.end_ms,
+        &video.trim.cuts,
+        video.trim.speed,
+    );
+    let media = media_dir();
+    let name = format!("{}.opus", new_id("preview-mix"));
+    let temp = media.join(format!(".{name}"));
+    let output = media.join(name);
+    let lufs = match reaper_audio::render_studio_mix_with_tracks(
+        Path::new(&video.video_path),
+        &edl,
+        cfg,
+        &video.audio_tracks,
+        &temp,
+    ) {
+        Ok(lufs) => lufs,
+        Err(e) => {
+            let _ = fs::remove_file(&temp);
+            return json_response(
+                400,
+                serde_json::json!({"error": e.to_string()}).to_string(),
+                origin,
+            );
+        }
+    };
+    if let Err(e) = fs::rename(&temp, &output) {
+        let _ = fs::remove_file(&temp);
+        return json_response(
+            500,
+            serde_json::json!({"error": format!("failed to publish preview mix: {e}")}).to_string(),
+            origin,
+        );
+    }
+    let revision = match publish_preview_mix(&projects, &video, cfg, &output) {
+        Ok(revision) => revision,
+        Err(e) => {
+            let _ = fs::remove_file(&output);
+            return project_save_error(e, origin);
+        }
+    };
+    state.bump_catalog();
+    json_ok(
+        &serde_json::json!({
+            "preview_audio_path": output,
+            "revision": revision,
+            "lufs": lufs.is_finite().then_some(lufs),
+        }),
+        origin,
+    )
+}
+
 fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     state.touch();
 
@@ -793,6 +1071,11 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         None => (full_url.clone(), None),
     };
     let method = req.method().clone();
+
+    if method == Method::Get && path_str == "/api/health" {
+        let _ = req.respond(json_response(200, r#"{"ok":true}"#.into(), origin_ref));
+        return;
+    }
 
     if method == Method::Get && path_str == "/api/version" {
         let resp = json_response(
@@ -909,6 +1192,11 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             serde_json::json!({"error": "missing or invalid authentication"}).to_string(),
             origin_ref,
         ));
+        return;
+    }
+
+    if method == Method::Get && path_str == "/api/events" {
+        let _ = stream_events(req, &state, origin_ref);
         return;
     }
 
@@ -1054,7 +1342,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             }
         }
         (Method::Post | Method::Put, "/api/projects") => match serde_json::from_str::<ReaperProject>(&body) {
-            Ok(proj) => match save_project_cas(&projects_dir(), &proj, if_match) {
+            Ok(proj) => match save_project_from_client(&projects_dir(), &proj, if_match) {
                 Ok(saved) => {
                     state.bump_catalog();
                     let mut r = json_ok(&saved, origin_ref);
@@ -1323,88 +1611,24 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             }
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
+        (Method::Post, "/api/audio/mix") => {
+            match serde_json::from_str::<AudioMixPayload>(&body) {
+                Ok(payload) => audio_mix(&state, &payload.project_id, payload.config, origin_ref),
+                Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+            }
+        }
         (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/audio-mix") => {
             let id = p
                 .trim_start_matches("/api/projects/")
                 .trim_end_matches("/audio-mix");
-            let override_cfg = if body.trim().is_empty() {
-                None
+            let config = if body.trim().is_empty() {
+                Ok(None)
             } else {
-                serde_json::from_str::<reaper_audio::AudioMixConfig>(&body).ok()
+                serde_json::from_str(&body).map(Some)
             };
-            match load_project(&projects_dir(), id) {
-                Ok(ReaperProject::Video(mut vp)) => {
-                    if let Some(cfg) = override_cfg {
-                        vp.audio_mix = cfg;
-                    }
-                    let edl = reaper_scene::EditDecisionList::build(
-                        vp.trim.start_ms,
-                        vp.trim.end_ms,
-                        &vp.trim.cuts,
-                        vp.trim.speed,
-                    );
-                    let out_opus = media_dir().join(format!("{}.preview-mix.opus", vp.id));
-                    let tmp_opus = media_dir().join(format!(
-                        ".{}.preview-mix.{}.opus",
-                        vp.id,
-                        std::process::id()
-                    ));
-                    match reaper_audio::render_studio_mix_with_tracks(
-                        std::path::Path::new(&vp.video_path),
-                        &edl,
-                        &vp.audio_mix,
-                        &vp.audio_tracks,
-                        &tmp_opus,
-                    ) {
-                        Ok(lufs) => match std::fs::rename(&tmp_opus, &out_opus) {
-                            Ok(()) => {
-                                vp.preview_audio_path =
-                                    Some(out_opus.to_string_lossy().into_owned());
-                                let _ = save_project(
-                                    &projects_dir(),
-                                    &ReaperProject::Video(vp.clone()),
-                                );
-                                json_response(
-                                    200,
-                                    serde_json::json!({
-                                        "preview_audio_path": vp.preview_audio_path,
-                                        "lufs": if lufs.is_finite() { Some(lufs) } else { None },
-                                    })
-                                    .to_string(),
-                                    origin_ref,
-                                )
-                            }
-                            Err(e) => {
-                                let _ = std::fs::remove_file(&tmp_opus);
-                                json_response(
-                                    500,
-                                    serde_json::json!({"error": format!("failed to publish preview mix: {e}")})
-                                        .to_string(),
-                                    origin_ref,
-                                )
-                            }
-                        },
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&tmp_opus);
-                            json_response(
-                                400,
-                                serde_json::json!({"error": e.to_string()}).to_string(),
-                                origin_ref,
-                            )
-                        }
-                    }
-                }
-                Ok(_) => json_response(
-                    400,
-                    serde_json::json!({"error": "audio-mix only applies to video projects"})
-                        .to_string(),
-                    origin_ref,
-                ),
-                Err(e) => json_response(
-                    404,
-                    serde_json::json!({"error": e.to_string()}).to_string(),
-                    origin_ref,
-                ),
+            match config {
+                Ok(config) => audio_mix(&state, id, config, origin_ref),
+                Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
             }
         }
         (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/analyze") => {
@@ -1419,6 +1643,9 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             match opts {
                 Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
                 Ok(opts) => match load_project(&projects_dir(), id) {
+                    Ok(ReaperProject::Video(v)) if opts.apply && if_match.is_some_and(|rev| rev != v.revision) => {
+                        project_save_error(SaveError::Conflict { current: v.revision }, origin_ref)
+                    }
                     Ok(ReaperProject::Video(mut v)) => match analyze_video_project(&v, &opts) {
                         Ok(report) => {
                             if opts.apply {
@@ -1426,14 +1653,12 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                 if v.chapters.is_empty() && !report.chapters.is_empty() {
                                     v.chapters = report.chapters.clone();
                                 }
-                                if let Err(e) = save_project_cas(&projects_dir(), &ReaperProject::Video(v), None) {
-                                    let _ = req.respond(json_response(
-                                        500,
-                                        serde_json::json!({"error": e.to_string()}).to_string(),
-                                        origin_ref,
-                                    ));
+                                let expected = v.revision;
+                                if let Err(e) = save_project_cas(&projects_dir(), &ReaperProject::Video(v), Some(expected)) {
+                                    let _ = req.respond(project_save_error(e, origin_ref));
                                     return;
                                 }
+                                state.bump_catalog();
                             }
                             json_ok(&report, origin_ref)
                         }
@@ -1449,20 +1674,18 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 .trim_end_matches("/patch");
             match serde_json::from_str::<AgentVideoPatch>(&body) {
                 Ok(patch) => match load_project(&projects_dir(), id) {
+                    Ok(ReaperProject::Video(v)) if if_match.is_some_and(|rev| rev != v.revision) => {
+                        project_save_error(SaveError::Conflict { current: v.revision }, origin_ref)
+                    }
                     Ok(ReaperProject::Video(mut v)) => {
+                        let expected = v.revision;
                         apply_agent_patch(&mut v, patch);
-                        match save_project_cas(&projects_dir(), &ReaperProject::Video(v), if_match) {
-                            Ok(saved) => json_ok(&saved, origin_ref),
-                            Err(SaveError::Conflict { current }) => json_response(
-                                409,
-                                serde_json::json!({"error": "stale project revision", "current_revision": current}).to_string(),
-                                origin_ref,
-                            ),
-                            Err(SaveError::Io(e)) => json_response(
-                                500,
-                                serde_json::json!({"error": e.to_string()}).to_string(),
-                                origin_ref,
-                            ),
+                        match save_project_cas(&projects_dir(), &ReaperProject::Video(v), Some(expected)) {
+                            Ok(saved) => {
+                                state.bump_catalog();
+                                json_ok(&saved, origin_ref)
+                            }
+                            Err(e) => project_save_error(e, origin_ref),
                         }
                     }
                     _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
@@ -1525,7 +1748,18 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                             }
                         }
                     }
-                    let _ = save_project(&projects_dir(), &ReaperProject::Video(proj.clone()));
+                    let proj = match save_project_cas(&projects_dir(), &ReaperProject::Video(proj), None) {
+                        Ok(ReaperProject::Video(saved)) => saved,
+                        Ok(_) => {
+                            let _ = req.respond(json_response(500, r#"{"error":"saved project has wrong type"}"#.into(), origin_ref));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = req.respond(project_save_error(e, origin_ref));
+                            return;
+                        }
+                    };
+                    state.bump_catalog();
                     let rendered = if let Some(preset) = spec.export_preset {
                         match export_video(
                             &proj,
@@ -1597,6 +1831,13 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     let _ = req.respond(resp);
 }
 
+fn respond_busy(req: Request, port: u16) {
+    let origin = header_value(&req, "Origin").filter(|origin| is_allowed_origin(origin, port));
+    let mut response = json_response(503, r#"{"error":"bridge busy"}"#.into(), origin);
+    add_header_str(&mut response, b"Retry-After", b"1");
+    let _ = req.respond(response);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port: u16 = std::env::var("REAPER_BRIDGE_PORT")
         .ok()
@@ -1628,6 +1869,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_activity_secs: AtomicU64::new(epoch_secs()),
         catalog_seq: AtomicU64::new(1),
         open_state: Mutex::new(OpenState::default()),
+        status_events: Mutex::new(StatusEvents::default()),
     });
 
     {
@@ -1666,11 +1908,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    serve_requests(&server, &state, &RequestLimits::default());
+    Ok(())
+}
+
+#[derive(Default)]
+struct RequestLimits {
+    heavy: Arc<Admission>,
+    media: Arc<Admission>,
+    events: Arc<Admission>,
+}
+
+fn serve_requests(server: &Server, state: &Arc<BridgeState>, limits: &RequestLimits) {
     let (tx, rx) = mpsc::sync_channel::<Request>(64);
     let shared_rx = Arc::new(Mutex::new(rx));
     for _ in 0..WORKER_COUNT {
         let rx_c = Arc::clone(&shared_rx);
-        let st_c = Arc::clone(&state);
+        let st_c = Arc::clone(state);
         std::thread::spawn(move || loop {
             let next = {
                 let guard = rx_c
@@ -1686,20 +1940,216 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     for req in server.incoming_requests() {
-        if let Err(mpsc::TrySendError::Full(req)) = tx.try_send(req) {
-            let _ = req.respond(json_response(
-                503,
-                serde_json::json!({"error": "bridge busy"}).to_string(),
-                None,
-            ));
+        let (admission, limit) = match request_lane(req.method(), req.url()) {
+            RequestLane::Heavy => (&limits.heavy, MAX_HEAVY_JOBS),
+            RequestLane::Media => (&limits.media, MAX_MEDIA_CLIENTS),
+            RequestLane::Events => (&limits.events, MAX_EVENT_CLIENTS),
+            RequestLane::Control => {
+                if let Err(mpsc::TrySendError::Full(req)) = tx.try_send(req) {
+                    respond_busy(req, state.port);
+                }
+                continue;
+            }
+        };
+        if let Some(permit) = admission.try_acquire(limit) {
+            let state = Arc::clone(state);
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _permit = permit;
+                handle_request(req, state);
+            });
+        } else {
+            respond_busy(req, state.port);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_state(port: u16) -> BridgeState {
+        BridgeState {
+            ctrl: RecorderController::new(),
+            port,
+            api_token: "test-token".into(),
+            session_secret: "test-session".into(),
+            pending_codes: Mutex::new(HashMap::new()),
+            last_activity_secs: AtomicU64::new(0),
+            catalog_seq: AtomicU64::new(1),
+            open_state: Mutex::new(OpenState::default()),
+            status_events: Mutex::new(StatusEvents::default()),
+        }
+    }
+
+    #[test]
+    fn heavy_admission_leaves_control_health_available() {
+        use std::net::TcpStream;
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let state = Arc::new(test_state(addr.port()));
+        let limits = RequestLimits::default();
+        let heavy: Vec<_> = (0..MAX_HEAVY_JOBS)
+            .map(|_| limits.heavy.try_acquire(MAX_HEAVY_JOBS).unwrap())
+            .collect();
+        let events: Vec<_> = (0..MAX_EVENT_CLIENTS)
+            .map(|_| limits.events.try_acquire(MAX_EVENT_CLIENTS).unwrap())
+            .collect();
+        let media: Vec<_> = (0..MAX_MEDIA_CLIENTS)
+            .map(|_| limits.media.try_acquire(MAX_MEDIA_CLIENTS).unwrap())
+            .collect();
+        assert_eq!(
+            request_lane(&Method::Post, "/api/projects/fixture/analyze"),
+            RequestLane::Heavy
+        );
+        assert_eq!(
+            request_lane(&Method::Post, "/api/projects/fixture/audio-mix"),
+            RequestLane::Heavy
+        );
+        for path in ["/api/record/stop", "/api/record/pause", "/api/reveal"] {
+            assert_eq!(request_lane(&Method::Post, path), RequestLane::Control);
+        }
+        let api = Arc::clone(&server);
+        let thread_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || serve_requests(&api, &thread_state, &limits));
+        let request = |line: &str| {
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(
+                tcp,
+                "{line} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut reply = String::new();
+            tcp.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let open_lock = state.open_state.lock().unwrap();
+        let event_lock = state.status_events.lock().unwrap();
+        assert!(request("POST /api/export/video").starts_with("HTTP/1.1 503"));
+        assert!(request("POST /api/audio/mix").starts_with("HTTP/1.1 503"));
+        assert!(request("GET /api/media/fixture.mp4").starts_with("HTTP/1.1 503"));
+        assert!(request("GET /api/events").starts_with("HTTP/1.1 503"));
+        let reply = request("GET /api/health");
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(r#"{"ok":true}"#));
+        drop((open_lock, event_lock, events, media, heavy));
+        assert!(request("POST /api/export/video").starts_with("HTTP/1.1 401"));
+        server.unblock();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn event_stream_flushes_catalog_updates_and_releases_slot_on_disconnect() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpStream;
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let state = Arc::new(test_state(addr.port()));
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            tcp,
+            "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nX-Reaper-Token: test-token\r\n\r\n"
+        )
+        .unwrap();
+        let req = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let worker_state = Arc::clone(&state);
+        let (finished, finish) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let admission = Arc::new(Admission::default());
+            let permit = admission.try_acquire(1).unwrap();
+            handle_request(req, worker_state);
+            drop(permit);
+            let _ = finished.send(admission.try_acquire(1).is_some());
+        });
+        let mut response = BufReader::new(tcp);
+        let mut line = String::new();
+        let mut headers = String::new();
+        loop {
+            line.clear();
+            assert_ne!(response.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(headers.contains("Content-Type: text/event-stream"));
+        let chunk = |reader: &mut BufReader<TcpStream>| {
+            let mut hex = String::new();
+            reader.read_line(&mut hex).unwrap();
+            let len = usize::from_str_radix(hex.trim(), 16).unwrap();
+            let mut data = vec![0; len + 2];
+            reader.read_exact(&mut data).unwrap();
+            String::from_utf8(data).unwrap()
+        };
+        let first = chunk(&mut response);
+        assert!(first.contains("event: status\n") && first.contains("event: catalog\n"));
+        state.request_open_project(Some("fixture".into()));
+        let update = chunk(&mut response);
+        assert!(
+            update.contains("event: catalog\n") && update.contains(r#""open_project":"fixture""#)
+        );
+        assert!(!update.contains("event: status\n"));
+        drop(response);
+        assert!(finish.recv_timeout(Duration::from_secs(3)).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn preview_mix_rebases_over_unrelated_edits_and_cannot_overwrite_or_resurrect() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = Scratch(std::env::temp_dir().join(new_id("reaper-mix-test")));
+        fs::create_dir(&dir.0).unwrap();
+        let staged: VideoProject = serde_json::from_value(serde_json::json!({
+            "id": "fixture", "title": "Before", "created_at": "test", "video_path": "/missing-source",
+            "width": 320, "height": 180, "fps": 24, "duration_ms": 1000,
+            "backdrop": BackdropConfig::default(), "frame": FrameStyle::default(),
+            "trim": {"start_ms": 0, "end_ms": 1000}, "zooms": [],
+            "smooth_cursor": true, "click_ripples": true, "show_keystrokes": false, "cursor_scale": 1
+        })).unwrap();
+        let ReaperProject::Video(rendered) =
+            save_project_cas(&dir.0, &ReaperProject::Video(staged), None).unwrap()
+        else {
+            unreachable!();
+        };
+        let mut edited = rendered.clone();
+        edited.title = "New Studio edit".into();
+        let new = save_project_cas(
+            &dir.0,
+            &ReaperProject::Video(edited),
+            Some(rendered.revision),
+        )
+        .unwrap();
+        let first_path = dir.0.join("first.opus");
+        let second_path = dir.0.join("second.opus");
+        let winner =
+            publish_preview_mix(&dir.0, &rendered, &rendered.audio_mix, &first_path).unwrap();
+        assert_eq!(winner, new.revision() + 1);
+        assert!(matches!(
+            publish_preview_mix(&dir.0, &rendered, &rendered.audio_mix, &second_path),
+            Err(SaveError::Conflict { current }) if current == winner,
+        ));
+        let ReaperProject::Video(saved) = load_project(&dir.0, &rendered.id).unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(saved.title, "New Studio edit");
+        assert_eq!(saved.preview_audio_path.as_deref(), first_path.to_str());
+        fs::remove_file(reaper_core::project::project_file(&dir.0, &rendered.id).unwrap()).unwrap();
+        assert!(matches!(
+            publish_preview_mix(&dir.0, &saved, &saved.audio_mix, &second_path),
+            Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::NotFound,
+        ));
+        assert!(load_project(&dir.0, &rendered.id).is_err());
+    }
 
     #[test]
     fn host_and_csrf_guards_block_rebinding_and_sibling_localhost_ports() {
@@ -1732,6 +2182,7 @@ mod tests {
             last_activity_secs: AtomicU64::new(0),
             catalog_seq: AtomicU64::new(1),
             open_state: Mutex::new(OpenState::default()),
+            status_events: Mutex::new(StatusEvents::default()),
         };
         let code = state.mint_one_time_code().unwrap();
         assert!(state.consume_one_time_code(&code));

@@ -8,6 +8,9 @@ export interface VideoKeyActions {
   undo: () => void;
   redo: () => void;
   togglePlay: () => void;
+  stepFrames: (frames: number) => number;
+  shuttle: (dir: -1 | 0 | 1) => { dir: number; rate: number };
+  isMoving: () => boolean;
   beginHold: (source: HoldSource) => void;
   endHold: () => void;
   holdSource: () => HoldSource | null;
@@ -31,15 +34,18 @@ type Command = (e: KeyboardEvent, a: VideoKeyActions) => void;
 const ARROW_REPEAT_MS = 160;
 const SEEK_RUN_MS = 1000;
 
-function seekBy(a: VideoKeyActions, deltaMs: number, label: string) {
-  a.seekTo(a.playhead() + deltaMs);
-  a.flashOsd(label);
+function shuttleBy(a: VideoKeyActions, dir: -1 | 1) {
+  const s = a.shuttle(dir);
+  a.flashOsd(`${dir > 0 ? "▶" : "◀"} ${s.rate}×`);
 }
 
 const COMMANDS: Partial<Record<string, Command>> = {
-  KeyJ: (_e, a) => seekBy(a, -1000, "−1s"),
-  KeyK: (_e, a) => a.togglePlay(),
-  KeyL: (_e, a) => seekBy(a, 1000, "+1s"),
+  KeyJ: (_e, a) => shuttleBy(a, -1),
+  KeyK: (_e, a) => {
+    if (a.isMoving()) a.shuttle(0);
+    else a.togglePlay();
+  },
+  KeyL: (_e, a) => shuttleBy(a, 1),
   KeyI: (e, a) => (e.shiftKey ? a.togglePip() : a.setTrimPoint("in")),
   KeyO: (_e, a) => a.setTrimPoint("out"),
   KeyS: (_e, a) => a.cutAtPlayhead(),
@@ -62,8 +68,11 @@ function handleHistoryKey(e: KeyboardEvent, a: VideoKeyActions): boolean {
   return true;
 }
 
-function inRadioGroup(target: EventTarget | null): boolean {
-  return Boolean((target as HTMLElement | null)?.closest?.('[role="radiogroup"]'));
+const ARROW_OWNERS =
+  '[role="radiogroup"], [role="tablist"], [role="slider"], [role="menu"], [role="listbox"], [data-slot="toggle-group"]';
+
+export function ownsArrowKeys(target: EventTarget | null): boolean {
+  return Boolean((target as HTMLElement | null)?.closest?.(ARROW_OWNERS));
 }
 
 function handleCommandKey(e: KeyboardEvent, a: VideoKeyActions) {
@@ -95,10 +104,15 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
     let run = { dir: 0, startMs: 0, at: 0 };
 
     const seekArrow = (e: KeyboardEvent, a: VideoKeyActions) => {
+      const dir = e.code === "ArrowRight" ? 1 : -1;
+      if (!e.shiftKey) {
+        a.stepFrames(dir);
+        a.flashOsd(`${dir > 0 ? "+" : "−"}1 frame`);
+        return;
+      }
       const now = performance.now();
       if (e.repeat && now - lastArrowAt < ARROW_REPEAT_MS) return;
       lastArrowAt = now;
-      const dir = e.code === "ArrowRight" ? 1 : -1;
       if (run.dir !== dir || now - run.at > SEEK_RUN_MS)
         run = { dir, startMs: a.playhead(), at: now };
       else run.at = now;
@@ -126,7 +140,7 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
         onSpaceDown(e);
         return;
       }
-      const arrow = e.code.startsWith("Arrow") && !inRadioGroup(e.target);
+      const arrow = e.code.startsWith("Arrow") && !ownsArrowKeys(e.target);
       if (arrow && (e.code === "ArrowLeft" || e.code === "ArrowRight")) {
         e.preventDefault();
         seekArrow(e, a);

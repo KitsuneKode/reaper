@@ -128,7 +128,7 @@ function StepShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
         cy={a.y1 * H}
         r={stepRadius(u)}
         fill={a.color}
-        stroke="#FFFFFF"
+        stroke="var(--annot-halo)"
         strokeWidth={2.5 * u}
       />
       <text
@@ -179,7 +179,7 @@ function SpotlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
   const rad = 10 * u;
   return (
     <g onPointerDown={onPointerDown} style={{ cursor }}>
-      <path d={spotlightPath(r, W, H, rad)} fill="rgba(8, 8, 12, 0.56)" fillRule="evenodd" />
+      <path d={spotlightPath(r, W, H, rad)} fill="var(--annot-spot)" fillRule="evenodd" />
       <rect
         x={r.x}
         y={r.y}
@@ -187,7 +187,7 @@ function SpotlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
         height={r.h}
         rx={rad}
         fill="none"
-        stroke="rgba(255,255,255,0.28)"
+        stroke="var(--annot-spot-line)"
         strokeWidth={1.5 * u}
       />
     </g>
@@ -230,7 +230,7 @@ export function SelectionOutline({
       height={r.h + pad * 2}
       rx={6 * u}
       fill="none"
-      stroke="#FFFFFF"
+      stroke="var(--annot-halo)"
       strokeWidth={1.5 * u}
       strokeDasharray={`${5 * u} ${4 * u}`}
       style={{ mixBlendMode: "difference", pointerEvents: "none" }}
