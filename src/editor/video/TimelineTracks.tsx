@@ -1,8 +1,15 @@
 import { Mic, Music, RotateCcw, Sparkles, ZoomIn } from "lucide-react";
-import { type CSSProperties, type KeyboardEvent, type PointerEvent, useMemo, useRef } from "react";
+import {
+  type CSSProperties,
+  type KeyboardEvent,
+  memo,
+  type PointerEvent,
+  useMemo,
+  useRef,
+} from "react";
 import { Hint } from "../../components/hint";
 import { formatTimecode } from "../../lib/spring";
-import type { ChapterMarker, MonitorSwitch, VideoProject, ZoomKeyframe } from "../../lib/types";
+import type { ChapterMarker, MonitorSwitch, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
 import { WAVE_H } from "./constants";
 import { buildRuler, filmTiles, filmTileWidth, pctOf, rulerLabel } from "./timeline";
 
@@ -13,18 +20,19 @@ export interface TrackGeometry {
   trimWidthPx: number;
 }
 
-export function TimelineRuler({
-  geo,
+export const TimelineRuler = memo(function TimelineRuler({
+  totalDur,
+  trackWidth,
   chapters,
   switches,
   transitionMs,
 }: {
-  geo: TrackGeometry;
+  totalDur: number;
+  trackWidth: number;
   chapters: ChapterMarker[];
   switches: MonitorSwitch[];
   transitionMs: number;
 }) {
-  const { totalDur, trackWidth } = geo;
   const ruler = useMemo(() => buildRuler(totalDur, trackWidth), [totalDur, trackWidth]);
   return (
     <div className="ve-ruler" aria-hidden="true">
@@ -62,7 +70,7 @@ export function TimelineRuler({
       ))}
     </div>
   );
-}
+});
 
 function FilmStrip({
   tiles,
@@ -107,9 +115,16 @@ const TRIM_COPY: Record<TrimSide, { label: string; title: string; className: str
 
 export interface TrimHandlers {
   msAtClientX: (clientX: number) => number;
-  onTrim: (side: TrimSide, ms: number) => void;
+  onPreview: (side: TrimSide, ms: number) => void;
+  onCommit: (side: TrimSide, ms: number) => void;
+  onCancel: () => void;
   onNudge: (side: TrimSide, stepMs: number) => void;
   onGrab: () => void;
+}
+
+interface TrimDrag {
+  id: number;
+  ms: number | null;
 }
 
 function TrimHandle({
@@ -121,10 +136,19 @@ function TrimHandle({
   ms: number;
   handlers: TrimHandlers;
 }) {
-  const dragRef = useRef<number | null>(null);
+  const dragRef = useRef<TrimDrag | null>(null);
   const copy = TRIM_COPY[side];
   const release = (e: PointerEvent<HTMLButtonElement>) => {
-    if (dragRef.current === e.pointerId) dragRef.current = null;
+    const drag = dragRef.current;
+    if (drag?.id !== e.pointerId) return;
+    dragRef.current = null;
+    if (drag.ms === null) handlers.onCancel();
+    else handlers.onCommit(side, drag.ms);
+  };
+  const cancel = (e: PointerEvent<HTMLButtonElement>) => {
+    if (dragRef.current?.id !== e.pointerId) return;
+    dragRef.current = null;
+    handlers.onCancel();
   };
   const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -142,38 +166,45 @@ function TrimHandle({
           if (e.button !== 0) return;
           e.stopPropagation();
           e.currentTarget.setPointerCapture(e.pointerId);
-          dragRef.current = e.pointerId;
+          dragRef.current = { id: e.pointerId, ms: null };
           handlers.onGrab();
         }}
         onPointerMove={(e) => {
-          if (dragRef.current === e.pointerId)
-            handlers.onTrim(side, handlers.msAtClientX(e.clientX));
+          const drag = dragRef.current;
+          if (drag?.id !== e.pointerId) return;
+          drag.ms = handlers.msAtClientX(e.clientX);
+          handlers.onPreview(side, drag.ms);
         }}
         onPointerUp={release}
-        onPointerCancel={release}
+        onPointerCancel={cancel}
+        onLostPointerCapture={cancel}
         onKeyDown={onKeyDown}
       />
     </Hint>
   );
 }
 
-export function VideoTrackRow({
-  project,
+export const VideoTrackRow = memo(function VideoTrackRow({
+  width,
+  height,
+  trim,
   geo,
   frames,
   switches,
-  trim,
+  handlers,
   onRestoreCut,
 }: {
-  project: VideoProject;
+  width: number;
+  height: number;
+  trim: VideoTrimRange;
   geo: TrackGeometry;
   frames: string[];
   switches: MonitorSwitch[];
-  trim: TrimHandlers;
+  handlers: TrimHandlers;
   onRestoreCut: (idx: number) => void;
 }) {
   const { totalDur, trackWidth, trimStartPx, trimWidthPx } = geo;
-  const tileW = filmTileWidth(project.width, project.height);
+  const tileW = filmTileWidth(width, height);
   const tiles = useMemo(() => filmTiles(trackWidth, tileW, frames), [trackWidth, tileW, frames]);
   return (
     <div className="ve-track ve-track-video" role="group" aria-label="Video track">
@@ -186,8 +217,8 @@ export function VideoTrackRow({
           className="ve-film"
           style={{ width: trackWidth, transform: `translate3d(${-trimStartPx}px,0,0)` }}
         />
-        <TrimHandle side="start" ms={project.trim.start_ms} handlers={trim} />
-        <TrimHandle side="end" ms={project.trim.end_ms} handlers={trim} />
+        <TrimHandle side="start" ms={trim.start_ms} handlers={handlers} />
+        <TrimHandle side="end" ms={trim.end_ms} handlers={handlers} />
       </div>
       {switches.map((sw) => (
         <span
@@ -199,7 +230,7 @@ export function VideoTrackRow({
           <span className="ve-monitor-label">{sw.to_monitor}</span>
         </span>
       ))}
-      {project.trim.cuts.map(([c0, c1], idx) => (
+      {trim.cuts.map(([c0, c1], idx) => (
         <Hint key={`${c0}-${c1}`} label="Cut pause · click to restore">
           <button
             type="button"
@@ -214,9 +245,9 @@ export function VideoTrackRow({
       ))}
     </div>
   );
-}
+});
 
-export function AudioTrackRow({
+export const AudioTrackRow = memo(function AudioTrackRow({
   label,
   geo,
   wave,
@@ -262,7 +293,7 @@ export function AudioTrackRow({
       ))}
     </div>
   );
-}
+});
 
 function ZoomPill({
   zoom,
@@ -294,7 +325,7 @@ function ZoomPill({
   );
 }
 
-export function ZoomTrackRow({
+export const ZoomTrackRow = memo(function ZoomTrackRow({
   zooms,
   geo,
   musicName,
@@ -346,4 +377,4 @@ export function ZoomTrackRow({
       ))}
     </div>
   );
-}
+});

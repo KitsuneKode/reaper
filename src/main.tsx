@@ -1,4 +1,4 @@
-import { domMax, LazyMotion, MotionConfig } from "motion/react";
+import { LazyMotion, MotionConfig } from "motion/react";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "@fontsource-variable/geist/index.css";
@@ -14,11 +14,13 @@ try {
   document.documentElement.dataset.theme = "dark";
 }
 
+const loadMotionFeatures = () => import("./lib/motionFeatures").then((mod) => mod.default);
+
 const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <LazyMotion features={domMax} strict>
+      <LazyMotion features={loadMotionFeatures} strict>
         <MotionConfig reducedMotion="user">
           <App />
         </MotionConfig>

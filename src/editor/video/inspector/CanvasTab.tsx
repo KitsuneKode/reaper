@@ -7,6 +7,7 @@ import { fileName } from "../../../lib/files";
 import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../../lib/presets";
 import { formatDuration, formatTimecode } from "../../../lib/spring";
 import {
+  BYTES_PER_MB,
   estimateShareBytes,
   FRAME_ASPECTS,
   SOCIAL_PRESETS,
@@ -128,10 +129,10 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
 
 function socialFitNote(durationMs: number, maxBytes: number, height: number, fps: number) {
   const bytes = estimateShareBytes(durationMs, height, fps);
-  const mb = (bytes / (1024 * 1024)).toFixed(1);
+  const mb = (bytes / BYTES_PER_MB).toFixed(1);
   return bytes <= maxBytes
     ? `About ${mb} MB, inside GitHub’s 10 MB limit.`
-    : `About ${mb} MB. Trim it under a minute to stay inside GitHub’s 10 MB limit.`;
+    : `About ${mb} MB at full quality. Export lowers the bitrate to aim for 10 MB; trim it under a minute to keep it sharp.`;
 }
 
 function SocialGroup({ project, social, onSocialPreset }: InspectorContext) {

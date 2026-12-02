@@ -23,11 +23,45 @@ pub struct ExportOptions {
     #[serde(default)]
     pub max_height: Option<u32>,
     #[serde(default)]
+    pub max_size_mb: Option<f64>,
+    #[serde(default)]
     pub output_name: Option<String>,
 }
 
 fn default_fps() -> u32 {
     60
+}
+
+fn export_size_limit_bytes(max_size_mb: f64) -> Result<f64, String> {
+    let limit_bytes = max_size_mb * 1_000_000.0;
+    if !limit_bytes.is_finite() || limit_bytes <= 0.0 {
+        return Err("maximum export size must be a positive, finite number of MB".into());
+    }
+    Ok(limit_bytes)
+}
+
+pub fn video_bitrate_budget(
+    max_size_mb: f64,
+    duration_s: f64,
+    audio_bps: u32,
+) -> Result<u32, String> {
+    let limit_bytes = export_size_limit_bytes(max_size_mb)?;
+    if !duration_s.is_finite() || duration_s <= 0.0 {
+        return Err("cannot calculate a bitrate for an empty or invalid export duration".into());
+    }
+    let budget = ((limit_bytes * 8.0 / duration_s) - f64::from(audio_bps)) * 0.90;
+    Ok(budget.clamp(350_000.0, 100_000_000.0) as u32)
+}
+
+pub fn video_bitrate_args(bps: u32) -> [String; 6] {
+    [
+        "-b:v".into(),
+        bps.to_string(),
+        "-maxrate".into(),
+        bps.to_string(),
+        "-bufsize".into(),
+        bps.saturating_mul(2).to_string(),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,26 +410,6 @@ pub fn prepare_export_assets(
     })
 }
 
-fn source_has_audio(path: &str) -> bool {
-    Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=codec_type",
-            "-of",
-            "csv=p=0",
-            path,
-        ])
-        .output()
-        .ok()
-        .is_some_and(|o| {
-            o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
-        })
-}
-
 pub fn build_nvenc_export_args(
     project: &VideoProject,
     opts: &ExportOptions,
@@ -403,7 +417,7 @@ pub fn build_nvenc_export_args(
     assets: &ExportAssets,
     has_audio: bool,
 ) -> Result<Vec<String>, String> {
-    build_export_args_with_encoder(project, opts, out_path, assets, has_audio, false)
+    build_export_args_with_encoder(project, opts, out_path, assets, has_audio, None, false)
 }
 
 fn build_export_args_with_encoder(
@@ -412,6 +426,7 @@ fn build_export_args_with_encoder(
     out_path: &Path,
     assets: &ExportAssets,
     has_audio: bool,
+    mixed_audio: Option<&Path>,
     software_fallback: bool,
 ) -> Result<Vec<String>, String> {
     let segments = kept_segments(
@@ -480,6 +495,10 @@ fn build_export_args_with_encoder(
             "-i".into(),
             mask_pgm.to_string_lossy().into_owned(),
         ]);
+    }
+
+    if let Some(path) = mixed_audio {
+        args.extend(["-i".into(), path.to_string_lossy().into_owned()]);
     }
 
     let mut fc = Vec::new();
@@ -588,8 +607,13 @@ fn build_export_args_with_encoder(
         fc.push(format!("[{final_v_label}]fps={target_fps}[vout]"));
     }
 
-    let map_audio = has_audio && opts.preset != ExportPreset::Gif;
-    if map_audio {
+    let map_audio = (has_audio || mixed_audio.is_some()) && opts.preset != ExportPreset::Gif;
+    if map_audio && mixed_audio.is_some() {
+        let index = if has_webcam { 5 } else { 3 };
+        fc.push(format!(
+            "[{index}:a:0]apad=whole_dur={out_duration_s:.6},atrim=end={out_duration_s:.6}[aout]"
+        ));
+    } else if map_audio {
         let a_src = if multi_seg {
             let mut aconcat_in = String::new();
             for (i, (a, b)) in segments.iter().enumerate() {
@@ -624,84 +648,53 @@ fn build_export_args_with_encoder(
     }
     args.extend(["-t".into(), format!("{out_duration_s:.3}")]);
 
-    if software_fallback && opts.preset != ExportPreset::Gif {
-        args.extend([
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "veryfast".into(),
-            "-crf".into(),
-            "19".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-        ]);
-        if map_audio {
-            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+    let (codec, preset, pix_fmt, quality, audio_codec, audio_bps) =
+        match (opts.preset, software_fallback) {
+            (ExportPreset::Gif, _) => {
+                args.extend([
+                    "-loop".into(),
+                    "0".into(),
+                    out_path.to_string_lossy().into_owned(),
+                ]);
+                return Ok(args);
+            }
+            (_, true) => ("libx264", "veryfast", "yuv420p", "19", "aac", 192_000),
+            (ExportPreset::Share, false) => ("h264_nvenc", "p6", "yuv420p", "19", "aac", 192_000),
+            (ExportPreset::Sharp, false) => ("hevc_nvenc", "p6", "p010le", "18", "aac", 256_000),
+            (ExportPreset::Showcase, false) => {
+                ("av1_nvenc", "p6", "p010le", "20", "libopus", 192_000)
+            }
+        };
+    args.extend([
+        "-c:v".into(),
+        codec.into(),
+        "-preset".into(),
+        preset.into(),
+        "-pix_fmt".into(),
+        pix_fmt.into(),
+        "-movflags".into(),
+        "+faststart".into(),
+    ]);
+    if let Some(limit) = opts.max_size_mb {
+        if !software_fallback {
+            args.extend(["-rc".into(), "vbr".into()]);
         }
+        args.extend(video_bitrate_args(video_bitrate_budget(
+            limit,
+            out_duration_s,
+            if map_audio { audio_bps } else { 0 },
+        )?));
     } else {
-        match opts.preset {
-            ExportPreset::Share => {
-                args.extend([
-                    "-c:v".into(),
-                    "h264_nvenc".into(),
-                    "-preset".into(),
-                    "p6".into(),
-                    "-cq".into(),
-                    "19".into(),
-                    "-pix_fmt".into(),
-                    "yuv420p".into(),
-                    "-movflags".into(),
-                    "+faststart".into(),
-                ]);
-                if map_audio {
-                    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
-                }
-            }
-            ExportPreset::Sharp => {
-                args.extend([
-                    "-c:v".into(),
-                    "hevc_nvenc".into(),
-                    "-preset".into(),
-                    "p6".into(),
-                    "-cq".into(),
-                    "18".into(),
-                    "-pix_fmt".into(),
-                    "p010le".into(),
-                    "-movflags".into(),
-                    "+faststart".into(),
-                ]);
-                if map_audio {
-                    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "256k".into()]);
-                }
-            }
-            ExportPreset::Showcase => {
-                args.extend([
-                    "-c:v".into(),
-                    "av1_nvenc".into(),
-                    "-preset".into(),
-                    "p6".into(),
-                    "-cq".into(),
-                    "20".into(),
-                    "-pix_fmt".into(),
-                    "p010le".into(),
-                    "-movflags".into(),
-                    "+faststart".into(),
-                ]);
-                if map_audio {
-                    args.extend([
-                        "-c:a".into(),
-                        "libopus".into(),
-                        "-b:a".into(),
-                        "192k".into(),
-                    ]);
-                }
-            }
-            ExportPreset::Gif => {
-                args.extend(["-loop".into(), "0".into()]);
-            }
-        }
+        let quality_flag = if software_fallback { "-crf" } else { "-cq" };
+        args.extend([quality_flag.into(), quality.into()]);
+    }
+    if map_audio {
+        args.extend([
+            "-c:a".into(),
+            audio_codec.into(),
+            "-b:a".into(),
+            audio_bps.to_string(),
+        ]);
     }
 
     args.push(out_path.to_string_lossy().into_owned());
@@ -712,6 +705,7 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
     if !Path::new(&project.video_path).exists() {
         return Err("source video file does not exist on disk".into());
     }
+    let size_limit = opts.max_size_mb.map(export_size_limit_bytes).transpose()?;
     let dir = exports_dir();
     let ext = match opts.preset {
         ExportPreset::Gif => "gif",
@@ -749,18 +743,17 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
                     .arg(&tmp_path)
                     .arg(preset_name)
                     .arg(opts.fps.clamp(24, 120).to_string());
-                if let Some(mh) = opts.max_height {
-                    cmd.arg(mh.to_string());
+                if opts.max_height.is_some() || opts.max_size_mb.is_some() {
+                    cmd.arg(opts.max_height.unwrap_or_default().to_string());
+                }
+                if let Some(limit) = opts.max_size_mb {
+                    cmd.arg(limit.to_string());
                 }
                 let out = cmd.output();
                 let _ = fs::remove_file(&proj_tmp);
                 match out {
                     Ok(res) if res.status.success() && tmp_path.exists() => {
-                        fs::rename(&tmp_path, &out_path).map_err(|e| {
-                            let _ = fs::remove_file(&tmp_path);
-                            format!("failed to publish GPU export: {e}")
-                        })?;
-                        let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                        let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
                         return Ok(ExportResult {
                             output_path: out_path.to_string_lossy().into_owned(),
                             size_bytes: size,
@@ -787,8 +780,42 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
     }
 
     let assets = prepare_export_assets(project, opts)?;
-    let has_audio = source_has_audio(&project.video_path);
-    let args = build_export_args_with_encoder(project, opts, &tmp_path, &assets, has_audio, false)?;
+    let source = Path::new(&project.video_path);
+    let mixed_audio = if opts.preset != ExportPreset::Gif
+        && reaper_audio::has_unmuted_source_audio(source, &project.audio_mix, &project.audio_tracks)
+            .map_err(|e| e.to_string())?
+    {
+        let edl = reaper_audio::EditDecisionList::build(
+            project.trim.start_ms,
+            project.trim.end_ms,
+            &project.trim.cuts,
+            project.trim.speed,
+        );
+        if edl.segments_ms.is_empty() {
+            return Err("all footage is cut; nothing left to export".into());
+        }
+        let mix = assets.dir.join("studio-audio.opus");
+        reaper_audio::render_studio_mix_with_tracks(
+            source,
+            &edl,
+            &project.audio_mix,
+            &project.audio_tracks,
+            &mix,
+        )
+        .map_err(|e| format!("rendering Studio audio mix: {e}"))?;
+        Some(mix)
+    } else {
+        None
+    };
+    let args = build_export_args_with_encoder(
+        project,
+        opts,
+        &tmp_path,
+        &assets,
+        false,
+        mixed_audio.as_deref(),
+        false,
+    )?;
 
     let mut out = Command::new("ffmpeg")
         .args(&args)
@@ -797,8 +824,15 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
 
     if !out.status.success() && opts.preset != ExportPreset::Gif {
         let _ = fs::remove_file(&tmp_path);
-        let sw_args =
-            build_export_args_with_encoder(project, opts, &tmp_path, &assets, has_audio, true)?;
+        let sw_args = build_export_args_with_encoder(
+            project,
+            opts,
+            &tmp_path,
+            &assets,
+            false,
+            mixed_audio.as_deref(),
+            true,
+        )?;
         out = Command::new("ffmpeg")
             .args(&sw_args)
             .output()
@@ -816,16 +850,33 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
         return Err(tail.to_string());
     }
 
-    fs::rename(&tmp_path, &out_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("failed to publish export: {e}")
-    })?;
-    let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
     Ok(ExportResult {
         output_path: out_path.to_string_lossy().into_owned(),
         size_bytes: size,
         preset: opts.preset,
     })
+}
+
+fn publish_video_export(
+    temp: &Path,
+    output: &Path,
+    size_limit: Option<f64>,
+) -> Result<u64, String> {
+    let result = (|| {
+        let size = fs::metadata(temp)
+            .map_err(|e| format!("failed to read export size: {e}"))?
+            .len();
+        if size_limit.is_some_and(|limit| size as f64 >= limit) {
+            return Err("export exceeds the requested size limit".into());
+        }
+        fs::rename(temp, output).map_err(|e| format!("failed to publish export: {e}"))?;
+        Ok(size)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 fn find_gpu_render_worker() -> Option<PathBuf> {
@@ -845,6 +896,31 @@ mod tests {
     use super::*;
     use crate::project::{BackdropConfig, FrameStyle, VideoTrimRange, WebcamConfig};
     use crate::telemetry::EasingStyle;
+
+    #[test]
+    fn export_options_default_to_no_size_limit() -> serde_json::Result<()> {
+        let opts: ExportOptions = serde_json::from_str(r#"{"preset":"share"}"#)?;
+        assert_eq!(opts.max_size_mb, None);
+        Ok(())
+    }
+
+    #[test]
+    fn size_limit_rejects_an_oversized_file_before_replacing_existing_export() -> std::io::Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("reaper-size-limit-{}", Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let temp = dir.join("pending.mp4");
+        let output = dir.join("published.mp4");
+        fs::write(&output, b"original")?;
+        fs::write(&temp, [0; 10])?;
+        assert!(publish_video_export(&temp, &output, Some(10.0)).is_err());
+        assert_eq!(fs::read(&output)?, b"original");
+        assert!(!temp.exists());
+        fs::write(&temp, [0; 9])?;
+        assert_eq!(publish_video_export(&temp, &output, Some(10.0)), Ok(9));
+        assert_eq!(fs::metadata(&output)?.len(), 9);
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn builds_wysiwyg_nvenc_args_with_zoom_gradient_mask_and_atempo() {
@@ -906,6 +982,7 @@ mod tests {
             preset: ExportPreset::Sharp,
             fps: 60,
             max_height: Some(720),
+            max_size_mb: None,
             output_name: Some("launch".into()),
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();
@@ -924,6 +1001,34 @@ mod tests {
         assert!(fc.contains("overlay=48:48"));
         assert!(fc.contains("eval=frame"));
         assert!(fc.contains("atempo=2.0,atempo=1.2500"));
+
+        let opts = ExportOptions {
+            max_size_mb: Some(10.0),
+            ..opts
+        };
+        for software in [true, false] {
+            let args = build_export_args_with_encoder(
+                &proj,
+                &opts,
+                Path::new("/tmp/launch.mp4"),
+                &assets,
+                false,
+                Some(Path::new("/tmp/studio-audio.opus")),
+                software,
+            )
+            .unwrap();
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["-i", "/tmp/studio-audio.opus"]));
+            let fc = &args[args
+                .iter()
+                .position(|arg| arg == "-filter_complex")
+                .unwrap()
+                + 1];
+            assert!(fc.contains("[3:a:0]apad"));
+            assert!(!fc.contains("atempo="));
+            assert!(args.iter().any(|arg| arg == "-maxrate"));
+        }
     }
 
     #[test]
@@ -973,6 +1078,7 @@ mod tests {
             preset: ExportPreset::Share,
             fps: 30,
             max_height: None,
+            max_size_mb: None,
             output_name: None,
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();
@@ -1092,6 +1198,7 @@ mod tests {
             preset: ExportPreset::Share,
             fps: 30,
             max_height: None,
+            max_size_mb: None,
             output_name: None,
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();

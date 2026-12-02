@@ -36,5 +36,6 @@ Building a Screen Studio-class recorder and video editor on Linux Wayland/Hyprla
 - **Problem**: Unauthenticated `localhost` bridges with `Access-Control-Allow-Origin: *` allow any malicious webpage you visit to trigger screen captures or write arbitrary files via path traversal.
 - **Reaper's Fix**: Per-run 48-hex-char bearer token (`0600` in `$XDG_RUNTIME_DIR/reaper/bridge.token`), strict `Origin` allowlist, strict `Content-Type: application/json` enforcement (`415` on `text/plain`), strict `sanitize_filename()` + `validate_project_id()`, and strict Tauri CSP.
 
-## 8. Excluding the Floating Pill from Screen Recordings
-- **Fix**: `reaper-pill` sets its Wayland layer-shell namespace to `reaper-pill`, paired with Hyprland `layerrule = no_screen_share on, match:namespace ^reaper-pill$`. Even full-monitor recordings stay 100% clean.
+## 8. Keeping the Floating Pill Out of Screenshots & Screen Recordings
+- **Problem**: Using Hyprland's `no_screen_share = true` on overlay layers causes Hyprland to stamp a solid black rectangle over the layer's bounding box during `screencopy` / screenshots.
+- **Reaper's Fix**: Never set `no_screen_share = true` on `reaper-*` layer rules. Instead, `reaper-overlay` explicitly dismisses its pill, popovers, corner toasts, and tray before `screencopy` (with a Wayland display sync) and uses `park.rs` to move or hide the pill clear of recorded monitors/windows.

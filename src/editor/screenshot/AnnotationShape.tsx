@@ -2,7 +2,10 @@ import type { PointerEvent, ReactElement } from "react";
 import type { AnnotationItem } from "../../lib/types";
 import {
   arrowGeometry,
+  ellipseOf,
+  FONT_STACK,
   inkOn,
+  penPathData,
   rectOf,
   stepRadius,
   strokeOf,
@@ -84,6 +87,51 @@ function BoxShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
   );
 }
 
+function EllipseShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  const e = ellipseOf(a, W, H);
+  const sw = strokeOf(a, u);
+  return (
+    <g onPointerDown={onPointerDown} style={{ cursor }}>
+      <ellipse
+        cx={e.cx}
+        cy={e.cy}
+        rx={e.rx}
+        ry={e.ry}
+        fill="none"
+        stroke="transparent"
+        strokeWidth={Math.max(sw * 4, 16 * u)}
+      />
+      <ellipse
+        cx={e.cx}
+        cy={e.cy}
+        rx={e.rx}
+        ry={e.ry}
+        fill="none"
+        stroke={a.color}
+        strokeWidth={sw}
+      />
+    </g>
+  );
+}
+
+function PenShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  if (!a.points?.length) return null;
+  const d = penPathData(a.points, W, H);
+  const sw = strokeOf(a, u);
+  return (
+    <g
+      onPointerDown={onPointerDown}
+      style={{ cursor }}
+      fill="none"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={d} stroke="transparent" strokeWidth={Math.max(sw * 4, 18 * u)} />
+      <path d={d} stroke={a.color} strokeWidth={sw} />
+    </g>
+  );
+}
+
 function HighlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
   const r = rectOf(a, W, H);
   return (
@@ -138,7 +186,7 @@ function StepShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
         dominantBaseline="central"
         fill={inkOn(a.color)}
         style={{
-          font: `700 ${Math.round(17 * u)}px "Inter", ui-sans-serif, system-ui, sans-serif`,
+          font: `700 ${Math.round(17 * u)}px ${FONT_STACK}`,
           pointerEvents: "none",
         }}
       >
@@ -197,6 +245,8 @@ function SpotlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
 const SHAPES: Record<AnnotationItem["kind"], (props: ShapeProps) => ReactElement | null> = {
   arrow: ArrowShape,
   rect: BoxShape,
+  ellipse: EllipseShape,
+  pen: PenShape,
   highlight: HighlightShape,
   blur: RedactShape,
   step: StepShape,

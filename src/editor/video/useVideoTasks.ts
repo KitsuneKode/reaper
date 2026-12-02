@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useState } from "react";
+import { type RefObject, useCallback, useMemo, useState } from "react";
 import { analyzeVideoRemote, renderAudioMixRemote } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { DEMO_SILENCES } from "../../lib/presets";
@@ -66,7 +66,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     }
   }, [bumpMix, projectRef, showNote, updateProject]);
 
-  return { analyzing, mixing, detectSilences, masterMix };
+  return useMemo(
+    () => ({ analyzing, mixing, detectSilences, masterMix }),
+    [analyzing, mixing, detectSilences, masterMix],
+  );
 }
 
 export type VideoTasks = ReturnType<typeof useVideoTasks>;

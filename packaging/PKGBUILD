@@ -26,24 +26,57 @@ optdepends=(
   'hyprland: window geometry, rounded corners, and cursor telemetry'
 )
 
+source=()
+sha256sums=()
+
+_reaper_src() {
+  if [ -n "${REAPER_SRC:-}" ]; then
+    if [ ! -f "$REAPER_SRC/Cargo.toml" ]; then
+      echo "PKGBUILD: REAPER_SRC=$REAPER_SRC does not contain Cargo.toml" >&2
+      return 1
+    fi
+    printf '%s\n' "$REAPER_SRC"
+  elif [ -f "$srcdir/$pkgname-$pkgver/Cargo.toml" ]; then
+    printf '%s\n' "$srcdir/$pkgname-$pkgver"
+  elif [ -f "$srcdir/reaper/Cargo.toml" ]; then
+    printf '%s\n' "$srcdir/reaper"
+  elif [ -f "$startdir/../Cargo.toml" ]; then
+    printf '%s\n' "$startdir/.."
+  else
+    echo "PKGBUILD: could not locate Reaper source tree; set REAPER_SRC or populate source=()" >&2
+    return 1
+  fi
+}
+
 build() {
-  cd "$startdir/.."
+  cd "$(_reaper_src)"
   bun install --frozen-lockfile
   bun run build
   cargo build --release --locked -p reaper-bridge -p reaper-overlay -p reaper-render -p reaper-mcp
 }
 
 package() {
-  cd "$startdir/.."
+  cd "$(_reaper_src)"
   install -Dm755 target/release/reaper-bridge "$pkgdir/usr/bin/reaper-bridge"
   install -Dm755 target/release/reaper-overlay "$pkgdir/usr/bin/reaper-overlay"
   install -Dm755 target/release/reaper-render "$pkgdir/usr/bin/reaper-render"
   install -Dm755 target/release/reaper-mcp "$pkgdir/usr/bin/reaper-mcp"
   install -Dm755 bin/reaper "$pkgdir/usr/bin/reaper-studio"
+  if [ -x bin/reaper-iphone-cam ]; then
+    install -Dm755 bin/reaper-iphone-cam "$pkgdir/usr/bin/reaper-iphone-cam"
+  fi
   install -dm755 "$pkgdir/usr/share/reaper/dist"
   cp -r dist/. "$pkgdir/usr/share/reaper/dist/"
   install -dm755 "$pkgdir/usr/share/reaper/adapters"
   cp -r adapters/. "$pkgdir/usr/share/reaper/adapters/"
+  if [ -d assets/fonts ]; then
+    install -dm755 "$pkgdir/usr/share/fonts/reaper"
+    install -m644 assets/fonts/*.ttf "$pkgdir/usr/share/fonts/reaper/"
+  fi
+  if [ -d electron ]; then
+    install -dm755 "$pkgdir/usr/lib/reaper-studio"
+    cp -r electron/. "$pkgdir/usr/lib/reaper-studio/"
+  fi
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 public/favicon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.kitsunekode.Reaper.svg"
   install -Dm644 packaging/reaper.desktop "$pkgdir/usr/share/applications/io.github.kitsunekode.Reaper.desktop"

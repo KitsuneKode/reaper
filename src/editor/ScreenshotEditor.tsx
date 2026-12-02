@@ -110,7 +110,7 @@ export function ScreenshotEditor({
         onRedo={redo}
       />
 
-      <div className="flex shrink-0 justify-center md:hidden">
+      <div className="flex shrink-0 justify-center lg:hidden">
         <ShotToolbar tool={tool} onToolChange={setTool} />
       </div>
 

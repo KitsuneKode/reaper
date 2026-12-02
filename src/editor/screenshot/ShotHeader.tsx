@@ -105,7 +105,7 @@ export function ShotHeader({
         </div>
       </div>
 
-      <div className="hidden md:flex">
+      <div className="hidden lg:flex">
         <ShotToolbar tool={tool} onToolChange={onToolChange} />
       </div>
 

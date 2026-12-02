@@ -8,7 +8,7 @@ Linux creators and engineers have had to glue together five disconnected tools (
 
 Reaper replaces the entire screenshot + screen recording + product-launch video toolkit with a **hybrid 3-layer architecture** engineered specifically for Wayland/Hyprland:
 
-1. **Native `gtk4-layer-shell` Floating Pill (`bin/reaper-pill`)**: `<20 MB` RAM, `0 MiB` NVIDIA VRAM idle (`GSK_RENDERER=cairo`), floats across all workspaces (`Layer.OVERLAY`, `KeyboardMode.NONE`), excluded from screen recordings (`no_screen_share = true`).
+1. **Native `gtk4-layer-shell` Floating Pill (`reaper-overlay`)**: `<20 MB` RAM, `0 MiB` NVIDIA VRAM idle (`GSK_RENDERER=cairo` + `GDK_DISABLE=gl,vulkan`), floats across all workspaces (`Layer.OVERLAY`, `KeyboardMode.NONE`), and automatically hides/parks itself out of screenshots and same-monitor recordings.
 2. **Rust Capture & WYSIWYG NVENC Compositor (`reaper-core` + `reaper-bridge`)**:
    - Direct Hyprland `.socket.sock` IPC cursor tracking at 60 Hz (zero process forks) normalized to **logical** monitor geometry (fractional scaling & rotation safe).
    - Hardware `gpu-screen-recorder` capture (HEVC/AV1 10-bit NVENC + merged `default_output|default_input` audio + RAM QP instant replay).
@@ -41,10 +41,9 @@ bun install && bun run build
 Add these rules and binds (already pre-wired in `kuwai`):
 
 ```ini
-# Exclude the floating pill from all screen recordings
-layerrule = no_screen_share on, match:namespace ^reaper-pill$
-layerrule = animation slide bottom, match:namespace ^reaper-pill$
-windowrule = float on, center on, size (monitor_w*0.84) (monitor_h*0.84), match:class ^(dev\.kuwai\.reaper)$
+# Liquid Glass blur for the floating overlay (reaper-overlay hides/parks itself during capture)
+layerrule = blur on, blur_popups on, ignore_alpha 0.25, no_anim on, match:namespace ^reaper-(pill|toast|pin|pins-tray|annotate)$
+windowrule = float on, center on, size (monitor_w*0.84) (monitor_h*0.84), match:class ^(io\.github\.kitsunekode\.Reaper|dev\.kuwai\.reaper)$
 
 # Hotkeys
 bind = SUPER SHIFT, K, exec, reaper pill

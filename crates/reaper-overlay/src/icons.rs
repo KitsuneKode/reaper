@@ -44,11 +44,15 @@ pub enum Icon {
     Maximize,
     Restore,
     Step,
+    Pointer,
+    Ellipse,
+    Pen,
+    TextPill,
 }
 
 #[cfg(test)]
 impl Icon {
-    pub const ALL: [Icon; 32] = [
+    pub const ALL: [Icon; 36] = [
         Icon::GripDots,
         Icon::SourceArea,
         Icon::SourceWindow,
@@ -81,6 +85,10 @@ impl Icon {
         Icon::Maximize,
         Icon::Restore,
         Icon::Step,
+        Icon::Pointer,
+        Icon::Ellipse,
+        Icon::Pen,
+        Icon::TextPill,
     ];
 }
 
@@ -437,6 +445,40 @@ fn draw_glyph(cr: &cairo::Context, icon: Icon, color: Rgba) -> Result<(), cairo:
             cr.move_to(7.6, 6.6);
             cr.line_to(9.4, 5.4);
             cr.line_to(9.4, 12.75);
+            cr.stroke()?;
+        }
+        Icon::Pointer => {
+            cr.move_to(4.75, 2.5);
+            cr.line_to(4.75, 14.25);
+            cr.line_to(7.9, 11.4);
+            cr.line_to(10.1, 15.75);
+            cr.line_to(12.0, 14.85);
+            cr.line_to(9.85, 10.6);
+            cr.line_to(14.0, 10.35);
+            cr.close_path();
+            cr.stroke()?;
+        }
+        Icon::Ellipse => {
+            let m = cr.matrix();
+            cr.translate(9.0, 9.0);
+            cr.scale(6.75, 5.5);
+            cr.new_sub_path();
+            cr.arc(0.0, 0.0, 1.0, 0.0, TAU);
+            cr.set_matrix(m);
+            cr.stroke()?;
+        }
+        Icon::Pen => {
+            cr.move_to(2.75, 13.0);
+            cr.curve_to(4.25, 7.0, 6.75, 4.5, 8.0, 7.75);
+            cr.curve_to(9.0, 10.5, 9.75, 14.25, 12.0, 11.75);
+            cr.curve_to(13.25, 10.25, 14.25, 7.25, 15.25, 4.75);
+            cr.stroke()?;
+        }
+        Icon::TextPill => {
+            rounded_rect(cr, 1.75, 4.25, 14.5, 9.5, 4.75);
+            cr.stroke()?;
+            line(cr, 6.25, 7.4, 11.75, 7.4);
+            line(cr, 9.0, 7.4, 9.0, 10.85);
             cr.stroke()?;
         }
     }

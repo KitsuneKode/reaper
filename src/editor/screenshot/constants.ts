@@ -1,10 +1,12 @@
 import {
+  Circle,
   EyeOff,
   Focus,
   Hash,
   Highlighter,
   MousePointer2,
   MoveUpRight,
+  Pen,
   Square,
   Type,
 } from "lucide-react";
@@ -20,11 +22,13 @@ export const TOOLS: {
   { id: "select", label: "Select", key: "V", Icon: MousePointer2 },
   { id: "arrow", label: "Arrow", key: "A", Icon: MoveUpRight },
   { id: "rect", label: "Box", key: "R", Icon: Square },
+  { id: "ellipse", label: "Ellipse", key: "O", Icon: Circle },
+  { id: "pen", label: "Pen", key: "P", Icon: Pen },
   { id: "highlight", label: "Highlight", key: "H", Icon: Highlighter },
   { id: "spotlight", label: "Spotlight", key: "L", Icon: Focus },
   { id: "blur", label: "Redact", key: "B", Icon: EyeOff },
-  { id: "step", label: "Step", key: "S", Icon: Hash },
   { id: "text", label: "Text", key: "T", Icon: Type },
+  { id: "step", label: "Step", key: "N", Icon: Hash },
 ];
 
 export const COLORS = [
@@ -47,6 +51,7 @@ export const STROKES = [
 export const REDACT_OPTIONS: { value: RedactStyle; label: string }[] = [
   { value: "pixelate", label: "Pixelate" },
   { value: "blur", label: "Blur" },
+  { value: "solid", label: "Solid" },
 ];
 
 export const SHOT_SHORTCUTS: [string, string[]][] = [

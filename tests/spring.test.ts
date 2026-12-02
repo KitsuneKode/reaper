@@ -2,11 +2,14 @@ import { describe, expect, test } from "bun:test";
 import {
   chapterTitleAt,
   computeWebcamBubbleScale,
+  cursorClickScaleAndOpacity,
+  cursorTrackOf,
   evaluateCamera,
   evaluateZoomAt,
   formatPillTimer,
   formatTimecode,
   gradientVector,
+  isRealClick,
   sampleCursorAt,
   skipCutAt,
   transitionOpacityAt,
@@ -91,5 +94,37 @@ describe("Reaper spring & camera motion", () => {
     );
     expect(cam.activeKeystroke).toBe("Super + R");
     expect(cam.cursorX).toBe(0.25);
+  });
+
+  test("dwell samples never pulse the cursor or draw a click ripple", () => {
+    const dwellOnly: CursorSample[] = [
+      { t_ms: 0, x: 0.2, y: 0.2, clicked: false },
+      { t_ms: 500, x: 0.2, y: 0.2, clicked: true, button: "dwell" },
+      { t_ms: 1000, x: 0.2, y: 0.2, clicked: true, button: "dwell" },
+    ];
+    expect(cursorTrackOf(dwellOnly).clicksMs).toEqual([]);
+    for (const t of [400, 500, 560, 700, 1000, 1100]) {
+      expect(sampleCursorAt(t, dwellOnly, true).ripple).toBeNull();
+      expect(cursorClickScaleAndOpacity(t, dwellOnly).clickScale).toBe(1);
+      const cam = evaluateCamera(t, [], dwellOnly, [], true);
+      expect(cam.rippleProgress).toBeNull();
+      expect(cam.cursorClickScale).toBe(1);
+    }
+    expect(isRealClick({ clicked: true, button: "dwell" })).toBe(false);
+    expect(isRealClick({ clicked: true, button: "left" })).toBe(true);
+    expect(isRealClick({ clicked: true })).toBe(true);
+    expect(isRealClick({ clicked: false, button: "left" })).toBe(false);
+  });
+
+  test("a real click next to a dwell still ripples from the real click", () => {
+    const mixed: CursorSample[] = [
+      { t_ms: 0, x: 0.2, y: 0.2, clicked: false },
+      { t_ms: 400, x: 0.3, y: 0.3, clicked: true, button: "left" },
+      { t_ms: 600, x: 0.3, y: 0.3, clicked: true, button: "dwell" },
+      { t_ms: 1200, x: 0.4, y: 0.4, clicked: false },
+    ];
+    expect(cursorTrackOf(mixed).clicksMs).toEqual([400]);
+    expect(sampleCursorAt(620, mixed, false).ripple).toBeCloseTo(220 / 550, 5);
+    expect(cursorClickScaleAndOpacity(420, mixed).clickScale).toBeLessThan(1);
   });
 });

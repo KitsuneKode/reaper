@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchCameras } from "../../lib/bridge";
 import type { CameraInventory } from "../../lib/types";
 
@@ -111,7 +111,10 @@ export function useLiveCamera({
     [active, connect],
   );
 
-  return { active, inventory, devices, deviceId, toggle, selectDevice };
+  return useMemo(
+    () => ({ active, inventory, devices, deviceId, toggle, selectDevice }),
+    [active, inventory, devices, deviceId, toggle, selectDevice],
+  );
 }
 
 export type LiveCamera = ReturnType<typeof useLiveCamera>;

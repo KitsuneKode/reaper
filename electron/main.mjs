@@ -1,5 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell } from "node:electron";
-import { execFile } from "node:child_process";
+import { app, BrowserWindow, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,7 +87,7 @@ async function createWindow(projectId) {
     backgroundColor: "#0e1014",
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, "preload.mjs"),
+      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -96,13 +95,30 @@ async function createWindow(projectId) {
     },
   });
 
+  const isBridgeUrl = (candidate) => {
+    try {
+      return new URL(candidate).origin === BRIDGE_ORIGIN;
+    } catch {
+      return false;
+    }
+  };
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://") || url.startsWith("mailto:")) {
-      if (!url.startsWith(BRIDGE_ORIGIN)) {
+      if (!isBridgeUrl(url)) {
         void shell.openExternal(url);
       }
     }
     return { action: "deny" };
+  });
+
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!isBridgeUrl(url)) {
+      event.preventDefault();
+      if (url.startsWith("https://") || url.startsWith("http://") || url.startsWith("mailto:")) {
+        void shell.openExternal(url);
+      }
+    }
   });
 
   win.once("ready-to-show", () => {
@@ -133,24 +149,12 @@ if (!gotLock) {
     }
   });
 
-  ipcMain.handle("reaper:platform-info", () => ({
-    runtime: "electron",
-    desktopName: DESKTOP_NAME,
-    bridgeOrigin: BRIDGE_ORIGIN,
-  }));
-
-  ipcMain.handle("reaper:reveal-path", (_event, targetPath) => {
-    if (typeof targetPath !== "string" || !targetPath.startsWith("/")) return false;
-    execFile("xdg-open", [targetPath], () => {});
-    return true;
-  });
-
   app.whenReady().then(async () => {
     try {
       await createWindow(parseProjectArg(process.argv));
     } catch (err) {
       console.error("reaper-studio-app: startup failed:", err);
-      app.quit();
+      app.exit(1);
     }
   });
 

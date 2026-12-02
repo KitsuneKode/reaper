@@ -107,38 +107,38 @@ impl GlassTheme {
     pub fn palette(self) -> Palette {
         match self {
             Self::Light => Palette {
-                base: Rgba::rgb8(250, 251, 253, 0.88),
-                ear: Rgba::rgb8(230, 234, 240, 0.92),
+                base: Rgba::rgb8(250, 251, 253, 0.91),
+                ear: Rgba::rgb8(232, 236, 242, 0.95),
                 gloss_top: 0.55,
-                lip: 0.85,
-                bottom_shade: 0.035,
+                lip: 0.88,
+                bottom_shade: 0.04,
                 rim: Rgba::new(1.0, 1.0, 1.0, 1.0),
-                rim_key: 0.85,
-                rim_bounce: 0.45,
-                ring: Rgba::new(0.0, 0.0, 0.0, 0.10),
-                ear_shadow: 0.07,
+                rim_key: 0.88,
+                rim_bounce: 0.48,
+                ring: Rgba::new(0.0, 0.0, 0.0, 0.14),
+                ear_shadow: 0.08,
                 accent: Rgba::rgb8(0x00, 0x7a, 0xff, 1.0),
-                cta_fill: Rgba::rgb8(235, 239, 244, 0.90),
-                cta_hover: Rgba::rgb8(224, 229, 236, 0.96),
-                cta_border: Rgba::new(0.0, 0.0, 0.0, 0.07),
+                cta_fill: Rgba::rgb8(235, 239, 244, 0.94),
+                cta_hover: Rgba::rgb8(224, 229, 236, 0.98),
+                cta_border: Rgba::new(0.0, 0.0, 0.0, 0.10),
                 cta_lip: 0.9,
             },
             Self::Dark => Palette {
-                base: Rgba::rgb8(0x11, 0x11, 0x14, 0.78),
-                ear: Rgba::rgb8(0x09, 0x09, 0x0c, 0.84),
-                gloss_top: 0.40 * 0.45,
-                lip: 0.40,
-                bottom_shade: 0.12,
+                base: Rgba::rgb8(0x11, 0x12, 0x16, 0.86),
+                ear: Rgba::rgb8(0x0a, 0x0a, 0x0e, 0.91),
+                gloss_top: 0.40 * 0.48,
+                lip: 0.44,
+                bottom_shade: 0.14,
                 rim: Rgba::new(1.0, 1.0, 1.0, 1.0),
-                rim_key: 0.48,
-                rim_bounce: 0.20,
-                ring: Rgba::new(0.0, 0.0, 0.0, 0.55),
-                ear_shadow: 0.30,
+                rim_key: 0.52,
+                rim_bounce: 0.24,
+                ring: Rgba::new(0.0, 0.0, 0.0, 0.68),
+                ear_shadow: 0.34,
                 accent: Rgba::rgb8(0x0a, 0x84, 0xff, 1.0),
-                cta_fill: Rgba::new(1.0, 1.0, 1.0, 0.16),
-                cta_hover: Rgba::new(1.0, 1.0, 1.0, 0.24),
-                cta_border: Rgba::new(1.0, 1.0, 1.0, 0.14),
-                cta_lip: 0.24,
+                cta_fill: Rgba::new(1.0, 1.0, 1.0, 0.18),
+                cta_hover: Rgba::new(1.0, 1.0, 1.0, 0.26),
+                cta_border: Rgba::new(1.0, 1.0, 1.0, 0.16),
+                cta_lip: 0.28,
             },
         }
     }
@@ -769,8 +769,8 @@ mod tests {
     fn pill_keeps_outside_corners_transparent_and_interior_legible_in_both_themes(
     ) -> Result<(), Box<dyn std::error::Error>> {
         for (theme, range) in [
-            (GlassTheme::Light, 214..=236),
-            (GlassTheme::Dark, 188..=212),
+            (GlassTheme::Light, 228..=238),
+            (GlassTheme::Dark, 214..=224),
         ] {
             let mut s = render(420, 44, |cr| {
                 draw_pill_backdrop(cr, 420.0, 44.0, theme, false, EAR_WIDTH)
@@ -914,7 +914,7 @@ mod tests {
             assert_eq!(alpha(&mut s, 0, 0), 0);
             assert_eq!(alpha(&mut s, 199, 119), 0);
             let mid = alpha(&mut s, 100, 60);
-            assert!((100..=235).contains(&mid), "{theme:?} panel alpha {mid}");
+            assert!((180..=248).contains(&mid), "{theme:?} panel alpha {mid}");
         }
         Ok(())
     }

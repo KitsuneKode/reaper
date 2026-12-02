@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { formatTimecode } from "../../lib/spring";
 import {
   type AudioMixConfig,
@@ -6,10 +6,12 @@ import {
   DEFAULT_WEBCAM,
   type FrameStyle,
   type VideoProject,
+  type VideoTrimRange,
   type WebcamConfig,
   type ZoomKeyframe,
 } from "../../lib/types";
 import {
+  applyVideoPatch,
   cutsWithPauseAt,
   insertZoom,
   trimAtPlayhead,
@@ -32,8 +34,36 @@ const TRIM_REJECT: Record<"in" | "out", string> = {
 };
 
 export function useVideoEdits({ player, selection, updateProject, onFocusMotion }: EditsDeps) {
-  const { projectRef, playheadRef, aimRef, flashOsd, seekTo } = player;
+  const { projectRef, playheadRef, aimRef, flashOsd, seekTo, renderAt } = player;
   const { selectedIdRef, setSelectedId, setAimMode } = selection;
+  const previewRef = useRef<{ base: VideoProject; shown: VideoProject } | null>(null);
+
+  const previewBase = useCallback(() => {
+    const cur = previewRef.current;
+    return cur && projectRef.current === cur.shown ? cur.base : projectRef.current;
+  }, [projectRef]);
+
+  const previewProject = useCallback(
+    (patch: Partial<VideoProject>) => {
+      const base = previewBase();
+      const shown = applyVideoPatch(base, patch);
+      previewRef.current = { base, shown };
+      projectRef.current = shown;
+    },
+    [previewBase, projectRef],
+  );
+
+  const endPreview = useCallback(() => {
+    const cur = previewRef.current;
+    previewRef.current = null;
+    if (cur && projectRef.current === cur.shown) projectRef.current = cur.base;
+  }, [projectRef]);
+
+  const cancelPreview = useCallback(() => {
+    if (!previewRef.current) return;
+    endPreview();
+    renderAt(playheadRef.current);
+  }, [endPreview, playheadRef, renderAt]);
 
   const addZoomAtPlayhead = useCallback(() => {
     const p = projectRef.current;
@@ -95,6 +125,25 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
     [projectRef, seekTo, updateProject],
   );
 
+  const previewTrimEdge = useCallback(
+    (side: "start" | "end", ms: number): VideoTrimRange => {
+      const base = previewBase();
+      const trim = trimEdgeAt(side, ms, base.trim, base.duration_ms) ?? base.trim;
+      previewProject({ trim });
+      seekTo(side === "start" ? trim.start_ms : trim.end_ms);
+      return trim;
+    },
+    [previewBase, previewProject, seekTo],
+  );
+
+  const commitTrimEdge = useCallback(
+    (side: "start" | "end", ms: number) => {
+      endPreview();
+      applyTrimEdge(side, ms);
+    },
+    [applyTrimEdge, endPreview],
+  );
+
   const restoreCut = useCallback(
     (idx: number) => {
       const trim = projectRef.current.trim;
@@ -141,6 +190,23 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
     [projectRef, updateProject],
   );
 
+  const previewWebcam = useCallback(
+    (patch: Partial<WebcamConfig>) => {
+      const base = previewBase();
+      previewProject({ webcam: { ...(base.webcam ?? DEFAULT_WEBCAM), ...patch } });
+      renderAt(playheadRef.current);
+    },
+    [playheadRef, previewBase, previewProject, renderAt],
+  );
+
+  const commitWebcam = useCallback(
+    (patch: Partial<WebcamConfig>) => {
+      endPreview();
+      updateWebcam(patch);
+    },
+    [endPreview, updateWebcam],
+  );
+
   const updateAudioMix = useCallback(
     (patch: Partial<AudioMixConfig>) =>
       updateProject({
@@ -161,22 +227,50 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
     else setSelectedId(null);
   }, [aimRef, setAimMode, setSelectedId]);
 
-  return {
-    updateProject,
-    addZoomAtPlayhead,
-    cutAtPlayhead,
-    deleteSelectedZoom,
-    setTrimPoint,
-    applyTrimEdge,
-    restoreCut,
-    selectZoom,
-    updateSelectedZoom,
-    aimSelectedZoom,
-    updateWebcam,
-    updateAudioMix,
-    updateFrame,
-    escape,
-  };
+  return useMemo(
+    () => ({
+      updateProject,
+      addZoomAtPlayhead,
+      cutAtPlayhead,
+      deleteSelectedZoom,
+      setTrimPoint,
+      applyTrimEdge,
+      previewTrimEdge,
+      commitTrimEdge,
+      cancelPreview,
+      restoreCut,
+      selectZoom,
+      updateSelectedZoom,
+      aimSelectedZoom,
+      updateWebcam,
+      previewWebcam,
+      commitWebcam,
+      updateAudioMix,
+      updateFrame,
+      escape,
+    }),
+    [
+      updateProject,
+      addZoomAtPlayhead,
+      cutAtPlayhead,
+      deleteSelectedZoom,
+      setTrimPoint,
+      applyTrimEdge,
+      previewTrimEdge,
+      commitTrimEdge,
+      cancelPreview,
+      restoreCut,
+      selectZoom,
+      updateSelectedZoom,
+      aimSelectedZoom,
+      updateWebcam,
+      previewWebcam,
+      commitWebcam,
+      updateAudioMix,
+      updateFrame,
+      escape,
+    ],
+  );
 }
 
 export type VideoEdits = ReturnType<typeof useVideoEdits>;

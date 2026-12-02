@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   BROWSER_BAR_RATIO,
   browserBarHeight,
+  browserChromeFor,
   outputGeometry,
   resolveCanvasSize,
+  staticLayerKey,
 } from "../src/editor/composite";
-import type { FrameStyle } from "../src/lib/types";
+import type { BackdropConfig, FrameStyle } from "../src/lib/types";
 
 const frame = (over: Partial<FrameStyle> = {}): FrameStyle => ({
   padding: 0,
@@ -90,4 +92,54 @@ describe("outputGeometry", () => {
       });
     }
   }
+});
+
+const backdrop = (over: Partial<BackdropConfig> = {}): BackdropConfig => ({
+  kind: "gradient",
+  preset_id: "test",
+  color_a: "#1A1A2E",
+  color_b: "#16213E",
+  color_c: "#0F3460",
+  angle: 135,
+  halftone: false,
+  ...over,
+});
+
+describe("browserChromeFor", () => {
+  test("matches the export renderer: light chrome only on a light lead colour", () => {
+    expect(browserChromeFor(backdrop({ color_a: "#F5F5F7" })).light).toBe(true);
+    expect(browserChromeFor(backdrop({ color_a: "#1A1A2E" })).light).toBe(false);
+    expect(browserChromeFor(backdrop({ color_a: "#A0A0A0" })).light).toBe(false);
+    expect(browserChromeFor(backdrop({ color_a: "#B0B0B0" })).light).toBe(true);
+  });
+
+  test("an unreadable colour falls back to dark chrome", () => {
+    expect(browserChromeFor(backdrop({ color_a: "tomato" })).light).toBe(false);
+    expect(browserChromeFor(backdrop({ color_a: "#FFF" })).light).toBe(false);
+  });
+});
+
+describe("staticLayerKey", () => {
+  const project = { width: 1920, height: 1080, frame: frame(), backdrop: backdrop() };
+
+  test("is stable for the same output and look", () => {
+    expect(staticLayerKey(project, 960, 540)).toBe(staticLayerKey({ ...project }, 960, 540));
+  });
+
+  test("changes with the pixel size, backdrop and every frame setting it paints", () => {
+    const key = staticLayerKey(project, 960, 540);
+    const variants = [
+      staticLayerKey(project, 1920, 1080),
+      staticLayerKey({ ...project, backdrop: backdrop({ color_b: "#000000" }) }, 960, 540),
+      staticLayerKey({ ...project, backdrop: backdrop({ angle: 90 }) }, 960, 540),
+      staticLayerKey({ ...project, backdrop: backdrop({ halftone: true }) }, 960, 540),
+      staticLayerKey({ ...project, backdrop: backdrop({ kind: "solid" }) }, 960, 540),
+      staticLayerKey({ ...project, frame: frame({ padding: 40 }) }, 960, 540),
+      staticLayerKey({ ...project, frame: frame({ radius: 4 }) }, 960, 540),
+      staticLayerKey({ ...project, frame: frame({ shadow: 0.5 }) }, 960, 540),
+      staticLayerKey({ ...project, frame: frame({ browser_bar: true }) }, 960, 540),
+      staticLayerKey({ ...project, frame: frame({ aspect: "1:1" }) }, 960, 540),
+    ];
+    for (const v of variants) expect(v).not.toBe(key);
+  });
 });

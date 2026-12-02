@@ -103,20 +103,57 @@ export function outputGeometry(
 
 const TRAFFIC_LIGHTS = ["#FF5F57", "#FEBC2E", "#28C840"];
 
+type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+export interface BrowserChrome {
+  light: boolean;
+  base: string;
+  divider: string;
+  pill: string;
+}
+
+const DARK_CHROME: BrowserChrome = {
+  light: false,
+  base: "#1C1C1F",
+  divider: "rgba(255,255,255,0.08)",
+  pill: "rgba(255,255,255,0.07)",
+};
+
+const LIGHT_CHROME: BrowserChrome = {
+  light: true,
+  base: "#EBEBEF",
+  divider: "rgba(0,0,0,0.08)",
+  pill: "rgba(0,0,0,0.07)",
+};
+
+function hexLuminance(hex: string): number | null {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m?.[1]) return null;
+  const n = Number.parseInt(m[1], 16);
+  return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+}
+
+export function browserChromeFor(b: Pick<BackdropConfig, "color_a">): BrowserChrome {
+  return (hexLuminance(b.color_a) ?? 0) > 0.65 ? LIGHT_CHROME : DARK_CHROME;
+}
+
 function drawBrowserBar(
-  ctx: CanvasRenderingContext2D,
+  ctx: Ctx2D,
   x: number,
   y: number,
   w: number,
   h: number,
   radius: number,
+  chrome: BrowserChrome,
+  k: number,
 ) {
+  const snap = (v: number) => Math.round(v * k) / k;
   ctx.beginPath();
   ctx.roundRect(x, y, w, h, [radius, radius, 0, 0]);
-  ctx.fillStyle = "#1C1C1F";
+  ctx.fillStyle = chrome.base;
   ctx.fill();
-  ctx.fillStyle = "rgba(255,255,255,0.08)";
-  ctx.fillRect(x, y + h - 1, w, 1);
+  ctx.fillStyle = chrome.divider;
+  ctx.fillRect(x, snap(y + h) - 1 / k, w, 1 / k);
   const dot = h * 0.13;
   const cy = y + h / 2;
   TRAFFIC_LIGHTS.forEach((color, i) => {
@@ -125,11 +162,11 @@ function drawBrowserBar(
     ctx.fillStyle = color;
     ctx.fill();
   });
-  const pillH = h * 0.56;
-  const pillW = Math.min(w * 0.42, pillH * 18);
+  const pillH = snap(h * 0.56);
+  const pillW = snap(Math.min(w * 0.42, pillH * 18));
   ctx.beginPath();
-  ctx.roundRect(x + (w - pillW) / 2, cy - pillH / 2, pillW, pillH, pillH / 2);
-  ctx.fillStyle = "rgba(255,255,255,0.07)";
+  ctx.roundRect(snap(x + (w - pillW) / 2), snap(cy - pillH / 2), pillW, pillH, pillH / 2);
+  ctx.fillStyle = chrome.pill;
   ctx.fill();
 }
 
@@ -157,12 +194,7 @@ function getHalftoneTile(): HTMLCanvasElement | null {
   return tile;
 }
 
-export function paintBackdrop(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  b: BackdropConfig,
-) {
+export function paintBackdrop(ctx: Ctx2D, w: number, h: number, b: BackdropConfig) {
   if (b.kind === "solid" || b.kind === "transparent") {
     ctx.fillStyle = b.kind === "solid" ? b.color_a : "#111113";
     ctx.fillRect(0, 0, w, h);
@@ -266,33 +298,63 @@ function drawMonitorLayers(
   return drew;
 }
 
-export function drawVideoComposite(
-  canvas: HTMLCanvasElement,
+type Surface = OffscreenCanvas | HTMLCanvasElement;
+
+interface StaticLayer {
+  key: string;
+  surface: Surface;
+}
+
+const staticLayers = new WeakMap<HTMLCanvasElement, StaticLayer>();
+
+export function staticLayerKey(
+  project: Pick<VideoProject, "width" | "height" | "frame" | "backdrop">,
+  pixelW: number,
+  pixelH: number,
+): string {
+  const { backdrop: b, frame: f } = project;
+  return [
+    pixelW,
+    pixelH,
+    project.width,
+    project.height,
+    b.kind,
+    b.color_a,
+    b.color_b,
+    b.color_c,
+    b.angle,
+    b.halftone ? 1 : 0,
+    f.aspect,
+    f.padding,
+    f.radius,
+    f.shadow,
+    f.browser_bar ? 1 : 0,
+  ].join("|");
+}
+
+function createSurface(w: number, h: number): Surface | null {
+  if (typeof OffscreenCanvas === "function") return new OffscreenCanvas(w, h);
+  if (typeof document === "undefined") return null;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  return c;
+}
+
+function surfaceContext(s: Surface): Ctx2D | null {
+  return "convertToBlob" in s ? s.getContext("2d") : s.getContext("2d");
+}
+
+function paintStaticLayer(
+  ctx: Ctx2D,
   project: VideoProject,
-  tMs: number,
-  media: CompositeMedia = {},
+  geo: OutputGeometry,
+  k: number,
+  radius: number,
+  alpha: number,
 ) {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const geo = outputGeometry(project);
   const { outW, outH, frameX: fx, frameY: fy, frameW: W, frameH: H, barH } = geo;
-  const k = canvas.width / outW;
-  ctx.setTransform(k, 0, 0, k, 0, 0);
-  ctx.imageSmoothingQuality = "high";
-
   paintBackdrop(ctx, outW, outH, project.backdrop);
-
-  const samples = project.telemetry?.samples ?? [];
-  const keys = project.telemetry?.keystrokes ?? [];
-  const cam = evaluateCamera(tMs, project.zooms, samples, keys, project.smooth_cursor);
-  const alpha = transitionOpacityAt(
-    tMs,
-    project.trim.start_ms,
-    project.trim.end_ms,
-    project.transition,
-  );
-  const radius = Math.max(0, Math.min(project.frame.radius, W / 2, H / 2));
-
   ctx.save();
   ctx.globalAlpha = alpha;
   if (project.frame.shadow > 0) {
@@ -309,9 +371,71 @@ export function drawVideoComposite(
   if (barH > 0) {
     ctx.save();
     ctx.globalAlpha = alpha;
-    drawBrowserBar(ctx, fx, fy - barH, W, barH, radius);
+    drawBrowserBar(ctx, fx, fy - barH, W, barH, radius, browserChromeFor(project.backdrop), k);
     ctx.restore();
   }
+}
+
+function blitStaticLayer(
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  project: VideoProject,
+  geo: OutputGeometry,
+  k: number,
+  radius: number,
+): boolean {
+  const key = staticLayerKey(project, canvas.width, canvas.height);
+  let layer = staticLayers.get(canvas);
+  if (layer?.key !== key) {
+    const surface = layer?.surface ?? createSurface(canvas.width, canvas.height);
+    const sctx = surface ? surfaceContext(surface) : null;
+    if (!surface || !sctx) return false;
+    if (surface.width !== canvas.width || surface.height !== canvas.height) {
+      surface.width = canvas.width;
+      surface.height = canvas.height;
+    }
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.clearRect(0, 0, surface.width, surface.height);
+    sctx.setTransform(k, 0, 0, k, 0, 0);
+    sctx.imageSmoothingQuality = "high";
+    paintStaticLayer(sctx, project, geo, k, radius, 1);
+    layer = { key, surface };
+    staticLayers.set(canvas, layer);
+  }
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(layer.surface, 0, 0);
+  ctx.restore();
+  return true;
+}
+
+export function drawVideoComposite(
+  canvas: HTMLCanvasElement,
+  project: VideoProject,
+  tMs: number,
+  media: CompositeMedia = {},
+) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const geo = outputGeometry(project);
+  const { outW, outH, frameX: fx, frameY: fy, frameW: W, frameH: H, barH } = geo;
+  const k = canvas.width / outW;
+  ctx.setTransform(k, 0, 0, k, 0, 0);
+  ctx.imageSmoothingQuality = "high";
+
+  const samples = project.telemetry?.samples ?? [];
+  const keys = project.telemetry?.keystrokes ?? [];
+  const cam = evaluateCamera(tMs, project.zooms, samples, keys, project.smooth_cursor);
+  const alpha = transitionOpacityAt(
+    tMs,
+    project.trim.start_ms,
+    project.trim.end_ms,
+    project.transition,
+  );
+  const radius = Math.max(0, Math.min(project.frame.radius, W / 2, H / 2));
+
+  if (alpha < 0.999 || !blitStaticLayer(canvas, ctx, project, geo, k, radius))
+    paintStaticLayer(ctx, project, geo, k, radius, alpha);
 
   ctx.save();
   ctx.globalAlpha = alpha;

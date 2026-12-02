@@ -20,26 +20,24 @@ windowrule {
 }
 
 # ── Layer Rules (Liquid Glass Pill, Freeze-Shot, Pins, Toasts) ───────────────
+# Note: intentionally no `no_screen_share = true` — Hyprland paints a solid black
+# box over `no_screen_share` layers during screencopy. Reaper hides/parks its own
+# pill, popovers, toasts, and tray before screenshots and same-monitor recordings.
 layerrule {
     name = reaper-glass-blur
-    match:namespace = ^reaper-(pill|toast|pins-tray|annotate|glass)$
+    match:namespace = ^reaper-(pill|toast|pin|pins-tray|annotate|glass)$
     blur = true
-    ignore_alpha = 0.05
+    blur_popups = true
+    ignore_alpha = 0.25
+    xray = false
     no_anim = true
-    no_screen_share = true
-}
-
-layerrule {
-    name = reaper-pin-privacy
-    match:namespace = ^reaper-pin$
-    no_anim = true
-    no_screen_share = true
 }
 
 layerrule {
     name = reaper-freeze-clean
     match:namespace = ^reaper-freeze$
     blur = false
+    xray = false
     no_anim = true
 }
 

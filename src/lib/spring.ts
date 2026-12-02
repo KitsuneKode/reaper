@@ -118,6 +118,10 @@ export interface CursorTrack {
 
 const cursorTracks = new WeakMap<readonly CursorSample[], CursorTrack>();
 
+export function isRealClick(s: Pick<CursorSample, "clicked" | "button">): boolean {
+  return s.clicked && s.button !== "dwell";
+}
+
 export function cursorTrackOf(samples: readonly CursorSample[]): CursorTrack {
   const cached = cursorTracks.get(samples);
   if (cached) return cached;
@@ -127,10 +131,11 @@ export function cursorTrackOf(samples: readonly CursorSample[]): CursorTrack {
   let prevX: number | null = null;
   let prevY: number | null = null;
   for (const s of sorted) {
-    if (s.clicked) clicksMs.push(s.t_ms);
+    const clicked = isRealClick(s);
+    if (clicked) clicksMs.push(s.t_ms);
     const moved =
       prevX === null || prevY === null || Math.hypot(s.x - prevX, s.y - prevY) > IDLE_MOVE_EPS;
-    if (moved || s.clicked) {
+    if (moved || clicked) {
       activeMs.push(s.t_ms);
       prevX = s.x;
       prevY = s.y;
@@ -354,7 +359,7 @@ export function sampleCursorAt(
     if (!s) continue;
     const dt = tMs - s.t_ms;
     if (dt > 550) break;
-    if (s.clicked && dt >= 0) {
+    if (isRealClick(s) && dt >= 0) {
       ripple = dt / 550;
       break;
     }

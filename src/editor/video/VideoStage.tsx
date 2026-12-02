@@ -1,4 +1,4 @@
-import { Crosshair } from "lucide-react";
+import { Crosshair, FastForward, Rewind } from "lucide-react";
 import { useEffect } from "react";
 import { Spinner } from "@/components/ui/spinner";
 import { useFitBox } from "../../hooks/useFitBox";
@@ -27,6 +27,7 @@ export function VideoStage({ player, edits, geo, aimZoom }: VideoStageProps) {
   const pointer = useStagePointer(player, edits);
   const aim = aimZoom ? aimViewportStyle(aimZoom, geo) : null;
   const badge = player.holdFast ? "2×" : player.osd;
+  const { dir: shuttleDir, rate: shuttleRate } = player.shuttleState;
 
   useEffect(() => {
     const c = canvasRef.current;
@@ -54,6 +55,17 @@ export function VideoStage({ player, edits, geo, aimZoom }: VideoStageProps) {
         />
         {aim && <div className="ve-aim" style={aim} />}
       </div>
+      {shuttleDir !== 0 && (
+        <div className="osd osd-shuttle" role="status">
+          {shuttleDir < 0 ? (
+            <Rewind className="size-3.5" strokeWidth={2} aria-hidden="true" />
+          ) : (
+            <FastForward className="size-3.5" strokeWidth={2} aria-hidden="true" />
+          )}
+          <span className="sr-only">{shuttleDir < 0 ? "Reverse" : "Forward"}</span>
+          <span>{shuttleRate}×</span>
+        </div>
+      )}
       {badge && (
         <div className="osd" style={{ transform: "translateX(-50%)" }}>
           {badge}

@@ -92,7 +92,11 @@ pub fn generate_auto_zooms(
 ) -> Vec<ZoomKeyframe> {
     let clicks: Vec<&CursorSample> = samples
         .iter()
-        .filter(|s| s.clicked && duration_ms.saturating_sub(s.t_ms) >= 1000)
+        .filter(|s| {
+            s.clicked
+                && s.button.as_deref() != Some("dwell")
+                && duration_ms.saturating_sub(s.t_ms) >= 1000
+        })
         .collect();
     if clicks.is_empty() {
         return Vec::new();
@@ -207,6 +211,19 @@ mod tests {
     }
 
     #[test]
+    fn dwell_only_telemetry_does_not_generate_a_zoom() {
+        let dwell = CursorSample {
+            t_ms: 1000,
+            x: 0.3,
+            y: 0.4,
+            clicked: true,
+            button: Some("dwell".into()),
+            monitor: None,
+        };
+        assert!(generate_auto_zooms(&[dwell], 10_000, 2.0).is_empty());
+    }
+
+    #[test]
     fn auto_zoom_clusters_nearby_clicks_and_splits_distant_ones() {
         let samples = vec![
             CursorSample {
@@ -215,6 +232,14 @@ mod tests {
                 y: 0.40,
                 clicked: true,
                 button: Some("left".into()),
+                monitor: None,
+            },
+            CursorSample {
+                t_ms: 1500,
+                x: 0.90,
+                y: 0.90,
+                clicked: true,
+                button: Some("dwell".into()),
                 monitor: None,
             },
             CursorSample {

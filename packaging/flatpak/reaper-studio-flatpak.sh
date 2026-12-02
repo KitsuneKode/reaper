@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/app/bin:${PATH}"
 export REAPER_DIST_DIR="/app/share/reaper/dist"
 export REAPER_PORTAL_ONLY=1
-/app/bin/reaper-bridge &
-bridge_pid=$!
-trap 'kill -INT "$bridge_pid" 2>/dev/null || true' EXIT
-exec zypak-wrapper /app/lib/reaper-studio/reaper-studio-app "$@"
+if [ $# -eq 0 ]; then
+    exec /app/bin/reaper-studio studio
+fi
+exec /app/bin/reaper-studio "$@"

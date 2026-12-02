@@ -15,6 +15,13 @@ import path from "node:path";
 const ROOT = path.resolve(import.meta.dir, "..");
 
 function findBridgeBin(): string {
+  const override = process.env.REAPER_BRIDGE_BIN?.trim();
+  if (override) {
+    if (!fs.existsSync(override)) {
+      throw new Error(`REAPER_BRIDGE_BIN does not exist: ${override}`);
+    }
+    return override;
+  }
   for (const rel of ["target/release/reaper-bridge", "target/debug/reaper-bridge"]) {
     const p = path.join(ROOT, rel);
     if (fs.existsSync(p)) return p;

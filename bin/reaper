@@ -130,9 +130,9 @@ toggle_pill() {
         return 1
     fi
     if [ $# -eq 0 ]; then
-        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" --toggle
+        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --toggle
     fi
-    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" "$@"
+    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" "$@"
 }
 
 shot_cmd() {
@@ -166,9 +166,9 @@ shot_cmd() {
         window|monitor) ensure_bridge ;;
     esac
     if [ -n "$extra_arg" ]; then
-        exec env GSK_RENDERER=cairo "$obin" "$flag" "$extra_arg"
+        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" "$flag" "$extra_arg"
     fi
-    exec env GSK_RENDERER=cairo "$obin" "$flag"
+    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" "$flag"
 }
 
 pins_cmd() {
@@ -177,7 +177,7 @@ pins_cmd() {
         echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
         return 1
     fi
-    exec env GSK_RENDERER=cairo "$obin" --pins-tray
+    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --pins-tray
 }
 
 last_cmd() {
@@ -186,7 +186,62 @@ last_cmd() {
         echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
         return 1
     fi
-    exec env GSK_RENDERER=cairo "$obin" --last-shot
+    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --last-shot
+}
+
+resolve_electron_entry() {
+    local cand
+    for cand in \
+        "$ROOT/electron/main.mjs" \
+        "$ROOT/lib/reaper-studio/main.mjs" \
+        "$ROOT/share/reaper/electron/main.mjs"; do
+        if [ -f "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_electron_bin() {
+    local entry_dir=${1:-} cand
+    for cand in \
+        "${entry_dir:+$entry_dir/node_modules/.bin/electron}" \
+        "$ROOT/electron/node_modules/.bin/electron" \
+        "$ROOT/node_modules/.bin/electron"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    command -v electron 2>/dev/null
+}
+
+launch_electron() {
+    local err_log pid rc=0
+    err_log=$(mktemp "${RT_DIR}/.electron-err.XXXXXX")
+    "$@" >/dev/null 2>"$err_log" &
+    pid=$!
+    for _ in $(seq 15); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            if wait "$pid"; then
+                rm -f "$err_log"
+                return 0
+            else
+                rc=$?
+                echo "reaper: Electron shell exited early (code ${rc}); falling back to browser app mode" >&2
+                if [ -s "$err_log" ]; then
+                    head -n 5 "$err_log" >&2 || true
+                fi
+                rm -f "$err_log"
+                return 1
+            fi
+        fi
+        sleep 0.1
+    done
+    rm -f "$err_log"
+    wait "$pid" || true
+    return 0
 }
 
 open_studio() {
@@ -237,17 +292,25 @@ open_studio() {
         fi
     fi
     if [ "$print_url" -eq 0 ] && [ "$force_browser" -eq 0 ]; then
-        local electron_app=""
+        local electron_app="" electron_entry="" electron_bin=""
+        local -a electron_cmd=()
         if electron_app=$(resolve_bin reaper-studio-app 2>/dev/null); then
-            if [ -n "$target_project" ]; then
-                exec "$electron_app" --project "$target_project"
+            electron_cmd=("$electron_app")
+        elif electron_entry=$(resolve_electron_entry 2>/dev/null) \
+            && electron_bin=$(resolve_electron_bin "$(dirname "$electron_entry")" 2>/dev/null); then
+            if [ -n "${FLATPAK_ID:-}" ] && command -v zypak-wrapper >/dev/null 2>&1; then
+                electron_cmd=(zypak-wrapper "$electron_bin" "$electron_entry")
+            else
+                electron_cmd=("$electron_bin" "$electron_entry")
             fi
-            exec "$electron_app"
-        elif [ -f "$ROOT/electron/main.mjs" ] && command -v electron >/dev/null 2>&1; then
+        fi
+        if [ ${#electron_cmd[@]} -gt 0 ]; then
             if [ -n "$target_project" ]; then
-                exec electron "$ROOT/electron/main.mjs" --project "$target_project"
+                electron_cmd+=(--project "$target_project")
             fi
-            exec electron "$ROOT/electron/main.mjs"
+            if launch_electron "${electron_cmd[@]}"; then
+                return 0
+            fi
         fi
     fi
     local code_json code url profile_dir
@@ -408,11 +471,41 @@ install_cmd() {
         install -m755 "$ROOT/target/release/$b" "$bindir/$b"
     done
     install -m755 "$ROOT/bin/reaper" "$bindir/reaper-studio"
+    if [ -x "$ROOT/bin/reaper-iphone-cam" ]; then
+        install -m755 "$ROOT/bin/reaper-iphone-cam" "$bindir/reaper-iphone-cam"
+    fi
+    if [ ! -e "$bindir/reaper" ] && [ ! -L "$bindir/reaper" ]; then
+        ln -s "reaper-studio" "$bindir/reaper"
+    elif [ -L "$bindir/reaper" ]; then
+        local link_target
+        link_target=$(readlink "$bindir/reaper" 2>/dev/null || true)
+        if [ "$link_target" = "reaper-studio" ] || [ "$link_target" = "${bindir}/reaper-studio" ]; then
+            ln -sfn "reaper-studio" "$bindir/reaper"
+        fi
+    fi
     rm -rf "${sharedir}/dist"
     mkdir -p "${sharedir}/dist"
     cp -r "$ROOT/dist/." "${sharedir}/dist/"
+    if [ -d "$ROOT/adapters" ]; then
+        rm -rf "${sharedir}/adapters"
+        mkdir -p "${sharedir}/adapters"
+        cp -r "$ROOT/adapters/." "${sharedir}/adapters/"
+    fi
+    if [ -d "$ROOT/electron" ]; then
+        rm -rf "${prefix}/lib/reaper-studio"
+        mkdir -p "${prefix}/lib/reaper-studio"
+        cp -r "$ROOT/electron/." "${prefix}/lib/reaper-studio/"
+    fi
+    if [ -d "$ROOT/assets/fonts" ]; then
+        local fontdir="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/reaper"
+        mkdir -p "$fontdir"
+        cp -r "$ROOT/assets/fonts/." "$fontdir/"
+        if command -v fc-cache >/dev/null 2>&1; then
+            fc-cache -f "$fontdir" >/dev/null 2>&1 || true
+        fi
+    fi
 
-    local icon_dest="$icondir/reaper.svg"
+    local icon_dest="$icondir/io.github.kitsunekode.Reaper.svg"
     if [ -f "$ROOT/public/favicon.svg" ]; then
         if [ -L "$icon_dest" ]; then
             echo "reaper install: $icon_dest is managed elsewhere; left alone" >&2
@@ -421,7 +514,7 @@ install_cmd() {
         fi
     fi
 
-    local desk_dest="$appdir/reaper.desktop"
+    local desk_dest="$appdir/io.github.kitsunekode.Reaper.desktop"
     if [ -f "$ROOT/packaging/reaper.desktop" ]; then
         if [ -L "$desk_dest" ]; then
             echo "reaper install: $desk_dest is managed elsewhere; left alone" >&2
@@ -449,10 +542,17 @@ install_cmd() {
             systemctl --user daemon-reload >/dev/null 2>&1 || true
         fi
     fi
-    echo "Installed Reaper into ${bindir} (launcher: ${bindir}/reaper-studio)"
-    echo "If Hyprland ecosystem:enforce_permissions is enabled, add to hyprland.conf:"
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$appdir" >/dev/null 2>&1 || true
+    fi
+    echo "Installed Reaper into ${bindir} (CLI: ${bindir}/reaper-studio)"
+    if [ -L "$bindir/reaper" ] && [ "$(readlink "$bindir/reaper")" = "reaper-studio" ]; then
+        echo "  Alias symlink: ${bindir}/reaper -> reaper-studio"
+    fi
+    echo "If Hyprland ecosystem:enforce_permissions is enabled, add to hyprland.conf (loaded on compositor start):"
     echo "  permission = ^${bindir}/reaper-overlay$, screencopy, allow"
     echo "  permission = ^/usr/bin/gpu-screen-recorder$, screencopy, allow"
+    echo "  (In an already-running Hyprland session, click 'Allow and remember' once.)"
 }
 
 json_escape() {
@@ -573,16 +673,25 @@ setup_cmd() {
         return 0
     fi
 
+    local adapters_dir=""
+    for cand in "$ROOT/adapters" "$ROOT/share/reaper/adapters"; do
+        if [ -d "$cand" ]; then
+            adapters_dir="$cand"
+            break
+        fi
+    done
+
     if [ "$profile" = "waybar" ]; then
-        cat "$ROOT/adapters/waybar/module.jsonc"
+        if [ -z "$adapters_dir" ] || [ ! -r "$adapters_dir/waybar/module.jsonc" ]; then
+            echo "reaper setup: missing adapters/waybar/module.jsonc" >&2
+            return 1
+        fi
+        cat "$adapters_dir/waybar/module.jsonc"
         return 0
     fi
 
-    local tmpl="$ROOT/adapters/hyprland/reaper.conf.tmpl"
-    if [ ! -r "$tmpl" ]; then
-        tmpl="$ROOT/share/reaper/adapters/hyprland/reaper.conf.tmpl"
-    fi
-    if [ ! -r "$tmpl" ]; then
+    local tmpl="${adapters_dir}/hyprland/reaper.conf.tmpl"
+    if [ -z "$adapters_dir" ] || [ ! -r "$tmpl" ]; then
         echo "reaper setup: missing template adapters/hyprland/reaper.conf.tmpl" >&2
         return 1
     fi
@@ -598,7 +707,7 @@ setup_cmd() {
         echo "  [dry-run] Would write: $out_conf"
         printf '%s\n' "$rendered"
         if [ "$profile" = "omarchy" ]; then
-            echo "  [dry-run] Omarchy theme hook available at: $ROOT/adapters/omarchy/theme-hook.sh"
+            echo "  [dry-run] Omarchy theme hook available at: $adapters_dir/omarchy/theme-hook.sh"
         fi
         return 0
     fi
@@ -616,8 +725,8 @@ setup_cmd() {
     echo "  Wrote $out_conf"
     echo "  Add to your Hyprland config: source = ~/.config/hypr/reaper.conf"
     if [ "$profile" = "omarchy" ]; then
-        echo "  Omarchy theme sync: run $ROOT/adapters/omarchy/theme-hook.sh from your theme-set hook."
-        echo "  Waybar snippet: $ROOT/adapters/waybar/module.jsonc"
+        echo "  Omarchy theme sync: run $adapters_dir/omarchy/theme-hook.sh from your theme-set hook."
+        echo "  Waybar snippet: $adapters_dir/waybar/module.jsonc"
     elif [ "$profile" = "hyde" ]; then
         echo "  HyDE: source ~/.config/hypr/reaper.conf from ~/.config/hypr/userprefs.conf"
     fi
@@ -685,7 +794,11 @@ case "$cmd" in
         agent_cmd "$@"
         ;;
     iphone-cam)
-        exec "$ROOT/bin/reaper-iphone-cam" "$@"
+        if ibin=$(resolve_bin reaper-iphone-cam 2>/dev/null); then
+            exec "$ibin" "$@"
+        fi
+        echo "reaper: reaper-iphone-cam not found" >&2
+        exit 1
         ;;
     click)
         tok="$(cat "$TOKEN_FILE" 2>/dev/null || true)"

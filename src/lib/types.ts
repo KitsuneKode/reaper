@@ -3,10 +3,20 @@ export type CaptureMode = "screenshot" | "video";
 export type CaptureSource = "region" | "window" | "screen";
 export type EasingStyle = "quick" | "smooth" | "mellow";
 export type ExportPreset = "share" | "sharp" | "showcase" | "gif";
+
+export interface ExportOptions {
+  preset: ExportPreset;
+  fps: number;
+  max_height?: number;
+  max_size_mb?: number;
+  output_name?: string;
+}
 export type AnnotationTool =
   | "select"
   | "arrow"
   | "rect"
+  | "ellipse"
+  | "pen"
   | "highlight"
   | "spotlight"
   | "blur"
@@ -90,6 +100,13 @@ export interface WebcamConfig {
   crop_y?: number;
 }
 
+export type RedactStyle = "pixelate" | "blur" | "solid";
+
+export interface AnnotationPoint {
+  x: number;
+  y: number;
+}
+
 export interface AnnotationItem {
   id: string;
   kind: Exclude<AnnotationTool, "select">;
@@ -101,6 +118,8 @@ export interface AnnotationItem {
   stroke_width: number;
   text?: string;
   step_number?: number;
+  points?: AnnotationPoint[];
+  redact_style?: RedactStyle;
 }
 
 export interface CursorSample {

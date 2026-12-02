@@ -16,6 +16,7 @@ interface PointerSession {
   t: number;
   moved: boolean;
   grab: { dx: number; dy: number } | null;
+  bubble: { x: number; y: number } | null;
 }
 
 function toOutput(e: CanvasPointer, p: VideoProject) {
@@ -30,18 +31,19 @@ function toOutput(e: CanvasPointer, p: VideoProject) {
 
 export function useStagePointer(player: VideoPlayer, edits: VideoEdits) {
   const { projectRef, playheadRef, aimRef, beginHold, endHold, holdSource, togglePlay } = player;
-  const { updateWebcam, aimSelectedZoom } = edits;
+  const { previewWebcam, commitWebcam, cancelPreview, aimSelectedZoom } = edits;
   const sessionRef = useRef<PointerSession | null>(null);
   const holdTimer = useTimeout();
 
   useEffect(() => {
     const onBlur = () => {
       holdTimer.cancel();
+      if (sessionRef.current?.bubble) cancelPreview();
       sessionRef.current = null;
     };
     window.addEventListener("blur", onBlur);
     return () => window.removeEventListener("blur", onBlur);
-  }, [holdTimer]);
+  }, [cancelPreview, holdTimer]);
 
   const onPointerDown = (e: CanvasPointer) => {
     if (e.button !== 0) return;
@@ -49,7 +51,15 @@ export function useStagePointer(player: VideoPlayer, edits: VideoEdits) {
     e.currentTarget.setPointerCapture(e.pointerId);
     const grab = bubbleGrabOffset(webcamRectAt(projectRef.current, playheadRef.current), ox, oy);
     const t = performance.now();
-    sessionRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, t, moved: false, grab };
+    sessionRef.current = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      t,
+      moved: false,
+      grab,
+      bubble: null,
+    };
     if (grab || aimRef.current) return;
     holdTimer.start(() => {
       const s = sessionRef.current;
@@ -66,7 +76,8 @@ export function useStagePointer(player: VideoPlayer, edits: VideoEdits) {
     }
     if (!s.grab || !s.moved) return;
     const { ox, oy, g } = toOutput(e, projectRef.current);
-    updateWebcam(bubblePositionAt(ox, oy, s.grab, g));
+    s.bubble = bubblePositionAt(ox, oy, s.grab, g);
+    previewWebcam(s.bubble);
   };
 
   const onPointerUp = (e: CanvasPointer) => {
@@ -74,6 +85,10 @@ export function useStagePointer(player: VideoPlayer, edits: VideoEdits) {
     sessionRef.current = null;
     holdTimer.cancel();
     if (!s || s.id !== e.pointerId) return;
+    if (s.bubble) {
+      commitWebcam(s.bubble);
+      return;
+    }
     if (holdSource() === "pointer") {
       endHold();
       return;
@@ -89,6 +104,7 @@ export function useStagePointer(player: VideoPlayer, edits: VideoEdits) {
   };
 
   const onPointerCancel = () => {
+    if (sessionRef.current?.bubble) cancelPreview();
     sessionRef.current = null;
     holdTimer.cancel();
     if (holdSource() === "pointer") endHold();

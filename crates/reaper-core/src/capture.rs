@@ -10,6 +10,7 @@ use crate::project::{
 use crate::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -252,11 +253,7 @@ fn marker_project_id(contents: &str) -> &str {
 
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
-        if let Ok(contents) = fs::read_to_string(&self.marker_path) {
-            if marker_project_id(&contents) == self.project_id {
-                let _ = fs::remove_file(&self.marker_path);
-            }
-        }
+        clear_marker_if_matches(&self.marker_path, &self.project_id);
     }
 }
 
@@ -281,6 +278,41 @@ fn now_realtime_us() -> u64 {
 }
 
 impl ActiveRecording {
+    fn stop_children(&mut self, primary_exited: bool) {
+        self.stop_telemetry.store(true, Ordering::Relaxed);
+
+        if !primary_exited {
+            let id = self.next_ipc_id();
+            request_gsr_stop(&mut self.child, &self.ipc_socket, Some(id));
+        }
+        if let Some(webcam) = &mut self.webcam_child {
+            if child_running(webcam) {
+                signal_child(webcam, "-CONT");
+                signal_child(webcam, "-INT");
+            }
+        }
+        for monitor in &mut self.extra_monitors {
+            let ipc_id = if primary_exited {
+                None
+            } else {
+                Some(self.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1)
+            };
+            request_gsr_stop(&mut monitor.child, &monitor.ipc_socket, ipc_id);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        if let Some(webcam) = &mut self.webcam_child {
+            reap_child(webcam, deadline);
+        }
+        for monitor in &mut self.extra_monitors {
+            reap_child(&mut monitor.child, deadline);
+            let _ = fs::remove_file(&monitor.ipc_socket);
+            let _ = fs::remove_file(&monitor.log_path);
+        }
+        reap_child(&mut self.child, deadline);
+        let _ = fs::remove_file(&self.ipc_socket);
+    }
+
     fn current_elapsed_ms(&self) -> u64 {
         let wall = self.started_at.elapsed().as_millis() as u64;
         let paused_done = self.paused_total_ms.load(Ordering::Relaxed);
@@ -293,6 +325,49 @@ impl ActiveRecording {
 
     fn next_ipc_id(&self) -> u64 {
         self.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+fn child_running(child: &mut Child) -> bool {
+    !child.try_wait().is_ok_and(|status| status.is_some())
+}
+
+fn signal_child(child: &Child, signal: &str) {
+    let _ = Command::new("kill")
+        .args([signal, &child.id().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn request_gsr_stop(child: &mut Child, socket: &Path, ipc_id: Option<u64>) {
+    if child_running(child)
+        && !ipc_id.is_some_and(|id| {
+            socket.exists()
+                && send_gsr_ipc(socket, id, "stop", None, Duration::from_secs(5)).is_ok()
+        })
+    {
+        signal_child(child, "-INT");
+    }
+}
+
+fn reap_child(child: &mut Child, deadline: Instant) {
+    while child_running(child) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
+struct ResetFlag<'a>(&'a AtomicBool);
+
+impl Drop for ResetFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -365,6 +440,20 @@ fn send_gsr_ipc(
         return Err(msg.to_string());
     }
     Ok(parsed)
+}
+
+fn first_frame_path(video_path: &Path) -> PathBuf {
+    let mut path = OsString::from(video_path.as_os_str());
+    path.push(".ts");
+    path.into()
+}
+
+fn first_frame_offset_ms(
+    primary: Option<(u64, u64)>,
+    secondary: Option<(u64, u64)>,
+) -> Option<i64> {
+    let delta_us = i128::from(secondary?.0) - i128::from(primary?.0);
+    i64::try_from(delta_us / 1000).ok()
 }
 
 pub fn parse_first_frame_ts(path: &Path) -> Option<(u64, u64)> {
@@ -853,15 +942,18 @@ fn recover_orphaned_recordings_in(
             continue;
         }
         let _ = fs::remove_file(&meta.ipc_socket);
+        let ts_path = first_frame_path(&meta.video_path);
         if !meta.video_path.exists()
             || fs::metadata(&meta.video_path).map(|m| m.len()).unwrap_or(0) == 0
         {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&ts_path);
             clear_marker_if_matches(marker_path, &meta.project_id);
             continue;
         }
         let Some((w, h, dur_ms)) = probe_video_metadata(&meta.video_path) else {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&ts_path);
             clear_marker_if_matches(marker_path, &meta.project_id);
             continue;
         };
@@ -878,7 +970,7 @@ fn recover_orphaned_recordings_in(
             telemetry_path: None,
             cursor_baked_in: meta.cursor_baked_in,
             audio_tracks: meta.audio_tracks,
-            first_frame_mono_us: None,
+            first_frame_mono_us: parse_first_frame_ts(&ts_path).map(|(mono, _)| mono),
             width: w,
             height: h,
             fps: meta.fps,
@@ -908,6 +1000,7 @@ fn recover_orphaned_recordings_in(
         };
         if save_project(pdir, &ReaperProject::Video(proj.clone())).is_ok() {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&ts_path);
             clear_marker_if_matches(marker_path, &meta.project_id);
             if spawn_jobs {
                 spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
@@ -926,6 +1019,14 @@ fn recover_orphaned_recordings_in(
         }
     }
     recovered
+}
+
+fn recording_portal_target(use_portal: bool, force_portal: bool) -> Option<&'static str> {
+    (use_portal || force_portal).then_some("portal")
+}
+
+fn cursor_moved(last: Option<(f64, f64)>, x: f64, y: f64) -> bool {
+    last.is_none_or(|(lx, ly)| (lx - x).hypot(ly - y) >= 0.0005)
 }
 
 impl RecorderController {
@@ -993,15 +1094,23 @@ impl RecorderController {
     }
 
     pub fn status(&self) -> RecordingStatus {
-        let mut crashed = false;
-        let mut guard = lock_unpoison(&self.active);
-        if let Some(rec) = guard.as_mut() {
-            if let Ok(Some(_)) = rec.child.try_wait() {
-                rec.stop_telemetry.store(true, Ordering::Relaxed);
-                *guard = None;
-                crashed = true;
+        let crashed = {
+            let mut active = lock_unpoison(&self.active);
+            let exited = active
+                .as_mut()
+                .is_some_and(|rec| rec.child.try_wait().is_ok_and(|status| status.is_some()));
+            if exited && !self.stopping.swap(true, Ordering::SeqCst) {
+                active.take()
+            } else {
+                None
             }
+        };
+        if let Some(rec) = crashed {
+            let _stop_guard = ResetFlag(&self.stopping);
+            let _ = self.finish_recording(rec, true);
         }
+
+        let guard = lock_unpoison(&self.active);
         let mut rguard = lock_unpoison(&self.replay);
         if let Some(rp) = rguard.as_mut() {
             if let Ok(Some(_)) = rp.child.try_wait() {
@@ -1011,7 +1120,7 @@ impl RecorderController {
         let replay_active = rguard.is_some();
         let starting_now = self.starting.load(Ordering::SeqCst);
         let stopping_now = self.stopping.load(Ordering::SeqCst);
-        let status = match guard.as_ref() {
+        match guard.as_ref() {
             Some(rec) => RecordingStatus {
                 recording: true,
                 paused: rec.paused_at.is_some(),
@@ -1046,13 +1155,7 @@ impl RecorderController {
                 fps: 60,
                 preset: "share".into(),
             },
-        };
-        drop(rguard);
-        drop(guard);
-        if crashed {
-            let _ = self.recover_orphaned_recordings();
         }
-        status
     }
 
     pub fn take_screenshot(&self, opts: ScreenshotOptions) -> Result<ScreenshotProject, String> {
@@ -1144,23 +1247,19 @@ impl RecorderController {
     }
 
     pub fn start_recording(&self, mut opts: RecordStartOptions) -> Result<RecordingStatus, String> {
-        if lock_unpoison(&self.active).is_some() {
-            return Err("recording already active".into());
-        }
-        if self
-            .starting
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
         {
-            return Err("recording start already in progress".into());
-        }
-        struct ResetGuard<'a>(&'a AtomicBool);
-        impl Drop for ResetGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+            let active = lock_unpoison(&self.active);
+            if active.is_some() {
+                return Err("recording already active".into());
+            }
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err("recording is already stopping".into());
+            }
+            if self.starting.swap(true, Ordering::SeqCst) {
+                return Err("recording start already in progress".into());
             }
         }
-        let _reset = ResetGuard(&self.starting);
+        let reset = ResetFlag(&self.starting);
 
         let inv = list_audio_inventory();
         validate_and_select_audio(&mut opts, &inv)?;
@@ -1174,17 +1273,25 @@ impl RecorderController {
         let ipc_socket = reaper_runtime_dir().join(format!("gsr-{id}.sock"));
         let _ = fs::remove_file(&ipc_socket);
 
-        let mons = list_monitors();
-        let selected_mon: Option<HyprMonitor> =
-            if let Some(name) = opts.display.as_deref().filter(|s| !s.is_empty()) {
-                let found = mons.iter().find(|m| m.name == name).cloned();
-                if found.is_none() {
-                    return Err(format!("selected display '{name}' is no longer connected"));
-                }
-                found
-            } else {
-                focused_monitor()
-            };
+        let force_portal =
+            std::env::var_os("REAPER_PORTAL_ONLY").as_deref() == Some(OsStr::new("1"));
+        let portal_target = recording_portal_target(opts.use_portal, force_portal);
+        let mons = if force_portal {
+            Vec::new()
+        } else {
+            list_monitors()
+        };
+        let selected_mon: Option<HyprMonitor> = if force_portal {
+            None
+        } else if let Some(name) = opts.display.as_deref().filter(|s| !s.is_empty()) {
+            let found = mons.iter().find(|m| m.name == name).cloned();
+            if found.is_none() && portal_target.is_none() {
+                return Err(format!("selected display '{name}' is no longer connected"));
+            }
+            found
+        } else {
+            focused_monitor()
+        };
 
         let mut logical_bounds = selected_mon
             .as_ref()
@@ -1201,8 +1308,8 @@ impl RecorderController {
             .unwrap_or((1920, 1080));
 
         let mut region_rect = logical_bounds;
-        let window_arg = if opts.use_portal {
-            "portal".to_string()
+        let window_arg = if let Some(target) = portal_target {
+            target.to_string()
         } else {
             match opts.source {
                 CaptureSource::Screen => selected_mon
@@ -1303,7 +1410,11 @@ impl RecorderController {
         let primary_monitor_name = selected_mon.as_ref().map(|m| m.name.clone());
         let primary_monitor_rect = logical_bounds;
         let mut extra_monitors = Vec::<ExtraMonitorRecorder>::new();
-        if opts.source == CaptureSource::Screen && opts.follow_monitor && mons.len() > 1 {
+        if opts.source == CaptureSource::Screen
+            && opts.follow_monitor
+            && window_arg != "portal"
+            && mons.len() > 1
+        {
             let mut silent_opts = opts.clone();
             silent_opts.audio = "none".into();
             for mon in &mons {
@@ -1393,9 +1504,13 @@ impl RecorderController {
             let tracked_c = tracked_monitors.clone();
             let primary_c = primary_monitor_name.clone();
             thread::spawn(move || {
-                let mut last_pos: Option<(f64, f64)> = None;
+                let mut last_emitted_pos: Option<(f64, f64)> = None;
+                let mut last_emitted_monitor: Option<String> = None;
+                let mut last_emitted_at: Option<Instant> = None;
                 let mut dwell_ticks: u32 = 0;
+                let poll_period = Duration::from_secs_f64(1.0 / 60.0);
                 while !stop_c.load(Ordering::Relaxed) {
+                    let poll_start = Instant::now();
                     if !paused_c.load(Ordering::Relaxed) {
                         if let Some((px, py)) = cursor_position() {
                             let (active_bounds, active_mon) = if tracked_c.len() > 1 {
@@ -1412,36 +1527,40 @@ impl RecorderController {
                             let ny = ((py - active_bounds.y as f64)
                                 / active_bounds.height.max(1) as f64)
                                 .clamp(0.0, 1.0);
-                            let moved = last_pos
-                                .map(|(lx, ly)| {
-                                    ((lx - nx).powi(2) + (ly - ny).powi(2)).sqrt() > 0.004
-                                })
-                                .unwrap_or(true);
+                            let moved = cursor_moved(last_emitted_pos, nx, ny);
                             if moved {
                                 dwell_ticks = 0;
                             } else {
                                 dwell_ticks = dwell_ticks.saturating_add(1);
                             }
                             let dwell_focus = dwell_ticks == 42;
-                            last_pos = Some((nx, ny));
-                            if let Ok(mut list) = samples_c.lock() {
-                                list.push(TimedCursorSample {
-                                    realtime_us: now_realtime_us(),
-                                    paused_offset_ms: paused_tot_c.load(Ordering::Relaxed),
-                                    x: nx,
-                                    y: ny,
-                                    clicked: dwell_focus,
-                                    button: if dwell_focus {
-                                        Some("dwell".into())
-                                    } else {
-                                        None
-                                    },
-                                    monitor: active_mon,
-                                });
+                            let monitor_changed = active_mon != last_emitted_monitor;
+                            let heartbeat_due = last_emitted_at
+                                .map(|t| t.elapsed() >= Duration::from_millis(250))
+                                .unwrap_or(true);
+                            if moved || dwell_focus || monitor_changed || heartbeat_due {
+                                last_emitted_pos = Some((nx, ny));
+                                last_emitted_monitor = active_mon.clone();
+                                last_emitted_at = Some(Instant::now());
+                                if let Ok(mut list) = samples_c.lock() {
+                                    list.push(TimedCursorSample {
+                                        realtime_us: now_realtime_us(),
+                                        paused_offset_ms: paused_tot_c.load(Ordering::Relaxed),
+                                        x: nx,
+                                        y: ny,
+                                        clicked: dwell_focus,
+                                        button: if dwell_focus {
+                                            Some("dwell".into())
+                                        } else {
+                                            None
+                                        },
+                                        monitor: active_mon,
+                                    });
+                                }
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(16));
+                    thread::sleep(poll_period.saturating_sub(poll_start.elapsed()));
                 }
             });
 
@@ -1533,6 +1652,7 @@ impl RecorderController {
             ipc_seq: AtomicU64::new(0),
         });
         drop(guard);
+        drop(reset);
         Ok(self.status())
     }
 
@@ -1568,71 +1688,28 @@ impl RecorderController {
         if self.stopping.swap(true, Ordering::SeqCst) {
             return Err("recording is already stopping".into());
         }
-        struct StopGuard<'a>(&'a AtomicBool);
-        impl Drop for StopGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let _stop_guard = StopGuard(&self.stopping);
-
-        let mut rec = lock_unpoison(&self.active)
+        let _stop_guard = ResetFlag(&self.stopping);
+        let rec = lock_unpoison(&self.active)
             .take()
             .ok_or_else(|| "no active recording".to_string())?;
-        rec.stop_telemetry.store(true, Ordering::Relaxed);
+        self.finish_recording(rec, false)
+    }
+
+    fn finish_recording(
+        &self,
+        mut rec: ActiveRecording,
+        interrupted: bool,
+    ) -> Result<VideoProject, String> {
         let elapsed_ms = rec.current_elapsed_ms();
-
-        // Stop native V4L2 webcam if running (resume first if paused via SIGSTOP)
-        if let Some(mut wc) = rec.webcam_child.take() {
-            let pid = wc.id();
-            let _ = Command::new("kill")
-                .args(["-CONT", &pid.to_string()])
-                .status();
-            let _ = Command::new("kill")
-                .args(["-INT", &pid.to_string()])
-                .status();
-            for _ in 0..20 {
-                if let Ok(Some(_)) = wc.try_wait() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            let _ = wc.kill();
-            let _ = wc.wait();
-        }
-
-        // Stop any synchronized secondary monitor recorders in lockstep
-        let mut saved_extra_tracks = Vec::<MonitorTrack>::new();
-        for mut em in std::mem::take(&mut rec.extra_monitors) {
-            let em_ipc_ok = em.ipc_socket.exists()
-                && send_gsr_ipc(
-                    &em.ipc_socket,
-                    rec.next_ipc_id(),
-                    "stop",
-                    None,
-                    Duration::from_secs(5),
-                )
-                .is_ok();
-            if !em_ipc_ok {
-                let pid = em.child.id();
-                let _ = Command::new("kill")
-                    .args(["-INT", &pid.to_string()])
-                    .status();
-            }
-            for _ in 0..40 {
-                if let Ok(Some(_)) = em.child.try_wait() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(40));
-            }
-            let _ = em.child.kill();
-            let _ = em.child.wait();
-            let _ = fs::remove_file(&em.ipc_socket);
-            let _ = fs::remove_file(&em.log_path);
-            let _ = fs::remove_file(PathBuf::from(format!("{}.ts", em.video_path.display())));
-            if em.video_path.exists()
-                && fs::metadata(&em.video_path).map(|m| m.len()).unwrap_or(0) > 1024
-            {
+        rec.stop_children(interrupted);
+        let first_frame_ts = parse_first_frame_ts(&first_frame_path(&rec.video_path));
+        let mut saved_extra_tracks = Vec::new();
+        for em in std::mem::take(&mut rec.extra_monitors) {
+            let ts_path = first_frame_path(&em.video_path);
+            let first_frame_offset_ms =
+                first_frame_offset_ms(first_frame_ts, parse_first_frame_ts(&ts_path));
+            let _ = fs::remove_file(ts_path);
+            if fs::metadata(&em.video_path).is_ok_and(|m| m.len() > 1024) {
                 saved_extra_tracks.push(MonitorTrack {
                     name: em.name,
                     x: em.rect.x,
@@ -1641,50 +1718,26 @@ impl RecorderController {
                     height: em.height,
                     video_path: em.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
+                    first_frame_offset_ms,
                 });
             } else {
                 let _ = fs::remove_file(&em.video_path);
             }
         }
-
-        // Primary: deterministic GSR JSON IPC stop (< 200 ms)
-        let ipc_ok = rec.ipc_socket.exists()
-            && send_gsr_ipc(
-                &rec.ipc_socket,
-                rec.next_ipc_id(),
-                "stop",
-                None,
-                Duration::from_secs(5),
-            )
-            .is_ok();
-
-        if !ipc_ok {
-            let pid = rec.child.id();
-            let _ = Command::new("kill")
-                .args(["-INT", &pid.to_string()])
-                .status();
-        }
-
-        let mut exited = false;
-        for _ in 0..50 {
-            if let Ok(Some(_)) = rec.child.try_wait() {
-                exited = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        if !exited {
-            let _ = rec.child.kill();
-            let _ = rec.child.wait();
-        }
-        let _ = fs::remove_file(&rec.ipc_socket);
-
-        if !rec.video_path.exists()
-            || fs::metadata(&rec.video_path).map(|m| m.len()).unwrap_or(0) == 0
-        {
+        let has_video = fs::metadata(&rec.video_path).is_ok_and(|m| m.len() > 0);
+        let metadata = has_video
+            .then(|| probe_video_metadata(&rec.video_path))
+            .flatten();
+        if !has_video || (interrupted && metadata.is_none()) {
             let log_tail = fs::read_to_string(&rec.log_path).unwrap_or_default();
             let _ = fs::remove_file(&rec.log_path);
             let _ = fs::remove_file(&rec.sidecar_path);
+            let _ = fs::remove_file(first_frame_path(&rec.video_path));
+            if let Some(path) = &rec.webcam_path {
+                if !fs::metadata(path).is_ok_and(|m| m.len() > 1024) {
+                    let _ = fs::remove_file(path);
+                }
+            }
             let reason = log_tail
                 .lines()
                 .rev()
@@ -1694,19 +1747,13 @@ impl RecorderController {
         }
         let _ = fs::remove_file(&rec.log_path);
 
-        let ts_path = PathBuf::from(format!("{}.ts", rec.video_path.display()));
-        let first_frame_ts = parse_first_frame_ts(&ts_path);
-        let _ = fs::remove_file(&ts_path);
         let anchor_realtime_us = first_frame_ts
             .map(|(_, real)| real)
             .unwrap_or(rec.started_realtime_us);
         let first_frame_mono_us = first_frame_ts.map(|(mono, _)| mono);
 
-        let (probed_w, probed_h, probed_ms) = probe_video_metadata(&rec.video_path).unwrap_or((
-            rec.width,
-            rec.height,
-            elapsed_ms.max(500),
-        ));
+        let (probed_w, probed_h, probed_ms) =
+            metadata.unwrap_or((rec.width, rec.height, elapsed_ms.max(500)));
         let duration_ms = probed_ms.max(500);
 
         let raw_samples = lock_unpoison(&rec.samples).clone();
@@ -1792,6 +1839,7 @@ impl RecorderController {
                     height: probed_h,
                     video_path: rec.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
+                    first_frame_offset_ms: None,
                 });
             }
             monitor_tracks.extend(saved_extra_tracks);
@@ -1813,7 +1861,11 @@ impl RecorderController {
         let proj = VideoProject {
             id: rec.project_id.clone(),
             revision: 1,
-            title: format!("Launch Take {}", chrono::Local::now().format("%H:%M")),
+            title: format!(
+                "{} Take {}",
+                if interrupted { "Recovered" } else { "Launch" },
+                chrono::Local::now().format("%H:%M")
+            ),
             created_at: now_iso(),
             video_path: rec.video_path.to_string_lossy().into_owned(),
             proxy_path: None,
@@ -1854,6 +1906,7 @@ impl RecorderController {
         save_project(&projects_dir(), &ReaperProject::Video(proj.clone()))
             .map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&rec.sidecar_path);
+        let _ = fs::remove_file(first_frame_path(&rec.video_path));
 
         // Kick off non-blocking background proxy + peaks + poster generation
         spawn_post_capture_jobs(
@@ -2507,6 +2560,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portal_only_builds_portal_args_for_any_requested_source() -> Result<(), String> {
+        let target = recording_portal_target(false, true).ok_or("missing portal target")?;
+        assert_eq!(recording_portal_target(true, false), Some(target));
+        assert_eq!(recording_portal_target(false, false), None);
+        for source in ["region", "window", "screen"] {
+            let opts: RecordStartOptions = serde_json::from_value(serde_json::json!({
+                "source": source,
+                "display": "absent",
+                "follow_monitor": true,
+            }))
+            .map_err(|err| err.to_string())?;
+            let args = build_gsr_args(
+                target,
+                &opts,
+                Path::new("output.mp4"),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            );
+            assert_eq!(&args[..2], ["-w", "portal"]);
+            assert!(!args.iter().any(|arg| arg == "-region"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detects_one_pixel_cursor_motion_at_1080p() {
+        let previous = Some((0.5, 0.5));
+        assert!(cursor_moved(previous, 0.5 + 1.0 / 1920.0, 0.5));
+        assert!(cursor_moved(previous, 0.5, 0.5 + 1.0 / 1080.0));
+        assert!(!cursor_moved(previous, 0.5, 0.5));
+        assert!(!cursor_moved(previous, 0.5 + 0.0001, 0.5));
+        assert!(cursor_moved(None, 0.5, 0.5));
+    }
+
+    #[test]
+    fn monitor_first_frame_offsets_use_the_signed_monotonic_delta() {
+        let primary = Some((2_000_000, 7_000_000));
+        let later = Some((2_325_750, 6_000_000));
+        assert_eq!(first_frame_offset_ms(primary, later), Some(325));
+        assert_eq!(first_frame_offset_ms(later, primary), Some(-325));
+        assert_eq!(first_frame_offset_ms(primary, None), None);
+    }
+
+    #[test]
     fn builds_separate_audio_tracks_hybrid_mp4_and_first_frame_ts_gsr_args() {
         let r = parse_slurp_rect("120,240 1280x720").unwrap();
         assert_eq!(
@@ -2605,6 +2706,144 @@ mod tests {
     }
 
     #[test]
+    fn status_reaps_all_companions_and_cleans_failed_take() -> std::io::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let base = std::env::temp_dir().join(new_id("reaper-crash-test"));
+        fs::create_dir(&base)?;
+        let marker = base.join("recording.active");
+        let sidecar = base.join("take.active.json");
+        let primary_socket = base.join("primary.sock");
+        let primary_log = base.join("primary.log");
+        let video = base.join("take.mp4");
+        let webcam = base.join("take.cam.mp4");
+        for path in [
+            &marker,
+            &sidecar,
+            &primary_socket,
+            &primary_log,
+            &video,
+            &webcam,
+        ] {
+            fs::write(path, "take\n")?;
+        }
+        fs::write(first_frame_path(&video), "1000 1000\n")?;
+
+        let mut primary = Command::new("sh").args(["-c", "exit 1"]).spawn()?;
+        assert!(!primary.wait()?.success());
+        let webcam_child = Command::new("sleep").arg("30").spawn()?;
+        signal_child(&webcam_child, "-STOP");
+        let mut companions = Vec::new();
+        let mut companion_artifacts = Vec::new();
+        for name in ["DP-1", "DP-2"] {
+            let video_path = base.join(format!("{name}.mp4"));
+            let ipc_socket = base.join(format!("{name}.sock"));
+            let log_path = base.join(format!("{name}.log"));
+            for path in [
+                &video_path,
+                &ipc_socket,
+                &log_path,
+                &first_frame_path(&video_path),
+            ] {
+                fs::write(path, "2000 2000\n")?;
+                companion_artifacts.push(path.to_path_buf());
+            }
+            companions.push(ExtraMonitorRecorder {
+                name: name.into(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                width: 1920,
+                height: 1080,
+                video_path,
+                ipc_socket,
+                log_path,
+                child: Command::new("sleep").arg("30").spawn()?,
+            });
+        }
+        let companion_pids: Vec<_> = std::iter::once(webcam_child.id())
+            .chain(companions.iter().map(|monitor| monitor.child.id()))
+            .collect();
+        let stop_telemetry = Arc::new(AtomicBool::new(false));
+        let ctrl = RecorderController::new();
+        *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            project_id: "take".into(),
+            video_path: video.clone(),
+            telemetry_path: base.join("take.kcap.json"),
+            log_path: primary_log.clone(),
+            marker_path: marker.clone(),
+            sidecar_path: sidecar.clone(),
+            ipc_socket: primary_socket.clone(),
+            child: primary,
+            extra_monitors: companions,
+            primary_monitor_name: None,
+            primary_monitor_rect: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            webcam_child: Some(webcam_child),
+            webcam_path: Some(webcam.clone()),
+            started_at: Instant::now(),
+            started_realtime_us: 0,
+            paused_at: None,
+            paused_total_ms: Arc::new(AtomicU64::new(0)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            source: CaptureSource::Screen,
+            fps: 60,
+            preset: "share".into(),
+            width: 1920,
+            height: 1080,
+            logical_bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            auto_zoom: true,
+            webcam_enabled: true,
+            cursor_baked_in: false,
+            audio_tracks: Vec::new(),
+            stop_telemetry: Arc::clone(&stop_telemetry),
+            samples: Arc::default(),
+            keystrokes: Arc::default(),
+            monitor_switches: Arc::default(),
+            ipc_seq: AtomicU64::new(0),
+        });
+        fs::write(&video, [])?;
+
+        let status = ctrl.status();
+        assert_eq!(status.phase, "idle");
+        assert!(!status.recording);
+        assert!(stop_telemetry.load(Ordering::Relaxed));
+        assert!(companion_pids
+            .iter()
+            .all(|pid| !PathBuf::from(format!("/proc/{pid}")).exists()));
+        assert!(companion_artifacts.iter().all(|path| !path.exists()));
+        for path in [
+            marker,
+            sidecar,
+            primary_socket,
+            primary_log,
+            first_frame_path(&video),
+            webcam,
+        ] {
+            assert!(!path.exists(), "{} survived cleanup", path.display());
+        }
+        fs::remove_dir_all(base)?;
+
+        let mut stuck_child = Command::new("sleep").arg("30").spawn()?;
+        signal_child(&stuck_child, "-STOP");
+        reap_child(&mut stuck_child, Instant::now());
+        assert_eq!(stuck_child.wait()?.signal(), Some(9));
+        Ok(())
+    }
+
+    #[test]
     fn crash_recovery_salvages_mp4_and_clears_sidecar_and_marker() {
         let base = std::env::temp_dir().join(format!(
             "reaper-recover-test-{}",
@@ -2653,6 +2892,8 @@ mod tests {
         };
         fs::write(&sidecar_path, serde_json::to_string(&sidecar).unwrap()).unwrap();
         fs::write(&marker, "vid-crash-1\n").unwrap();
+        let timestamp = first_frame_path(&video_path);
+        fs::write(&timestamp, "1000 2000\n").unwrap();
 
         let recovered = recover_orphaned_recordings_in(&mdir, &pdir, &marker, false);
         assert_eq!(recovered, vec!["vid-crash-1".to_string()]);
@@ -2670,6 +2911,8 @@ mod tests {
                 assert_eq!(v.width, 320);
                 assert_eq!(v.height, 180);
                 assert_eq!(v.audio_tracks, vec!["system".to_string()]);
+                assert_eq!(v.first_frame_mono_us, Some(1000));
+                assert!(!timestamp.exists());
             }
             _ => unreachable!("expected recovered video project"),
         }

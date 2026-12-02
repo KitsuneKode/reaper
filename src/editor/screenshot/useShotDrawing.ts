@@ -10,7 +10,13 @@ import {
 import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../../lib/types";
 import type { RedactStyle } from "../annotations";
 import { newAnnotationId } from "./constants";
-import { isMeaningfulDraft, moveAnnotation, nextStepNumber } from "./geometry";
+import {
+  constrainSquare,
+  extendPen,
+  isMeaningfulDraft,
+  moveAnnotation,
+  nextStepNumber,
+} from "./geometry";
 import type { ShotHistory } from "./useShotHistory";
 
 export interface TextEdit {
@@ -44,6 +50,32 @@ interface DrawingDeps {
 }
 
 type SvgPointer = ReactPointerEvent<SVGSVGElement>;
+
+function draftExtras(
+  tool: AnnotationTool,
+  p: { x: number; y: number },
+  redactStyle: RedactStyle,
+): Partial<AnnotationItem> {
+  if (tool === "pen") return { points: [p] };
+  if (tool === "blur") return { redact_style: redactStyle, text: redactStyle };
+  return {};
+}
+
+function growDraft(
+  draft: AnnotationItem,
+  p: { x: number; y: number },
+  square: boolean,
+  W: number,
+  H: number,
+  u: number,
+): AnnotationItem {
+  if (draft.kind === "pen") return extendPen(draft, p.x, p.y, W, H, u);
+  const end =
+    square && (draft.kind === "rect" || draft.kind === "ellipse")
+      ? constrainSquare(draft.x1, draft.y1, p.x, p.y, W, H)
+      : p;
+  return { ...draft, x2: end.x, y2: end.y };
+}
 
 export function useShotDrawing({
   tool,
@@ -168,7 +200,7 @@ export function useShotDrawing({
     }
     e.currentTarget.setPointerCapture(e.pointerId);
     drawPointerRef.current = e.pointerId;
-    setDraft(newItem(tool, p.x, p.y, { text: tool === "blur" ? redactStyle : undefined }));
+    setDraft(newItem(tool, p.x, p.y, draftExtras(tool, p, redactStyle)));
   };
 
   const onItemDown = (a: AnnotationItem) => (e: ReactPointerEvent<SVGElement>) => {
@@ -206,7 +238,7 @@ export function useShotDrawing({
     const p = toNorm(e.clientX, e.clientY);
     const current = draftRef.current;
     if (drawPointerRef.current === e.pointerId && current) {
-      setDraft({ ...current, x2: p.x, y2: p.y });
+      setDraft(growDraft(current, p, e.shiftKey, W, H, u));
       return;
     }
     const d = dragRef.current;

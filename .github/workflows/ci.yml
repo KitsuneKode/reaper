@@ -67,5 +67,7 @@ jobs:
             adapters/omarchy/theme-hook.sh \
             packaging/flatpak/reaper-studio-flatpak.sh \
             packaging/appimage/build-appimage.sh
+          node --check electron/main.mjs
+          node --check electron/preload.cjs
           cargo build -p reaper-bridge
-          ./bin/reaper-rehearse
+          REAPER_BRIDGE_BIN="$PWD/target/debug/reaper-bridge" ./bin/reaper-rehearse

@@ -1,7 +1,11 @@
-import { Wand2 } from "lucide-react";
+import { FolderOpen, Music, Wand2, X } from "lucide-react";
+import { type FormEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SliderField, SwitchRow } from "../../../components/fields";
+import { Hint } from "../../../components/hint";
+import { pickAudioFile } from "../../../lib/bridge";
+import { fileName } from "../../../lib/files";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 const percent = (v: number) => `${Math.round(v * 100)}%`;
@@ -61,12 +65,139 @@ function LevelsGroup({ view, edits }: InspectorContext) {
         onChange={(v) => edits.updateAudioMix({ system_gain: v })}
         format={percent}
       />
+    </InspectorGroup>
+  );
+}
+
+function MusicPathForm({ onAdd }: { onAdd: (path: string) => void }) {
+  const [draft, setDraft] = useState("");
+  const [invalid, setInvalid] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
+  const [noPicker, setNoPicker] = useState(false);
+  const id = useId();
+  const errorId = `${id}-error`;
+  const hintId = `${id}-hint`;
+  const typed = Boolean(draft.trim());
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const path = draft.trim();
+    if (!path.startsWith("/")) {
+      setInvalid(true);
+      return;
+    }
+    onAdd(path);
+    setDraft("");
+  };
+  const browse = async () => {
+    setBrowsing(true);
+    const picked = await pickAudioFile();
+    setBrowsing(false);
+    setNoPicker(!picked.supported);
+    if (picked.path) onAdd(picked.path);
+  };
+  const describedBy = [invalid && errorId, noPicker && hintId].filter(Boolean).join(" ");
+  return (
+    <form className="flex flex-col gap-1.5" onSubmit={submit}>
+      <label htmlFor={id} className="sfield-label">
+        Music file
+      </label>
+      <div className="flex gap-1.5">
+        <input
+          id={id}
+          value={draft}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setInvalid(false);
+          }}
+          placeholder="/path/to/track.mp3"
+          spellCheck={false}
+          autoComplete="off"
+          aria-invalid={invalid || undefined}
+          aria-describedby={describedBy || undefined}
+          className="h-7.5 min-w-0 flex-1 rounded-md bg-well px-2.5 text-xs text-ink-1 inset-ring inset-ring-line outline-none placeholder:text-ink-4 focus-visible:inset-ring-line-strong focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:inset-ring-danger"
+        />
+        {typed ? (
+          <Button type="submit" variant="secondary" className="min-w-20">
+            Add
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            variant="secondary"
+            className="min-w-20"
+            disabled={browsing}
+            onClick={() => void browse()}
+          >
+            {browsing ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <FolderOpen data-icon="inline-start" strokeWidth={1.75} />
+            )}
+            Browse…
+          </Button>
+        )}
+      </div>
+      {invalid && (
+        <p id={errorId} className="insp-note text-danger-ink" role="alert">
+          Use the full path to the file, starting with /.
+        </p>
+      )}
+      {noPicker && !invalid && (
+        <p id={hintId} className="insp-note">
+          The file picker isn’t available here. Type the full path instead, like /path/to/track.mp3.
+        </p>
+      )}
+    </form>
+  );
+}
+
+function MusicGroup({ view, edits }: InspectorContext) {
+  const mix = view.audioMix;
+  const path = mix.music_path ?? "";
+  const name = fileName(path);
+  return (
+    <InspectorGroup
+      title="Music"
+      aside={<InspNum strong={Boolean(name)}>{name ? percent(mix.music_gain) : "None"}</InspNum>}
+    >
+      {name ? (
+        <div className="row">
+          <span className="flex min-w-0 items-center gap-2">
+            <Music className="size-3.5 shrink-0 text-ink-3" strokeWidth={2} aria-hidden="true" />
+            <Hint label={path}>
+              <span className="truncate">{name}</span>
+            </Hint>
+          </span>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Remove ${name}`}
+            onClick={() => edits.updateAudioMix({ music_path: null })}
+          >
+            <X strokeWidth={2} />
+          </Button>
+        </div>
+      ) : (
+        <MusicPathForm onAdd={(music_path) => edits.updateAudioMix({ music_path })} />
+      )}
+      <SliderField
+        label="Music level"
+        min={0}
+        max={1}
+        step={0.05}
+        value={mix.music_gain}
+        disabled={!name}
+        onChange={(v) => edits.updateAudioMix({ music_gain: v })}
+        format={percent}
+      />
       <SwitchRow
         label="Auto-duck music"
         hint="Lowers music while you talk"
         checked={mix.auto_duck_music}
+        disabled={!name}
         onChange={(v) => edits.updateAudioMix({ auto_duck_music: v })}
       />
+      {name && <p className="insp-note">Master the studio mix below to hear it in the preview.</p>}
     </InspectorGroup>
   );
 }
@@ -117,6 +248,7 @@ export function AudioTab(ctx: InspectorContext) {
     <>
       <CleanupGroup {...ctx} />
       <LevelsGroup {...ctx} />
+      <MusicGroup {...ctx} />
       <StudioMixGroup {...ctx} />
       <PreviewGroup {...ctx} />
     </>

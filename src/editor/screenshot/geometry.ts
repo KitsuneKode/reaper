@@ -1,6 +1,9 @@
 import type { AnnotationItem } from "../../lib/types";
 import { rectOf, stepRadius, textBox } from "../annotations";
 
+export const PEN_MIN_STEP = 2;
+export const PEN_MAX_POINTS = 4000;
+
 export interface Rect {
   x: number;
   y: number;
@@ -33,7 +36,48 @@ export function spotlightPath(r: Rect, W: number, H: number, rad: number): strin
 }
 
 export function moveAnnotation(a: AnnotationItem, dx: number, dy: number): AnnotationItem {
-  return { ...a, x1: a.x1 + dx, y1: a.y1 + dy, x2: a.x2 + dx, y2: a.y2 + dy };
+  const moved = { ...a, x1: a.x1 + dx, y1: a.y1 + dy, x2: a.x2 + dx, y2: a.y2 + dy };
+  return a.points
+    ? { ...moved, points: a.points.map((p) => ({ x: p.x + dx, y: p.y + dy })) }
+    : moved;
+}
+
+export function constrainSquare(
+  x1: number,
+  y1: number,
+  x: number,
+  y: number,
+  W: number,
+  H: number,
+): { x: number; y: number } {
+  const dx = (x - x1) * W;
+  const dy = (y - y1) * H;
+  const roomX = (dx < 0 ? x1 : 1 - x1) * W;
+  const roomY = (dy < 0 ? y1 : 1 - y1) * H;
+  const side = Math.min(Math.max(Math.abs(dx), Math.abs(dy)), roomX, roomY);
+  return { x: x1 + (Math.sign(dx) || 1) * (side / W), y: y1 + (Math.sign(dy) || 1) * (side / H) };
+}
+
+export function extendPen(
+  a: AnnotationItem,
+  x: number,
+  y: number,
+  W: number,
+  H: number,
+  u: number,
+): AnnotationItem {
+  const points = a.points ?? [];
+  const last = points[points.length - 1];
+  if (last && Math.hypot((x - last.x) * W, (y - last.y) * H) < PEN_MIN_STEP * u) return a;
+  if (points.length >= PEN_MAX_POINTS) return a;
+  return {
+    ...a,
+    points: [...points, { x, y }],
+    x1: Math.min(a.x1, x),
+    y1: Math.min(a.y1, y),
+    x2: Math.max(a.x2, x),
+    y2: Math.max(a.y2, y),
+  };
 }
 
 export function nextStepNumber(annotations: readonly AnnotationItem[]): number {

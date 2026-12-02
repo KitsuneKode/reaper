@@ -99,7 +99,7 @@ function MarksSection({
           value={redactValue}
           onChange={(v) => {
             style.setRedactStyle(v);
-            if (selected?.kind === "blur") onPatchSelected({ text: v });
+            if (selected?.kind === "blur") onPatchSelected({ redact_style: v, text: v });
           }}
           options={REDACT_OPTIONS}
         />
