@@ -251,8 +251,32 @@ fn marker_project_id(contents: &str) -> &str {
         .trim()
 }
 
+/// Launches an internal child process under Linux `PR_SET_PDEATHSIG=SIGTERM` via `setpriv`
+/// (zero `unsafe`), so even a `SIGKILL` of the parent never strands background encoders or
+/// recorders as orphans.
+pub fn pdeathsig_command(program: &str) -> Command {
+    if Path::new("/usr/bin/setpriv").is_file() {
+        let mut cmd = Command::new("/usr/bin/setpriv");
+        cmd.args(["--pdeathsig=TERM", "--", program]);
+        cmd
+    } else {
+        Command::new(program)
+    }
+}
+
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
+        let any_alive = child_running(&mut self.child)
+            || self.webcam_child.as_mut().is_some_and(child_running)
+            || self
+                .extra_monitors
+                .iter_mut()
+                .any(|monitor| child_running(&mut monitor.child));
+        if any_alive {
+            self.stop_children(false);
+        } else {
+            self.stop_telemetry.store(true, Ordering::Relaxed);
+        }
         clear_marker_if_matches(&self.marker_path, &self.project_id);
     }
 }
@@ -376,6 +400,31 @@ struct ActiveReplay {
     ipc_socket: PathBuf,
     output_dir: PathBuf,
     ipc_seq: AtomicU64,
+}
+
+impl ActiveReplay {
+    fn stop_and_reap(&mut self) {
+        if child_running(&mut self.child) {
+            let seq = self.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let ipc_ok = self.ipc_socket.exists()
+                && send_gsr_ipc(&self.ipc_socket, seq, "stop", None, Duration::from_secs(3))
+                    .is_ok();
+            if !ipc_ok {
+                signal_child(&self.child, "-INT");
+            }
+            reap_child(
+                &mut self.child,
+                Instant::now() + Duration::from_millis(1500),
+            );
+        }
+        let _ = fs::remove_file(&self.ipc_socket);
+    }
+}
+
+impl Drop for ActiveReplay {
+    fn drop(&mut self) {
+        self.stop_and_reap();
+    }
 }
 
 type CatalogCallback = Arc<dyn Fn() + Send + Sync>;
@@ -659,16 +708,21 @@ fn is_systemd_user_active() -> bool {
 
 fn spawn_gsr_process(unit_name: &str, args: &[String], stderr_file: File) -> Result<Child, String> {
     if is_systemd_user_active() {
-        if let Ok(mut child) = Command::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "--quiet",
-                &format!("--unit={unit_name}"),
-                "--description=Reaper Screen Recording",
-                "--",
-                "gpu-screen-recorder",
-            ])
+        let mut scoped = Command::new("systemd-run");
+        scoped.args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            &format!("--unit={unit_name}"),
+            "--description=Reaper Screen Recording",
+            "--",
+        ]);
+        if Path::new("/usr/bin/setpriv").is_file() {
+            scoped.args(["/usr/bin/setpriv", "--pdeathsig=TERM", "--"]);
+        }
+        if let Ok(mut child) = scoped
+            .arg("gpu-screen-recorder")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -687,7 +741,7 @@ fn spawn_gsr_process(unit_name: &str, args: &[String], stderr_file: File) -> Res
             }
         }
     }
-    Command::new("gpu-screen-recorder")
+    pdeathsig_command("gpu-screen-recorder")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -700,7 +754,7 @@ fn spawn_v4l2_webcam(device: &str, out_path: &Path) -> Option<Child> {
     if !Path::new(device).exists() {
         return None;
     }
-    Command::new("ffmpeg")
+    pdeathsig_command("ffmpeg")
         .args([
             "-y",
             "-loglevel",
@@ -2016,7 +2070,7 @@ impl RecorderController {
         args.push("-o".into());
         args.push(rdir.to_string_lossy().into_owned());
 
-        let mut child = Command::new("gpu-screen-recorder")
+        let mut child = pdeathsig_command("gpu-screen-recorder")
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2078,24 +2132,7 @@ impl RecorderController {
     pub fn stop_replay(&self) -> Result<RecordingStatus, String> {
         let mut guard = lock_unpoison(&self.replay);
         if let Some(mut rp) = guard.take() {
-            let seq = rp.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let ipc_ok = rp.ipc_socket.exists()
-                && send_gsr_ipc(&rp.ipc_socket, seq, "stop", None, Duration::from_secs(3)).is_ok();
-            if !ipc_ok {
-                let pid = rp.child.id();
-                let _ = Command::new("kill")
-                    .args(["-INT", &pid.to_string()])
-                    .status();
-            }
-            for _ in 0..30 {
-                if let Ok(Some(_)) = rp.child.try_wait() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            let _ = rp.child.kill();
-            let _ = rp.child.wait();
-            let _ = fs::remove_file(&rp.ipc_socket);
+            rp.stop_and_reap();
         }
         drop(guard);
         Ok(self.status())
@@ -2988,5 +3025,42 @@ mod tests {
             "vid-456"
         );
         assert_eq!(marker_project_id("   "), "");
+    }
+
+    #[test]
+    fn pdeathsig_command_executes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let status = pdeathsig_command("true").status()?;
+        assert!(status.success());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_active_replay_stops_and_reaps_child_and_socket(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!(
+            "reaper-replay-drop-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&base)?;
+        let sock = base.join("gsr-replay.sock");
+        fs::write(&sock, "placeholder")?;
+        let child = pdeathsig_command("sleep").arg("30").spawn()?;
+        let pid = child.id();
+        {
+            let _replay = ActiveReplay {
+                child,
+                ipc_socket: sock.clone(),
+                output_dir: base.clone(),
+                ipc_seq: AtomicU64::new(0),
+            };
+        }
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "replay child pid {pid} should be reaped on drop"
+        );
+        assert!(!sock.exists(), "replay socket should be removed on drop");
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

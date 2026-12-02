@@ -39,7 +39,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
@@ -967,11 +967,22 @@ fn show_chip(app: &Application, message: &str, icon: Icon, for_ms: u64) {
     });
 }
 
+fn spawn_reaped(mut cmd: Command) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn show_shot_status(app: &Application, message: &str) {
     if gdk::Display::default().is_none() || !gtk4_layer_shell::is_supported() {
-        let _ = Command::new("notify-send")
-            .args(["Reaper", message])
-            .spawn();
+        let mut cmd = Command::new("notify-send");
+        cmd.args(["Reaper", message]);
+        spawn_reaped(cmd);
         return;
     }
     show_chip(app, message, Icon::Screenshot, 3000);
@@ -995,12 +1006,12 @@ fn show_corner_screenshot_toast(
     toast::show_thumbnail(app, client, source, status);
 }
 
-fn reaper_command() -> Command {
+fn reaper_program() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("reaper-studio");
             if sibling.exists() {
-                return Command::new(sibling);
+                return sibling;
             }
         }
         if let Some(root) = exe
@@ -1010,25 +1021,50 @@ fn reaper_command() -> Command {
         {
             let cli = root.join("bin/reaper");
             if cli.exists() {
-                return Command::new(cli);
+                return cli;
             }
         }
     }
-    Command::new("reaper-studio")
+    PathBuf::from("reaper-studio")
+}
+
+pub(crate) fn reaper_command() -> Command {
+    Command::new(reaper_program())
 }
 
 pub(crate) fn open_studio_window() {
     open_studio_project(None);
 }
 
-/// Opens Studio, on `project` when it is a safe project id.
+/// Opens Studio in its own collected systemd user scope so it outlives the overlay and never
+/// leaves a zombie child process behind.
 pub(crate) fn open_studio_project(project: Option<&str>) {
-    let mut cmd = reaper_command();
-    cmd.arg("studio");
-    if let Some(id) = project.filter(|id| bridge_client::valid_project_id(id)) {
-        cmd.args(["--project", id]);
+    let program = reaper_program();
+    let project_id = project.filter(|id| bridge_client::valid_project_id(id));
+    let mut scoped = Command::new("systemd-run");
+    scoped
+        .args(["--user", "--scope", "--collect", "--quiet", "--"])
+        .arg(&program)
+        .arg("studio");
+    if let Some(id) = project_id {
+        scoped.args(["--project", id]);
     }
-    let _ = cmd.spawn();
+    scoped
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = scoped.spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return;
+    }
+    let mut fallback = Command::new(program);
+    fallback.arg("studio");
+    if let Some(id) = project_id {
+        fallback.args(["--project", id]);
+    }
+    spawn_reaped(fallback);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1245,7 +1281,18 @@ fn idle_exit_arg(args: &[String]) -> u64 {
 /// so clicks on the transparent corners reach whatever is underneath.
 fn pill_input_bands(width: f64, height: f64) -> Vec<(i32, i32, i32, i32)> {
     let [((x, y, w, h), (rl, rr)), _] = glass::pill_geometry(width, height, EAR_WIDTH);
+    let max_x = width.ceil() as i32;
+    let max_y = height.ceil() as i32;
     glass::silhouette_bands((x - 1.0, y - 1.0, w + 2.0, h + 2.0), rl + 1.0, rr + 1.0)
+        .into_iter()
+        .filter_map(|(bx, by, bw, bh)| {
+            let x0 = bx.clamp(0, max_x);
+            let y0 = by.clamp(0, max_y);
+            let x1 = (bx + bw).clamp(0, max_x);
+            let y1 = (by + bh).clamp(0, max_y);
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+        })
+        .collect()
 }
 
 /// Returns the pill silhouette's input bands, or `None` when the widget has not yet been
@@ -1259,29 +1306,57 @@ fn effective_input_bands(width: f64, height: f64) -> Option<Vec<(i32, i32, i32, 
     (!bands.is_empty()).then_some(bands)
 }
 
-fn update_input_region(window: &ApplicationWindow, hit: &impl IsA<Widget>, popover_open: bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputRegionKey {
+    Full,
+    Bands { ox: i32, oy: i32, w: i32, h: i32 },
+}
+
+fn update_input_region(
+    window: &ApplicationWindow,
+    hit: &impl IsA<Widget>,
+    popover_open: bool,
+    last: &Rc<Cell<Option<InputRegionKey>>>,
+) {
     let Some(surface) = window.surface() else {
         return;
     };
-    if popover_open {
-        surface.set_input_region(None);
+    let next = if popover_open {
+        None
+    } else {
+        hit.compute_bounds(window).and_then(|bounds| {
+            let w = f64::from(bounds.width());
+            let h = f64::from(bounds.height());
+            let bands = effective_input_bands(w, h)?;
+            let ox = bounds.x().floor() as i32;
+            let oy = bounds.y().floor() as i32;
+            let key = InputRegionKey::Bands {
+                ox,
+                oy,
+                w: w.round() as i32,
+                h: h.round() as i32,
+            };
+            Some((key, ox, oy, bands))
+        })
+    };
+    let key = next.as_ref().map_or(InputRegionKey::Full, |n| n.0);
+    if last.get() == Some(key) {
         return;
     }
-    let Some(bounds) = hit.compute_bounds(window) else {
-        surface.set_input_region(None);
-        return;
-    };
-    let Some(bands) = effective_input_bands(f64::from(bounds.width()), f64::from(bounds.height()))
-    else {
-        surface.set_input_region(None);
-        return;
-    };
-    let (ox, oy) = (bounds.x().floor() as i32, bounds.y().floor() as i32);
-    let region = cairo::Region::create();
-    for (x, y, w, h) in bands {
-        let _ = region.union_rectangle(&cairo::RectangleInt::new(ox + x, oy + y, w, h));
+    match next {
+        Some((_, ox, oy, bands)) => {
+            let region = cairo::Region::create();
+            for (x, y, w, h) in bands {
+                let _ = region.union_rectangle(&cairo::RectangleInt::new(ox + x, oy + y, w, h));
+            }
+            surface.set_input_region(Some(&region));
+        }
+        None => surface.set_input_region(None),
     }
-    surface.set_input_region(Some(&region));
+    last.set(Some(key));
+    // GTK4 defers wl_surface.set_input_region until the next surface commit; scheduling a single
+    // draw flushes the updated region immediately without looping (key deduplicates).
+    window.queue_draw();
 }
 
 fn make_pop_heading(text: &str) -> Label {
@@ -1796,7 +1871,7 @@ fn rebuild_pins_popover(
         make_pop_item(
             Some(Icon::Close),
             "Hide pill",
-            Some("Esc · reaper pill brings it back"),
+            Some("Super+Shift+K or reaper pill brings it back"),
             false,
         ),
         move || {
@@ -1859,7 +1934,7 @@ fn rebuild_ear_popover(
         make_pop_item(
             Some(Icon::Close),
             "Hide pill",
-            Some("Esc · reaper pill brings it back"),
+            Some("Super+Shift+K or reaper pill brings it back"),
             false,
         ),
         move || {
@@ -2395,10 +2470,12 @@ fn build_ui(
     body.add_named(&rec_box, Some("rec"));
     body.add_named(&compact_box, Some("compact"));
 
+    let last_input_region: Rc<Cell<Option<InputRegionKey>>> = Rc::new(Cell::new(None));
     let refresh_ui: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
         let window = window.clone();
         let hit = glass_overlay.clone();
+        let last_region = Rc::clone(&last_input_region);
         let glass_bg = glass_bg.clone();
         let body = body.clone();
         let sources = source_buttons.clone();
@@ -2483,7 +2560,10 @@ fn build_ui(
             let win = window.clone();
             let hit = hit.clone();
             let open = st.popover_open;
-            glib::idle_add_local_once(move || update_input_region(&win, &hit, open));
+            let last_region = Rc::clone(&last_region);
+            glib::idle_add_local_once(move || {
+                update_input_region(&win, &hit, open, &last_region);
+            });
         })
     };
 
@@ -2517,14 +2597,21 @@ fn build_ui(
     {
         let hit = glass_overlay.clone();
         let st = Rc::clone(&state);
+        let last_region = Rc::clone(&last_input_region);
         window.connect_map(move |win| {
+            last_region.set(None);
             if let Some(surface) = win.surface() {
                 surface.set_input_region(None);
+                last_region.set(Some(InputRegionKey::Full));
+                win.queue_draw();
             }
             let win = win.clone();
             let hit = hit.clone();
             let open = st.borrow().popover_open;
-            glib::idle_add_local_once(move || update_input_region(&win, &hit, open));
+            let last_region = Rc::clone(&last_region);
+            glib::idle_add_local_once(move || {
+                update_input_region(&win, &hit, open, &last_region);
+            });
         });
     }
     {
@@ -2532,6 +2619,7 @@ fn build_ui(
         let hit = glass_overlay.clone();
         let st = Rc::clone(&state);
         let pos = Rc::clone(&pos);
+        let last_region = Rc::clone(&last_input_region);
         glass_bg.connect_resize(move |_, _, _| {
             if let (Some(p), Some(m)) = (pos.get(), monitor_size(&win)) {
                 let clamped = clamp_pos(p, m, (win.width(), win.height()));
@@ -2543,7 +2631,10 @@ fn build_ui(
             let win = win.clone();
             let hit = hit.clone();
             let open = st.borrow().popover_open;
-            glib::idle_add_local_once(move || update_input_region(&win, &hit, open));
+            let last_region = Rc::clone(&last_region);
+            glib::idle_add_local_once(move || {
+                update_input_region(&win, &hit, open, &last_region);
+            });
         });
     }
 
@@ -2623,13 +2714,14 @@ fn build_ui(
             let win = window.clone();
             let hit = glass_overlay.clone();
             let st = Rc::clone(&state);
+            let last_region = Rc::clone(&last_input_region);
             Rc::new(move || {
                 if let Some(ear) = ear.upgrade() {
                     ear.set_cursor_from_name(Some("grab"));
                     ear.set_has_tooltip(true);
                 }
                 let pop_open = st.borrow().popover_open;
-                update_input_region(&win, &hit, pop_open);
+                update_input_region(&win, &hit, pop_open, &last_region);
             })
         };
         {
@@ -2646,6 +2738,7 @@ fn build_ui(
             let samples = Rc::clone(&samples);
             let step = Rc::clone(&step);
             let generation = Rc::clone(&drag_generation);
+            let last_region = Rc::clone(&last_input_region);
             drag.connect_drag_begin(move |gesture, start_x, start_y| {
                 gesture.set_state(EventSequenceState::Claimed);
                 latest.set(None);
@@ -2663,7 +2756,7 @@ fn build_ui(
                 }
                 origin.set(pos.get());
                 anchor.set(pos.get().zip(hypr::cursor_pos()));
-                update_input_region(&win, &hit, true);
+                update_input_region(&win, &hit, true, &last_region);
                 if let Some(ear) = ear.upgrade() {
                     ear.set_has_tooltip(false);
                     ear.set_cursor_from_name(Some("grabbing"));
@@ -2816,6 +2909,7 @@ fn build_ui(
         let st = Rc::clone(&state);
         let win = window.clone();
         let hit = glass_overlay.clone();
+        let last_region = Rc::clone(&last_input_region);
         pop.connect_show(move |_| {
             {
                 let mut s = st.borrow_mut();
@@ -2823,18 +2917,20 @@ fn build_ui(
                 s.last_visible_at = Instant::now();
             }
             win.set_keyboard_mode(KeyboardMode::OnDemand);
-            update_input_region(&win, &hit, true);
+            update_input_region(&win, &hit, true, &last_region);
             on_show();
         });
         let st = Rc::clone(&state);
         let win = window.clone();
         let hit = glass_overlay.clone();
+        let last_region = Rc::clone(&last_input_region);
         pop.connect_closed(move |_| {
             st.borrow_mut().popover_open = false;
             win.set_keyboard_mode(KeyboardMode::None);
             let w = win.clone();
             let h = hit.clone();
-            glib::idle_add_local_once(move || update_input_region(&w, &h, false));
+            let lr = Rc::clone(&last_region);
+            glib::idle_add_local_once(move || update_input_region(&w, &h, false, &lr));
         });
     };
 
@@ -3707,6 +3803,21 @@ mod tests {
     fn one_scheduler_moves_a_drag() {
         assert_eq!(drag_cadence(true), DragCadence::Ticker);
         assert_eq!(drag_cadence(false), DragCadence::Motion);
+    }
+
+    #[test]
+    fn input_region_bands_stay_in_bounds_and_reject_unlaid_out_sizes() {
+        assert_eq!(effective_input_bands(0.0, 0.0), None);
+        assert_eq!(effective_input_bands(12.0, 12.0), None);
+        let bands = effective_input_bands(463.0, 44.0).unwrap_or_default();
+        assert!(!bands.is_empty());
+        for (x, y, w, h) in &bands {
+            assert!(*x >= 0 && *y >= 0 && *w > 0 && *h > 0);
+            assert!(*x + *w <= 463 && *y + *h <= 44);
+        }
+        assert!(bands
+            .iter()
+            .any(|&(x, y, w, h)| x <= 230 && x + w >= 231 && y <= 22 && y + h >= 23));
     }
 
     #[test]

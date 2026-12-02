@@ -456,6 +456,15 @@ pub fn show_thumbnail(
         });
     }
     win.add_controller(motion);
+    {
+        let image = Rc::clone(&image);
+        let texture = Rc::clone(&texture);
+        win.connect_close_request(move |_| {
+            image.borrow_mut().take();
+            texture.borrow_mut().take();
+            glib::Propagation::Proceed
+        });
+    }
     win.present();
     if !status.is_empty() {
         flash(&note_ref, status);

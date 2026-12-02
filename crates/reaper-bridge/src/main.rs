@@ -363,13 +363,13 @@ struct AudioSelection {
 }
 
 fn pick_audio() -> AudioSelection {
-    let mut zenity = Command::new("zenity");
+    let mut zenity = reaper_core::capture::pdeathsig_command("zenity");
     zenity.args([
         "--file-selection",
         "--title=Choose background music",
         "--file-filter=Audio files | *.mp3 *.wav *.flac *.ogg *.m4a *.opus",
     ]);
-    let mut kdialog = Command::new("kdialog");
+    let mut kdialog = reaper_core::capture::pdeathsig_command("kdialog");
     kdialog.args([
         "--getopenfilename",
         ".",
@@ -2067,7 +2067,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
     let addr = format!("127.0.0.1:{port}");
-    let server = Server::http(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    let server = Arc::new(Server::http(&addr).map_err(|e| format!("bind {addr}: {e}"))?);
     let api_token = generate_token()?;
     let session_secret = random_hex(24)?;
     let token_path = write_token_file(&api_token);
@@ -2126,6 +2126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let watch = Arc::clone(&state);
         let heavy = Arc::clone(&limits.heavy);
+        let server_watch = Arc::clone(&server);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(15));
             let st = watch.ctrl.status();
@@ -2140,7 +2141,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let last = watch.last_activity_secs.load(Ordering::Relaxed);
             if watchdog_should_exit(*active_jobs, last, epoch_secs(), idle_secs) {
                 eprintln!("reaper-bridge: idle for {idle_secs}s, exiting cleanly");
-                std::process::exit(0);
+                server_watch.unblock();
+                break;
             }
         });
     }

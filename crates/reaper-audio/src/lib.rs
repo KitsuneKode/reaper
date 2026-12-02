@@ -373,7 +373,13 @@ fn encode_opus_from_f32(
     edl: &EditDecisionList,
     out_opus: &Path,
 ) -> Result<()> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
+        let mut c = Command::new("/usr/bin/setpriv");
+        c.args(["--pdeathsig=TERM", "--", "ffmpeg"]);
+        c
+    } else {
+        Command::new("ffmpeg")
+    };
     cmd.args([
         "-y",
         "-loglevel",
@@ -408,6 +414,9 @@ fn encode_opus_from_f32(
         .and_then(|stdin| {
             write_pcm_f32le(stdin, interleaved).context("failed writing PCM to ffmpeg")
         });
+    if write_result.is_err() {
+        let _ = child.kill();
+    }
     let status = child.wait();
     write_result?;
     let st = status?;
