@@ -361,6 +361,19 @@ pub fn media_dir() -> PathBuf {
     dir
 }
 
+pub fn owned_media_path(raw: &str) -> Option<PathBuf> {
+    owned_media_path_in(&media_dir(), raw)
+}
+
+fn owned_media_path_in(mdir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let canon_mdir = mdir.canonicalize().ok()?;
+    let canon = Path::new(raw).canonicalize().ok()?;
+    (canon.starts_with(&canon_mdir) && canon.is_file()).then_some(canon)
+}
+
 pub fn projects_dir() -> PathBuf {
     let dir = data_dir().join("projects");
     ensure_private_dir(&dir);
@@ -592,7 +605,7 @@ pub fn load_project_telemetry(
             if let Some(inline) = v.telemetry {
                 return Ok(Some(inline));
             }
-            let Some(tpath) = v.telemetry_path else {
+            let Some(tpath) = v.telemetry_path.as_deref().and_then(owned_media_path) else {
                 return Ok(None);
             };
             let raw = fs::read_to_string(&tpath)?;
@@ -769,6 +782,24 @@ pub fn list_projects(dir: &Path) -> Vec<ProjectSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_media_path_rejects_files_outside_media_dir() {
+        let root = std::env::temp_dir().join(format!("reaper-owned-{}", Uuid::new_v4()));
+        let mdir = root.join("media");
+        fs::create_dir_all(&mdir).unwrap();
+        let inside = mdir.join("a.peaks.json");
+        let outside = root.join("secret.txt");
+        fs::write(&inside, "[]").unwrap();
+        fs::write(&outside, "secret").unwrap();
+        let sneaky = mdir.join("..").join("secret.txt");
+        assert!(owned_media_path_in(&mdir, inside.to_str().unwrap()).is_some());
+        assert!(owned_media_path_in(&mdir, outside.to_str().unwrap()).is_none());
+        assert!(owned_media_path_in(&mdir, sneaky.to_str().unwrap()).is_none());
+        assert!(owned_media_path_in(&mdir, "").is_none());
+        assert!(owned_media_path_in(&mdir, mdir.to_str().unwrap()).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn roundtrip_screenshot_project_preserves_editable_annotations() {

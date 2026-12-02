@@ -12,13 +12,13 @@ pub use ai_cut::{
 };
 pub use cameras::{list_cameras, CameraDevice, CameraInventory};
 pub use capture::{
-    CaptureCapabilities, CaptureMode, CaptureSource, RecordStartOptions, RecorderController,
+    background_jobs_running, CaptureCapabilities, CaptureMode, CaptureSource, RecordStartOptions, RecorderController,
     RecordingStatus, ReplayOptions, ScreenshotOptions,
 };
 pub use export::{build_nvenc_export_args, ExportOptions, ExportPreset, ExportResult};
 pub use hypr::{HyprClient, HyprMonitor, Rect};
 pub use project::{
-    AnnotationItem, BackdropConfig, ChapterMarker, FrameStyle, ProjectKind, ProjectSummary,
+    owned_media_path, AnnotationItem, BackdropConfig, ChapterMarker, FrameStyle, ProjectKind, ProjectSummary,
     ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
 pub use telemetry::{
