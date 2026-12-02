@@ -130,6 +130,7 @@ export function useVideoPlayer({
   const holdRef = useRef<HoldState>(IDLE_HOLD);
   const volumeRef = useRef(0.9);
   const mutedRef = useRef(false);
+  const voiceMuteRef = useRef(false);
   const mixActiveRef = useRef(Boolean(mixAudioSrc));
   const trackWidthRef = useRef(800);
   const tlZoomRef = useRef(1);
@@ -257,7 +258,7 @@ export function useVideoPlayer({
       if (vid) {
         vid.playbackRate = rate;
         vid.volume = volumeRef.current;
-        vid.muted = mutedRef.current || mixActiveRef.current;
+        vid.muted = mutedRef.current || mixActiveRef.current || voiceMuteRef.current;
       }
       eachMonitor(monitorVideosRef.current, (mv) => {
         mv.playbackRate = rate;
@@ -267,10 +268,18 @@ export function useVideoPlayer({
       if (mix) {
         mix.playbackRate = rate / Math.max(0.25, speed);
         mix.volume = volumeRef.current;
-        mix.muted = mutedRef.current || !mixActiveRef.current;
+        mix.muted = mutedRef.current || !mixActiveRef.current || voiceMuteRef.current;
       }
     },
     [playbackRate],
+  );
+
+  const setVoiceMute = useCallback(
+    (on: boolean) => {
+      voiceMuteRef.current = on;
+      applyMediaRate();
+    },
+    [applyMediaRate],
   );
 
   const stepFrames = useCallback(
@@ -585,6 +594,7 @@ export function useVideoPlayer({
     shuttle,
     isMoving,
     applyMediaRate,
+    setVoiceMute,
     beginHold,
     endHold,
     holdSource,

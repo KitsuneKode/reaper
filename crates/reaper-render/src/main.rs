@@ -128,10 +128,13 @@ fn source_audio_streams(path: &Path) -> Result<usize> {
 }
 
 fn has_unmuted_audio(proj: &VideoProject, count: usize) -> bool {
+    let cfg = &proj.audio_mix;
+    if cfg.voiceovers.iter().any(|v| v.gain > 0.0) {
+        return true;
+    }
     if count == 0 {
         return false;
     }
-    let cfg = &proj.audio_mix;
     let music = cfg.music_gain != 0.0 && cfg.music_path.as_ref().is_some_and(|p| !p.is_empty());
     if proj.audio_tracks.len() != count {
         return music || cfg.system_gain != 0.0 || cfg.mic_gain != 0.0;
@@ -469,10 +472,11 @@ fn render_video_gpu(
     let source = Path::new(&proj.video_path);
     let audio = if preset != "gif" && has_unmuted_audio(proj, source_audio_streams(source)?) {
         let temp = TempFile::unique("reaper-render-audio", "opus")?;
+        let mix = reaper_core::project::owned_voiceovers(&proj.audio_mix);
         reaper_audio::render_studio_mix_with_tracks(
             source,
             &edl,
-            &proj.audio_mix,
+            &mix,
             &proj.audio_tracks,
             &temp.path,
         )

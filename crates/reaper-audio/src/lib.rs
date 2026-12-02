@@ -30,6 +30,20 @@ pub struct AudioMixConfig {
     pub music_gain: f32,
     #[serde(default = "default_true")]
     pub auto_duck_music: bool,
+    #[serde(default)]
+    pub voiceovers: Vec<VoiceOverClip>,
+}
+
+/// A narration take recorded in the Studio, placed on the source timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceOverClip {
+    pub id: String,
+    pub path: String,
+    pub start_ms: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default = "default_gain")]
+    pub gain: f32,
 }
 
 fn default_true() -> bool {
@@ -57,6 +71,7 @@ impl Default for AudioMixConfig {
             music_path: None,
             music_gain: 0.25,
             auto_duck_music: true,
+            voiceovers: Vec::new(),
         }
     }
 }
@@ -422,6 +437,30 @@ fn decode_studio_tracks(
     Ok((system, mic))
 }
 
+/// Lays narration takes onto the source timeline, cleaned like the mic and scaled by their gain.
+pub fn place_voiceovers(clips: &[VoiceOverClip], source_len: usize) -> Result<Vec<f32>> {
+    if clips.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0.0f32; source_len];
+    for clip in clips.iter().filter(|c| c.gain > 0.0 && !c.path.is_empty()) {
+        let mut pcm = decode_audio_stream_f32(Path::new(&clip.path), 0)
+            .with_context(|| format!("failed to decode voice-over {}", clip.id))?;
+        apply_highpass_80hz(&mut pcm);
+        apply_rnnoise_stereo(&mut pcm);
+        apply_vocal_compressor(&mut pcm);
+        let offset = (clip.start_ms as usize * SAMPLE_RATE as usize / 1000) * CHANNELS;
+        let end = offset + pcm.len();
+        if out.len() < end {
+            out.resize(end, 0.0);
+        }
+        for (dst, src) in out[offset..end].iter_mut().zip(pcm) {
+            *dst += src * clip.gain;
+        }
+    }
+    Ok(out)
+}
+
 /// Renders the Studio audio mix for a source without track-role metadata.
 pub fn render_studio_mix(
     video_path: &Path,
@@ -441,7 +480,8 @@ pub fn render_studio_mix_with_tracks(
     out_opus: &Path,
 ) -> Result<f64> {
     let (mut sys, mut mic) = decode_studio_tracks(video_path, audio_tracks)?;
-    if sys.is_empty() && mic.is_empty() {
+    let narration = place_voiceovers(&cfg.voiceovers, sys.len().max(mic.len()))?;
+    if sys.is_empty() && mic.is_empty() && narration.is_empty() {
         bail!("video has no audio streams");
     }
 
@@ -462,13 +502,17 @@ pub fn render_studio_mix_with_tracks(
     }
     let mic = assemble_edl_audio(&mic, edl);
     let sys = assemble_edl_audio(&sys, edl);
+    let narration = assemble_edl_audio(&narration, edl);
 
-    let len = mic.len().max(sys.len());
+    let len = mic.len().max(sys.len()).max(narration.len());
     let mut mixed = vec![0.0f32; len];
-    for (i, out_s) in mixed.iter_mut().enumerate() {
+    let mut voice = vec![0.0f32; len];
+    for (i, (out_s, voice_s)) in mixed.iter_mut().zip(voice.iter_mut()).enumerate() {
         let s = sys.get(i).copied().unwrap_or(0.0) * cfg.system_gain;
         let m = mic.get(i).copied().unwrap_or(0.0) * mic_gain;
-        *out_s = s + m;
+        let n = narration.get(i).copied().unwrap_or(0.0);
+        *voice_s = m + n;
+        *out_s = s + m + n;
     }
 
     if cfg.music_gain > 0.0 {
@@ -477,7 +521,7 @@ pub fn render_studio_mix_with_tracks(
                 .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
             mix_with_ducked_music(
                 &mut mixed,
-                if mic_gain > 0.0 { &mic } else { &[] },
+                &voice,
                 &music_pcm,
                 cfg.music_gain,
                 cfg.auto_duck_music,
@@ -543,6 +587,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn voiceover_lands_at_its_start_and_is_silent_before() -> Result<()> {
+        let fixture = AudioFixture::new()?;
+        let input = fixture.sine_wave()?;
+        let clip = VoiceOverClip {
+            id: "vo-1".into(),
+            path: input.to_string_lossy().into_owned(),
+            start_ms: 500,
+            duration_ms: 2000,
+            gain: 1.0,
+        };
+        let placed = place_voiceovers(std::slice::from_ref(&clip), 0)?;
+        let lead = (SAMPLE_RATE as usize / 2) * CHANNELS;
+        assert!(placed.len() >= lead + SAMPLE_RATE as usize * CHANNELS);
+        assert!(placed[..lead].iter().all(|v| *v == 0.0));
+        let peak = placed[lead..].iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.05, "voice-over should be audible, peak {peak}");
+
+        let muted = VoiceOverClip { gain: 0.0, ..clip };
+        assert!(place_voiceovers(&[muted], 10)?.iter().all(|v| *v == 0.0));
+        assert!(place_voiceovers(&[], 10)?.is_empty());
+        Ok(())
     }
 
     #[test]
