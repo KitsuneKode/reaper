@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useRef, useState } from "react";
+import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
 import type { VideoProject } from "../../lib/types";
 import { applyVideoPatch, patchKey, shouldCoalesce } from "./projectEdits";
 
@@ -57,7 +57,12 @@ export function useVideoHistory(
   const undo = useCallback(() => travel(undoRef.current, redoRef.current, "Undo"), [travel]);
   const redo = useCallback(() => travel(redoRef.current, undoRef.current, "Redo"), [travel]);
 
-  return { updateProject, undo, redo, canUndo: counts.undo > 0, canRedo: counts.redo > 0 };
+  const canUndo = counts.undo > 0;
+  const canRedo = counts.redo > 0;
+  return useMemo(
+    () => ({ updateProject, undo, redo, canUndo, canRedo }),
+    [updateProject, undo, redo, canUndo, canRedo],
+  );
 }
 
 export type VideoHistory = ReturnType<typeof useVideoHistory>;

@@ -18,14 +18,19 @@ if grep -rq "agentation" "$ROOT/dist"; then
 fi
 echo "  ✓ dist/ is clean (zero agentation bytes)"
 
-step "Zero-spawn CLI status & setup dry-run contract"
+step "Zero-spawn CLI status, setup dry-run & Electron syntax contract"
 status_json=$("$ROOT/bin/reaper" status --json)
 waybar_json=$("$ROOT/bin/reaper" status --waybar)
 printf '%s\n' "$status_json" | grep -q '"version":1'
 printf '%s\n' "$waybar_json" | grep -q '"class":'
 "$ROOT/bin/reaper" setup hyprland --dry-run >/dev/null
 "$ROOT/bin/reaper" setup auto --dry-run >/dev/null
-echo "  ✓ status --json, status --waybar, and setup --dry-run verified"
+"$ROOT/bin/reaper" setup waybar >/dev/null
+if command -v node >/dev/null 2>&1; then
+  node --check "$ROOT/electron/main.mjs"
+  node --check "$ROOT/electron/preload.cjs"
+fi
+echo "  ✓ status --json, status --waybar, setup dry-runs, and Electron syntax verified"
 
 step "Ephemeral real-bridge API contract suite"
 bun run "$ROOT/scripts/verify-bridge-contract.ts"

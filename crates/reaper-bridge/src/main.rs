@@ -4,8 +4,8 @@ use reaper_core::ai_cut::{
 };
 use reaper_core::cameras::list_cameras;
 use reaper_core::capture::{
-    copy_png_bytes_to_clipboard, RecordStartOptions, RecorderController, ReplayOptions,
-    ScreenshotOptions,
+    copy_png_bytes_to_clipboard, RecordStartOptions, RecorderController, RecordingStatus,
+    ReplayOptions, ScreenshotOptions,
 };
 use reaper_core::export::{export_video, ExportOptions, ExportPreset};
 use reaper_core::project::{
@@ -15,13 +15,16 @@ use reaper_core::project::{
     FrameStyle, ReaperProject, SaveError, VideoProject, VideoTrimRange, WebcamConfig,
 };
 use reaper_core::telemetry::ZoomKeyframe;
-use serde::Deserialize;
+use rustix::{fs as unix_fs, net};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -34,6 +37,10 @@ const EVENT_INTERVAL: Duration = Duration::from_millis(400);
 const MIX_SAVE_ATTEMPTS: usize = 4;
 const CODE_TTL_SECS: u64 = 30;
 const MAX_PENDING_CODES: usize = 32;
+const OVERLAY_WRITE_TIMEOUT: Duration = Duration::from_millis(300);
+const OVERLAY_ACK_TIMEOUT: Duration = Duration::from_millis(400);
+const AUDIO_DIALOG_TIMEOUT: Duration = Duration::from_secs(120);
+const AUDIO_DIALOG_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Deserialize)]
 struct SavePngPayload {
@@ -247,6 +254,150 @@ fn write_unique_png(
     Err("could not allocate unique screenshot filename".into())
 }
 
+fn send_overlay_command(path: &Path, command: &[u8]) -> io::Result<()> {
+    let addr = net::SocketAddrUnix::new(path)?;
+    let fd = net::socket_with(
+        net::AddressFamily::UNIX,
+        net::SocketType::STREAM,
+        net::SocketFlags::NONBLOCK | net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::connect(&fd, &addr)?;
+    let mut stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(OVERLAY_WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(OVERLAY_ACK_TIMEOUT))?;
+    stream.write_all(command)?;
+    let _ = stream.read(&mut [0; 32])?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct OverlayCapture {
+    path: Option<PathBuf>,
+    active: Mutex<usize>,
+}
+
+impl OverlayCapture {
+    fn from_runtime_dir() -> Self {
+        Self {
+            path: std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| PathBuf::from(dir).join("reaper/overlay.sock")),
+            ..Self::default()
+        }
+    }
+
+    fn notify(&self, command: &[u8]) {
+        if let Some(path) = &self.path {
+            let _ = send_overlay_command(path, command);
+        }
+    }
+
+    fn hide(self: &Arc<Self>) -> HiddenOverlay {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *active == 0 {
+            self.notify(b"hide-for-capture\n");
+        }
+        *active += 1;
+        HiddenOverlay(Arc::clone(self))
+    }
+}
+
+struct HiddenOverlay(Arc<OverlayCapture>);
+
+impl Drop for HiddenOverlay {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active -= 1;
+        if *active == 0 {
+            self.0.notify(b"restore-after-capture\n");
+        }
+    }
+}
+
+fn run_audio_dialog(mut command: Command, timeout: Duration) -> io::Result<Option<String>> {
+    let mut output = File::from(unix_fs::memfd_create(
+        "reaper-audio-dialog",
+        unix_fs::MemfdFlags::CLOEXEC,
+    )?);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Ok(None),
+            result => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if result.is_err() || remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                std::thread::sleep(AUDIO_DIALOG_POLL.min(remaining));
+            }
+        }
+    }
+    output.rewind()?;
+    let mut path = String::new();
+    output.take(8192).read_to_string(&mut path)?;
+    let selected = path.strip_suffix('\n').filter(|p| !p.is_empty());
+    Ok(selected.map(str::to_owned))
+}
+
+#[derive(Serialize)]
+struct AudioSelection {
+    supported: bool,
+    path: Option<String>,
+}
+
+fn pick_audio() -> AudioSelection {
+    let mut zenity = Command::new("zenity");
+    zenity.args([
+        "--file-selection",
+        "--title=Choose background music",
+        "--file-filter=Audio files | *.mp3 *.wav *.flac *.ogg *.m4a *.opus",
+    ]);
+    let mut kdialog = Command::new("kdialog");
+    kdialog.args([
+        "--getopenfilename",
+        ".",
+        "*.mp3 *.wav *.flac *.ogg *.m4a *.opus|Audio files",
+        "--title",
+        "Choose background music",
+    ]);
+    pick_audio_with([zenity, kdialog])
+}
+
+fn pick_audio_with(commands: [Command; 2]) -> AudioSelection {
+    for command in commands {
+        match run_audio_dialog(command, AUDIO_DIALOG_TIMEOUT) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => {
+                return AudioSelection {
+                    supported: true,
+                    path: result.ok().flatten(),
+                }
+            }
+        }
+    }
+    AudioSelection {
+        supported: false,
+        path: None,
+    }
+}
+
 #[derive(Default)]
 struct OpenState {
     seq: u64,
@@ -255,25 +406,48 @@ struct OpenState {
 
 #[derive(Default)]
 struct Admission {
-    active: AtomicUsize,
+    active: Mutex<usize>,
 }
 
-struct Permit(Arc<Admission>);
+struct Permit {
+    admission: Arc<Admission>,
+    activity: Option<Arc<BridgeState>>,
+}
 
 impl Admission {
-    fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<Permit> {
+    fn active(&self) -> std::sync::MutexGuard<'_, usize> {
         self.active
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < limit).then_some(count + 1)
-            })
-            .ok()?;
-        Some(Permit(Arc::clone(self)))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn try_acquire(
+        self: &Arc<Self>,
+        limit: usize,
+        activity: Option<&Arc<BridgeState>>,
+    ) -> Option<Permit> {
+        let mut active = self.active();
+        if *active >= limit {
+            return None;
+        }
+        *active += 1;
+        if let Some(state) = activity {
+            state.touch();
+        }
+        Some(Permit {
+            admission: Arc::clone(self),
+            activity: activity.cloned(),
+        })
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        let mut active = self.admission.active();
+        if let Some(state) = &self.activity {
+            state.touch();
+        }
+        *active -= 1;
     }
 }
 
@@ -293,6 +467,7 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
         Method::Post
             if path.starts_with("/api/export/")
                 || path == "/api/audio/mix"
+                || path == "/api/dialog/pick-audio"
                 || path == "/api/agent/compose"
                 || (path.starts_with("/api/projects/")
                     && (path.ends_with("/analyze") || path.ends_with("/audio-mix"))) =>
@@ -321,6 +496,8 @@ impl StatusEvents {
 
 struct BridgeState {
     ctrl: RecorderController,
+    overlay: Arc<OverlayCapture>,
+    recording_overlay: Mutex<Option<HiddenOverlay>>,
     port: u16,
     api_token: String,
     session_secret: String,
@@ -332,6 +509,39 @@ struct BridgeState {
 }
 
 impl BridgeState {
+    fn start_recording(&self, opts: RecordStartOptions) -> Result<RecordingStatus, String> {
+        let mut recording = self
+            .recording_overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let overlay = self.overlay.hide();
+        let status = self.ctrl.start_recording(opts)?;
+        if status.recording {
+            *recording = Some(overlay);
+        }
+        Ok(status)
+    }
+
+    fn stop_recording(&self) -> Result<VideoProject, String> {
+        let mut recording = self
+            .recording_overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = self.ctrl.stop_recording();
+        if result.is_ok() || self.ctrl.status().phase == "idle" {
+            recording.take();
+        }
+        result
+    }
+
+    fn restore_overlay_on_recording_exit(&self) {
+        if let Ok(mut recording) = self.recording_overlay.try_lock() {
+            if recording.is_some() && self.ctrl.status().phase == "idle" {
+                recording.take();
+            }
+        }
+    }
+
     fn touch(&self) {
         self.last_activity_secs
             .store(epoch_secs(), Ordering::Relaxed);
@@ -920,6 +1130,7 @@ fn publish_preview_mix(
         if !unchanged_audio(&current) {
             return Err(SaveError::Conflict { current: rev });
         }
+        current.audio_mix = cfg.clone();
         current.preview_audio_path = Some(preview.to_string_lossy().into_owned());
         result = save_project_cas(projects, &ReaperProject::Video(current), Some(rev));
         if !matches!(result, Err(SaveError::Conflict { .. })) {
@@ -1258,6 +1469,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         (Method::Get, "/api/windows") => json_ok(&state.ctrl.windows(), origin_ref),
         (Method::Get, "/api/cameras") => json_ok(&list_cameras(), origin_ref),
         (Method::Get, "/api/audio") => json_ok(&state.ctrl.audio_inventory(), origin_ref),
+        (Method::Post, "/api/dialog/pick-audio") => json_ok(&pick_audio(), origin_ref),
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
         (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
         (Method::Get, p) if p.starts_with("/api/projects/") && p.ends_with("/peaks") => {
@@ -1374,23 +1586,29 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             }
         }
         (Method::Post, "/api/screenshot") => match serde_json::from_str::<ScreenshotOptions>(&body) {
-            Ok(opts) => match state.ctrl.take_screenshot(opts) {
-                Ok(shot) => {
-                    state.bump_catalog();
-                    json_ok(&shot, origin_ref)
+            Ok(opts) => {
+                let res = {
+                    let _hidden = state.overlay.hide();
+                    state.ctrl.take_screenshot(opts)
+                };
+                match res {
+                    Ok(shot) => {
+                        state.bump_catalog();
+                        json_ok(&shot, origin_ref)
+                    }
+                    Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
                 }
-                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
-            },
+            }
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
         (Method::Post, "/api/record/start") => match serde_json::from_str::<RecordStartOptions>(&body) {
-            Ok(opts) => match state.ctrl.start_recording(opts) {
+            Ok(opts) => match state.start_recording(opts) {
                 Ok(st) => json_ok(&st, origin_ref),
                 Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
             },
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
-        (Method::Post, "/api/record/stop") => match state.ctrl.stop_recording() {
+        (Method::Post, "/api/record/stop") => match state.stop_recording() {
             Ok(vid) => {
                 state.request_open_project(Some(vid.id.clone()));
                 json_ok(&vid, origin_ref)
@@ -1767,6 +1985,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                 preset,
                                 fps: proj.fps,
                                 max_height: None,
+                                max_size_mb: None,
                                 output_name: spec.output_name,
                             },
                         ) {
@@ -1862,6 +2081,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = Arc::new(BridgeState {
         ctrl: RecorderController::new(),
+        overlay: Arc::new(OverlayCapture::from_runtime_dir()),
+        recording_overlay: Mutex::new(None),
         port,
         api_token,
         session_secret,
@@ -1887,29 +2108,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let limits = RequestLimits::default();
+    let capture_watch = Arc::downgrade(&state);
+    std::thread::Builder::new()
+        .name("capture-overlay".into())
+        .spawn(move || {
+            while let Some(state) = capture_watch.upgrade() {
+                state.restore_overlay_on_recording_exit();
+                drop(state);
+                std::thread::sleep(EVENT_INTERVAL);
+            }
+        })?;
     if let Some(idle_secs) = std::env::var("REAPER_IDLE_EXIT_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&v| v > 0)
     {
         let watch = Arc::clone(&state);
+        let heavy = Arc::clone(&limits.heavy);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(15));
             let st = watch.ctrl.status();
-            if st.recording || st.replay_active {
+            if st.recording
+                || st.replay_active
+                || matches!(st.phase.as_str(), "starting" | "stopping")
+            {
                 watch.touch();
                 continue;
             }
+            let active_jobs = heavy.active();
             let last = watch.last_activity_secs.load(Ordering::Relaxed);
-            if epoch_secs().saturating_sub(last) >= idle_secs {
+            if watchdog_should_exit(*active_jobs, last, epoch_secs(), idle_secs) {
                 eprintln!("reaper-bridge: idle for {idle_secs}s, exiting cleanly");
                 std::process::exit(0);
             }
         });
     }
 
-    serve_requests(&server, &state, &RequestLimits::default());
+    serve_requests(&server, &state, &limits);
     Ok(())
+}
+
+fn watchdog_should_exit(active_jobs: usize, last_activity: u64, now: u64, idle_secs: u64) -> bool {
+    active_jobs == 0 && now.saturating_sub(last_activity) >= idle_secs
 }
 
 #[derive(Default)]
@@ -1940,10 +2181,10 @@ fn serve_requests(server: &Server, state: &Arc<BridgeState>, limits: &RequestLim
     }
 
     for req in server.incoming_requests() {
-        let (admission, limit) = match request_lane(req.method(), req.url()) {
-            RequestLane::Heavy => (&limits.heavy, MAX_HEAVY_JOBS),
-            RequestLane::Media => (&limits.media, MAX_MEDIA_CLIENTS),
-            RequestLane::Events => (&limits.events, MAX_EVENT_CLIENTS),
+        let (admission, limit, activity) = match request_lane(req.method(), req.url()) {
+            RequestLane::Heavy => (&limits.heavy, MAX_HEAVY_JOBS, Some(state)),
+            RequestLane::Media => (&limits.media, MAX_MEDIA_CLIENTS, None),
+            RequestLane::Events => (&limits.events, MAX_EVENT_CLIENTS, None),
             RequestLane::Control => {
                 if let Err(mpsc::TrySendError::Full(req)) = tx.try_send(req) {
                     respond_busy(req, state.port);
@@ -1951,7 +2192,7 @@ fn serve_requests(server: &Server, state: &Arc<BridgeState>, limits: &RequestLim
                 continue;
             }
         };
-        if let Some(permit) = admission.try_acquire(limit) {
+        if let Some(permit) = admission.try_acquire(limit, activity) {
             let state = Arc::clone(state);
             let _ = std::thread::Builder::new().spawn(move || {
                 let _permit = permit;
@@ -1970,6 +2211,8 @@ mod tests {
     fn test_state(port: u16) -> BridgeState {
         BridgeState {
             ctrl: RecorderController::new(),
+            overlay: Arc::new(OverlayCapture::default()),
+            recording_overlay: Mutex::new(None),
             port,
             api_token: "test-token".into(),
             session_secret: "test-session".into(),
@@ -1982,6 +2225,40 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_waits_for_heavy_permits_and_counts_idle_from_completion() {
+        let state = Arc::new(test_state(1421));
+        let heavy = Arc::new(Admission::default());
+        assert!(watchdog_should_exit(0, 0, 120, 30));
+
+        let permit = heavy.try_acquire(1, Some(&state)).unwrap();
+        let entered = state.last_activity_secs.load(Ordering::Relaxed);
+        assert!(entered > 0);
+        assert!(!watchdog_should_exit(
+            *heavy.active(),
+            entered,
+            entered + 120,
+            30
+        ));
+
+        state.last_activity_secs.store(0, Ordering::Relaxed);
+        drop(permit);
+        let completed = state.last_activity_secs.load(Ordering::Relaxed);
+        assert!(completed >= entered);
+        assert!(!watchdog_should_exit(
+            *heavy.active(),
+            completed,
+            completed + 29,
+            30
+        ));
+        assert!(watchdog_should_exit(
+            *heavy.active(),
+            completed,
+            completed + 30,
+            30
+        ));
+    }
+
+    #[test]
     fn heavy_admission_leaves_control_health_available() {
         use std::net::TcpStream;
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
@@ -1989,13 +2266,13 @@ mod tests {
         let state = Arc::new(test_state(addr.port()));
         let limits = RequestLimits::default();
         let heavy: Vec<_> = (0..MAX_HEAVY_JOBS)
-            .map(|_| limits.heavy.try_acquire(MAX_HEAVY_JOBS).unwrap())
+            .map(|_| limits.heavy.try_acquire(MAX_HEAVY_JOBS, None).unwrap())
             .collect();
         let events: Vec<_> = (0..MAX_EVENT_CLIENTS)
-            .map(|_| limits.events.try_acquire(MAX_EVENT_CLIENTS).unwrap())
+            .map(|_| limits.events.try_acquire(MAX_EVENT_CLIENTS, None).unwrap())
             .collect();
         let media: Vec<_> = (0..MAX_MEDIA_CLIENTS)
-            .map(|_| limits.media.try_acquire(MAX_MEDIA_CLIENTS).unwrap())
+            .map(|_| limits.media.try_acquire(MAX_MEDIA_CLIENTS, None).unwrap())
             .collect();
         assert_eq!(
             request_lane(&Method::Post, "/api/projects/fixture/analyze"),
@@ -2059,10 +2336,10 @@ mod tests {
         let (finished, finish) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let admission = Arc::new(Admission::default());
-            let permit = admission.try_acquire(1).unwrap();
+            let permit = admission.try_acquire(1, None).unwrap();
             handle_request(req, worker_state);
             drop(permit);
-            let _ = finished.send(admission.try_acquire(1).is_some());
+            let _ = finished.send(admission.try_acquire(1, None).is_some());
         });
         let mut response = BufReader::new(tcp);
         let mut line = String::new();
@@ -2131,8 +2408,12 @@ mod tests {
         .unwrap();
         let first_path = dir.0.join("first.opus");
         let second_path = dir.0.join("second.opus");
-        let winner =
-            publish_preview_mix(&dir.0, &rendered, &rendered.audio_mix, &first_path).unwrap();
+        let override_mix = reaper_audio::AudioMixConfig {
+            mic_gain: 0.3,
+            system_gain: 0.6,
+            ..rendered.audio_mix.clone()
+        };
+        let winner = publish_preview_mix(&dir.0, &rendered, &override_mix, &first_path).unwrap();
         assert_eq!(winner, new.revision() + 1);
         assert!(matches!(
             publish_preview_mix(&dir.0, &rendered, &rendered.audio_mix, &second_path),
@@ -2143,6 +2424,9 @@ mod tests {
         };
         assert_eq!(saved.title, "New Studio edit");
         assert_eq!(saved.preview_audio_path.as_deref(), first_path.to_str());
+        assert_eq!(saved.revision, winner);
+        assert_eq!(saved.audio_mix.mic_gain, override_mix.mic_gain);
+        assert_eq!(saved.audio_mix.system_gain, override_mix.system_gain);
         fs::remove_file(reaper_core::project::project_file(&dir.0, &rendered.id).unwrap()).unwrap();
         assert!(matches!(
             publish_preview_mix(&dir.0, &saved, &saved.audio_mix, &second_path),
@@ -2183,6 +2467,8 @@ mod tests {
             catalog_seq: AtomicU64::new(1),
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
+            overlay: Arc::new(OverlayCapture::default()),
+            recording_overlay: Mutex::new(None),
         };
         let code = state.mint_one_time_code().unwrap();
         assert!(state.consume_one_time_code(&code));

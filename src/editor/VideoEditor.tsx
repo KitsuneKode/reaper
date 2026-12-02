@@ -86,14 +86,46 @@ export function VideoEditor({
     bumpMix: sources.bumpMix,
   });
   const assets = useVideoAssets(project, sources.videoSrc);
+  const { projectRef, playheadRef, renderAt } = player;
+  const { updateWebcam, updateFrame } = edits;
+  const onCameraConnected = useCallback(() => {
+    if (!projectRef.current.webcam?.enabled) updateWebcam({ enabled: true });
+  }, [projectRef, updateWebcam]);
+  const onCameraDisconnected = useCallback(
+    () => renderAt(playheadRef.current),
+    [playheadRef, renderAt],
+  );
+  const onCameraError = useCallback((text: string) => showNote({ text, error: true }), [showNote]);
   const camera = useLiveCamera({
     webcamVideoRef: player.webcamVideoRef,
-    onConnected: () => {
-      if (!view.webcam.enabled) edits.updateWebcam({ enabled: true });
-    },
-    onDisconnected: () => player.renderAt(player.playheadRef.current),
-    onError: (text) => showNote({ text, error: true }),
+    onConnected: onCameraConnected,
+    onDisconnected: onCameraDisconnected,
+    onError: onCameraError,
   });
+  const onSocialPreset = useCallback(
+    (next: SocialPreset) => {
+      setSocialId(next.id);
+      setExportPreset(next.preset);
+      updateFrame({ aspect: next.aspect });
+    },
+    [updateFrame],
+  );
+  const { frames, peaks } = assets;
+  const inspectorContext = useMemo(
+    () => ({
+      project,
+      view,
+      edits,
+      selection,
+      player,
+      camera,
+      tasks,
+      frames,
+      social,
+      onSocialPreset,
+    }),
+    [project, view, edits, selection, player, camera, tasks, frames, social, onSocialPreset],
+  );
 
   useVideoKeyboard({
     undo: history.undo,
@@ -162,22 +194,7 @@ export function VideoEditor({
           visible={layout.visible}
           tab={layout.tab}
           onTabChange={layout.setTab}
-          context={{
-            project,
-            view,
-            edits,
-            selection,
-            player,
-            camera,
-            tasks,
-            frames: assets.frames,
-            social,
-            onSocialPreset: (next: SocialPreset) => {
-              setSocialId(next.id);
-              setExportPreset(next.preset);
-              edits.updateFrame({ aspect: next.aspect });
-            },
-          }}
+          context={inspectorContext}
         />
         <VideoTimeline
           project={project}
@@ -186,8 +203,8 @@ export function VideoEditor({
           selection={selection}
           edits={edits}
           tasks={tasks}
-          peaks={assets.peaks}
-          frames={assets.frames}
+          peaks={peaks}
+          frames={frames}
           videoSrc={sources.videoSrc}
         />
       </div>

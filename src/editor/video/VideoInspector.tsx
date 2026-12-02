@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { INSPECTOR_TABS, type InspectorTab, isInspectorTab } from "./constants";
 import { AudioTab } from "./inspector/AudioTab";
@@ -21,7 +21,12 @@ interface VideoInspectorProps {
   context: InspectorContext;
 }
 
-export function VideoInspector({ visible, tab, onTabChange, context }: VideoInspectorProps) {
+export const VideoInspector = memo(function VideoInspector({
+  visible,
+  tab,
+  onTabChange,
+  context,
+}: VideoInspectorProps) {
   return (
     <aside className="ve-inspector" id="ve-inspector" aria-label="Inspector" inert={!visible}>
       <Tabs
@@ -53,4 +58,4 @@ export function VideoInspector({ visible, tab, onTabChange, context }: VideoInsp
       </Tabs>
     </aside>
   );
-}
+});

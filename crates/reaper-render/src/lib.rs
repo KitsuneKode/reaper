@@ -1,9 +1,10 @@
+use ab_glyph::{point, Font, FontRef, InvalidFont, ScaleFont, VariableFont};
 use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use reaper_core::{project::WebcamConfig, telemetry::KeystrokeEvent};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -180,178 +181,82 @@ pub fn parse_hex_rgb(hex: &str) -> [f32; 3] {
     [r, g, b]
 }
 
-// Five-column keycap glyphs. Each row is a bitmask, leftmost ink at bit four.
-fn keycap_glyph(ch: char) -> [u8; 7] {
-    match ch {
-        'A' => [14, 17, 17, 31, 17, 17, 17],
-        'B' => [30, 17, 17, 30, 17, 17, 30],
-        'C' => [14, 17, 16, 16, 16, 17, 14],
-        'D' => [30, 17, 17, 17, 17, 17, 30],
-        'E' => [31, 16, 16, 30, 16, 16, 31],
-        'F' => [31, 16, 16, 30, 16, 16, 16],
-        'G' => [14, 17, 16, 23, 17, 17, 15],
-        'H' => [17, 17, 17, 31, 17, 17, 17],
-        'I' => [14, 4, 4, 4, 4, 4, 14],
-        'J' => [7, 2, 2, 2, 2, 18, 12],
-        'K' => [17, 18, 20, 24, 20, 18, 17],
-        'L' => [16, 16, 16, 16, 16, 16, 31],
-        'M' => [17, 27, 21, 21, 17, 17, 17],
-        'N' => [17, 25, 25, 21, 19, 19, 17],
-        'O' => [14, 17, 17, 17, 17, 17, 14],
-        'P' => [30, 17, 17, 30, 16, 16, 16],
-        'Q' => [14, 17, 17, 17, 21, 18, 13],
-        'R' => [30, 17, 17, 30, 20, 18, 17],
-        'S' => [15, 16, 16, 14, 1, 1, 30],
-        'T' => [31, 4, 4, 4, 4, 4, 4],
-        'U' => [17, 17, 17, 17, 17, 17, 14],
-        'V' => [17, 17, 17, 17, 17, 10, 4],
-        'W' => [17, 17, 17, 21, 21, 27, 17],
-        'X' => [17, 17, 10, 4, 10, 17, 17],
-        'Y' => [17, 17, 10, 4, 4, 4, 4],
-        'Z' => [31, 1, 2, 4, 8, 16, 31],
-        'a' => [0, 0, 14, 1, 15, 17, 15],
-        'b' => [16, 16, 22, 25, 17, 17, 30],
-        'c' => [0, 0, 14, 17, 16, 17, 14],
-        'd' => [1, 1, 13, 19, 17, 17, 15],
-        'e' => [0, 0, 14, 17, 31, 16, 14],
-        'f' => [6, 9, 8, 28, 8, 8, 8],
-        'g' => [0, 0, 15, 17, 15, 1, 14],
-        'h' => [16, 16, 22, 25, 17, 17, 17],
-        'i' => [4, 0, 12, 4, 4, 4, 14],
-        'j' => [2, 0, 6, 2, 2, 18, 12],
-        'k' => [16, 16, 18, 20, 24, 20, 18],
-        'l' => [12, 4, 4, 4, 4, 4, 14],
-        'm' => [0, 0, 26, 21, 21, 21, 21],
-        'n' => [0, 0, 22, 25, 17, 17, 17],
-        'o' => [0, 0, 14, 17, 17, 17, 14],
-        'p' => [0, 0, 30, 17, 30, 16, 16],
-        'q' => [0, 0, 15, 17, 15, 1, 1],
-        'r' => [0, 0, 22, 25, 16, 16, 16],
-        's' => [0, 0, 15, 16, 14, 1, 30],
-        't' => [8, 8, 28, 8, 8, 9, 6],
-        'u' => [0, 0, 17, 17, 17, 19, 13],
-        'v' => [0, 0, 17, 17, 17, 10, 4],
-        'w' => [0, 0, 17, 17, 21, 21, 10],
-        'x' => [0, 0, 17, 10, 4, 10, 17],
-        'y' => [0, 0, 17, 17, 15, 1, 14],
-        'z' => [0, 0, 31, 2, 4, 8, 31],
-        '0' => [14, 17, 19, 21, 25, 17, 14],
-        '1' => [4, 12, 4, 4, 4, 4, 14],
-        '2' => [14, 17, 1, 2, 4, 8, 31],
-        '3' => [30, 1, 1, 14, 1, 1, 30],
-        '4' => [2, 6, 10, 18, 31, 2, 2],
-        '5' => [31, 16, 16, 30, 1, 1, 30],
-        '6' => [6, 8, 16, 30, 17, 17, 14],
-        '7' => [31, 1, 2, 4, 8, 8, 8],
-        '8' => [14, 17, 17, 14, 17, 17, 14],
-        '9' => [14, 17, 17, 15, 1, 2, 12],
-        '+' => [0, 4, 4, 31, 4, 4, 0],
-        '-' => [0, 0, 0, 31, 0, 0, 0],
-        '=' => [0, 0, 31, 0, 31, 0, 0],
-        '_' => [0, 0, 0, 0, 0, 0, 31],
-        '!' => [4, 4, 4, 4, 4, 0, 4],
-        '@' => [14, 17, 23, 21, 23, 16, 14],
-        '#' => [10, 10, 31, 10, 31, 10, 10],
-        '$' => [4, 15, 20, 14, 5, 30, 4],
-        '%' => [25, 25, 2, 4, 8, 19, 19],
-        '^' => [4, 10, 17, 0, 0, 0, 0],
-        '&' => [12, 18, 20, 8, 21, 18, 13],
-        '*' => [0, 21, 14, 31, 14, 21, 0],
-        '(' => [2, 4, 8, 8, 8, 4, 2],
-        ')' => [8, 4, 2, 2, 2, 4, 8],
-        '[' => [14, 8, 8, 8, 8, 8, 14],
-        ']' => [14, 2, 2, 2, 2, 2, 14],
-        '{' => [6, 8, 8, 16, 8, 8, 6],
-        '}' => [12, 2, 2, 1, 2, 2, 12],
-        '<' => [1, 2, 4, 8, 4, 2, 1],
-        '>' => [16, 8, 4, 2, 4, 8, 16],
-        '/' => [1, 2, 2, 4, 8, 8, 16],
-        '\\' => [16, 8, 8, 4, 2, 2, 1],
-        '|' => [4; 7],
-        '~' => [0, 0, 8, 21, 2, 0, 0],
-        ':' => [0, 4, 4, 0, 4, 4, 0],
-        ';' => [0, 4, 4, 0, 4, 4, 8],
-        '.' => [0, 0, 0, 0, 0, 4, 4],
-        ',' => [0, 0, 0, 0, 0, 4, 8],
-        '"' => [10, 10, 10, 0, 0, 0, 0],
-        '\'' => [4, 4, 8, 0, 0, 0, 0],
-        '\u{60}' => [8, 4, 0, 0, 0, 0, 0],
-        ' ' => [0; 7],
-        _ => [14, 17, 1, 2, 4, 0, 4],
-    }
-}
-
-fn rasterize_pill(label: &str, font_px: u32, max_width: u32) -> (u32, u32, Vec<u8>) {
-    let font = font_px as f32;
-    let cell = font / 9.0;
-    let glyphs: Vec<_> = label
-        .chars()
-        .take((max_width as f32 / cell).ceil() as usize)
-        .map(|ch| {
-            let rows = keycap_glyph(ch);
-            let bits = rows.iter().fold(0, |mask, row| mask | row);
-            let (left, cols) = if bits == 0 {
-                (0, 3)
-            } else {
-                let left = bits.leading_zeros() - 3;
-                (left, 5 - left - bits.trailing_zeros())
-            };
-            (rows, left, cols)
+fn rasterize_pill(label: &str, font_px: u32, max_width: u32) -> Result<(u32, u32, Vec<u8>)> {
+    const GEIST: &[u8] = include_bytes!("../../../assets/fonts/Geist.ttf");
+    static FONT: OnceLock<Result<FontRef<'static>, InvalidFont>> = OnceLock::new();
+    let font = FONT
+        .get_or_init(|| {
+            let mut font = FontRef::try_from_slice(GEIST)?;
+            font.set_variation(b"wght", 600.0);
+            Ok(font)
         })
-        .collect();
-    let advance = glyphs
-        .iter()
-        .map(|g| g.2 + 1)
-        .sum::<u32>()
-        .saturating_sub(1) as f32
-        * cell;
-    let w = ((advance + 1.6 * font).ceil() as u32).clamp(1, max_width);
-    let h = 2 * font_px;
-    let radius = h as f32 / 2.0;
-    let mut pixels = vec![0; w as usize * h as usize * 4];
+        .as_ref()
+        .map_err(|e| anyhow!("loading Geist HUD font: {e}"))?;
+    let size = font_px.max(1) as f32;
+    let max_width = max_width.max(1);
+    let scale =
+        font.as_scaled(size * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0));
+    let padding = size * 1.6;
+    let text_limit = max_width as f32 - padding;
+    let mut glyphs = Vec::new();
+    let mut advance = 0.0;
+    let mut previous = None;
+    for ch in label.chars().take(max_width as usize) {
+        let id = scale.glyph_id(ch);
+        let x = advance + previous.map_or(0.0, |prev| scale.kern(prev, id));
+        let end = x + scale.h_advance(id);
+        if end > text_limit && !glyphs.is_empty() {
+            break;
+        }
+        glyphs.push((id, x));
+        advance = end;
+        previous = Some(id);
+    }
+    let width = ((advance + padding).ceil() as u32).clamp(1, max_width);
+    let height = 2 * font_px.max(1);
+    let cx = width as f32 / 2.0;
+    let cy = height as f32 / 2.0;
+    let radius = cx.min(cy);
+    let mut pixels = vec![0; width as usize * height as usize * 4];
+    // The shader expects premultiplied RGBA for correct filtering around the pill.
     for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = (i % w as usize) as f32 + 0.5;
-        let y = (i / w as usize) as f32 + 0.5;
-        let cap_dx = ((x - w as f32 / 2.0).abs() - (w as f32 / 2.0 - radius).max(0.0)).max(0.0);
-        let dist = cap_dx.hypot(y - radius) - radius;
+        let x = (i % width as usize) as f32 + 0.5;
+        let y = (i / width as usize) as f32 + 0.5;
+        let dx = ((x - cx).abs() - (cx - radius)).max(0.0);
+        let dy = ((y - cy).abs() - (cy - radius)).max(0.0);
+        let dist = dx.hypot(dy) - radius;
         let coverage = (0.5 - dist).clamp(0.0, 1.0);
         let fill = coverage * 0.88;
-        let rim = (coverage - (-0.5 - dist).clamp(0.0, 1.0)) * 0.16;
-        for (dst, channel) in pixel.iter_mut().zip([12.0, 12.0, 14.0, 255.0]) {
-            *dst = (channel * fill * (1.0 - rim) + 255.0 * rim).round() as u8;
+        let border = (coverage - (-0.5 - dist).clamp(0.0, 1.0)) * 0.14;
+        for (dst, channel) in pixel.iter_mut().zip([10.0, 11.0, 14.0, 255.0]) {
+            *dst = (channel * fill * (1.0 - border) + 255.0 * border).round() as u8;
         }
     }
 
-    // Integrate the exact area of each ink cell in each pixel before compositing text.
-    let mut ink = vec![0.0_f32; w as usize * h as usize];
-    let mut pen = (w as f32 - advance) / 2.0;
-    let top = radius + 1.0 - 3.5 * cell;
-    for (rows, left, cols) in glyphs {
-        for (row, mask) in rows.iter().enumerate() {
-            for col in 0..cols {
-                if mask & (16 >> (left + col)) == 0 {
-                    continue;
-                }
-                let x0 = pen + col as f32 * cell;
-                let y0 = top + row as f32 * cell;
-                for y in (y0.floor() as u32)..((y0 + cell).ceil() as u32).min(h) {
-                    let dy = (y0 + cell).min(y as f32 + 1.0) - y0.max(y as f32);
-                    for x in (x0.floor() as u32)..((x0 + cell).ceil() as u32).min(w) {
-                        let dx = (x0 + cell).min(x as f32 + 1.0) - x0.max(x as f32);
-                        ink[(y * w + x) as usize] += dx * dy;
-                    }
+    let left = (width as f32 - advance) / 2.0;
+    let baseline = cy + 1.0 + (scale.ascent() + scale.descent()) / 2.0;
+    for (id, x) in glyphs {
+        let glyph = id.with_scale_and_position(scale.scale(), point(left + x, baseline));
+        let Some(outline) = font.outline_glyph(glyph) else {
+            continue;
+        };
+        let bounds = outline.px_bounds();
+        outline.draw(|x, y, coverage| {
+            let x = bounds.min.x as i32 + x as i32;
+            let y = bounds.min.y as i32 + y as i32;
+            if (0..width as i32).contains(&x) && (0..height as i32).contains(&y) {
+                let offset = (y as usize * width as usize + x as usize) * 4;
+                let alpha = coverage.clamp(0.0, 1.0);
+                for (dst, channel) in pixels[offset..offset + 4]
+                    .iter_mut()
+                    .zip([250.0, 250.0, 250.0, 255.0])
+                {
+                    *dst = (f32::from(*dst) * (1.0 - alpha) + channel * alpha).round() as u8;
                 }
             }
-        }
-        pen += (cols + 1) as f32 * cell;
+        });
     }
-    for (pixel, coverage) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(ink) {
-        let a = coverage.clamp(0.0, 1.0);
-        for (dst, channel) in pixel.iter_mut().zip([250.0, 250.0, 250.0, 255.0]) {
-            *dst = (f32::from(*dst) * (1.0 - a) + channel * a).round() as u8;
-        }
-    }
-    (w, h, pixels)
+    Ok((width, height, pixels))
 }
 
 fn sampled_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -710,7 +615,7 @@ impl GpuCompositor {
         let mut hud_alpha = 0.0;
         if let Some(hud) = params.hud.filter(|h| h.alpha > 0.0 && !h.label.is_empty()) {
             if !self.hud_cache.contains_key(hud.label) {
-                let (w, h, pixels) = rasterize_pill(hud.label, font_px, self.out_width);
+                let (w, h, pixels) = rasterize_pill(hud.label, font_px, self.out_width)?;
                 let mut view = self.dummy.clone();
                 upload_frame(
                     &self.device,

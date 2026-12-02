@@ -1,6 +1,6 @@
-import { useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
-import type { VideoProject } from "../../lib/types";
+import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
 import { HOVER_W } from "./constants";
 import { buildWave, silenceSummary } from "./timeline";
 import {
@@ -31,11 +31,13 @@ interface VideoTimelineProps {
   videoSrc: string | null;
 }
 
+const NO_CHAPTERS: ChapterMarker[] = [];
+
 function audioLabelOf(project: VideoProject): string {
   return project.audio_tracks?.length ? project.audio_tracks.join(" + ") : "Voice · System audio";
 }
 
-export function VideoTimeline({
+export const VideoTimeline = memo(function VideoTimeline({
   project,
   view,
   player,
@@ -49,28 +51,53 @@ export function VideoTimeline({
   const layout = useTrackLayout(player);
   const hover = useTimelineHover(player, layout.msAtClientX);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
-  const { trim } = project;
+  const [dragTrim, setDragTrim] = useState<VideoTrimRange | null>(null);
+  const trim = dragTrim ?? project.trim;
   const { totalDur } = view;
-  const { trackWidth } = layout;
-  const geo: TrackGeometry = {
-    totalDur,
-    trackWidth,
-    trimStartPx: (trim.start_ms / totalDur) * trackWidth,
-    trimWidthPx: Math.max(1, ((trim.end_ms - trim.start_ms) / totalDur) * trackWidth),
-  };
+  const { trackWidth, msAtClientX } = layout;
+  const geo = useMemo<TrackGeometry>(
+    () => ({
+      totalDur,
+      trackWidth,
+      trimStartPx: (trim.start_ms / totalDur) * trackWidth,
+      trimWidthPx: Math.max(1, ((trim.end_ms - trim.start_ms) / totalDur) * trackWidth),
+    }),
+    [totalDur, trackWidth, trim.start_ms, trim.end_ms],
+  );
   const wave = useMemo(
     () => buildWave(peaks, geo.trimWidthPx, trim, totalDur),
     [peaks, geo.trimWidthPx, trim, totalDur],
   );
-  const trimHandlers: TrimHandlers = {
-    msAtClientX: layout.msAtClientX,
-    onTrim: edits.applyTrimEdge,
-    onNudge: (side, step) => {
-      const t = player.projectRef.current.trim;
-      edits.applyTrimEdge(side, (side === "start" ? t.start_ms : t.end_ms) + step);
-    },
-    onGrab: () => player.setPlayingBoth(false),
-  };
+  const { previewTrimEdge, commitTrimEdge, cancelPreview, applyTrimEdge } = edits;
+  const { projectRef, setPlayingBoth } = player;
+  const trimHandlers = useMemo<TrimHandlers>(
+    () => ({
+      msAtClientX,
+      onPreview: (side, ms) => setDragTrim(previewTrimEdge(side, ms)),
+      onCommit: (side, ms) => {
+        setDragTrim(null);
+        commitTrimEdge(side, ms);
+      },
+      onCancel: () => {
+        setDragTrim(null);
+        cancelPreview();
+      },
+      onNudge: (side, step) => {
+        const t = projectRef.current.trim;
+        applyTrimEdge(side, (side === "start" ? t.start_ms : t.end_ms) + step);
+      },
+      onGrab: () => setPlayingBoth(false),
+    }),
+    [
+      msAtClientX,
+      previewTrimEdge,
+      commitTrimEdge,
+      cancelPreview,
+      applyTrimEdge,
+      projectRef,
+      setPlayingBoth,
+    ],
+  );
 
   return (
     <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline">
@@ -116,17 +143,20 @@ export function VideoTimeline({
             onPointerLeave={hover.hide}
           >
             <TimelineRuler
-              geo={geo}
-              chapters={project.chapters ?? []}
+              totalDur={totalDur}
+              trackWidth={trackWidth}
+              chapters={project.chapters ?? NO_CHAPTERS}
               switches={view.monitorSwitches}
               transitionMs={view.monitorTransitionMs}
             />
             <VideoTrackRow
-              project={project}
+              width={project.width}
+              height={project.height}
+              trim={trim}
               geo={geo}
               frames={frames}
               switches={view.monitorSwitches}
-              trim={trimHandlers}
+              handlers={trimHandlers}
               onRestoreCut={edits.restoreCut}
             />
             <AudioTrackRow
@@ -151,4 +181,4 @@ export function VideoTimeline({
       </div>
     </section>
   );
-}
+});

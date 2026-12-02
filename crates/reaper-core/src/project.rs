@@ -152,6 +152,12 @@ impl Default for WebcamConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct AnnotationPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnnotationItem {
     pub id: String,
@@ -166,6 +172,10 @@ pub struct AnnotationItem {
     pub text: Option<String>,
     #[serde(default)]
     pub step_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<AnnotationPoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact_style: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +209,8 @@ pub struct MonitorTrack {
     pub video_path: String,
     #[serde(default)]
     pub proxy_path: Option<String>,
+    #[serde(default)]
+    pub first_frame_offset_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -771,6 +783,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn monitor_track_offset_round_trips_and_defaults_for_legacy_projects() -> serde_json::Result<()>
+    {
+        let mut track: MonitorTrack = serde_json::from_value(serde_json::json!({
+            "name": "DP-1", "x": 1920, "y": 0, "width": 1920, "height": 1080,
+            "video_path": "second.mp4"
+        }))?;
+        assert_eq!(track.first_frame_offset_ms, None);
+        track.first_frame_offset_ms = Some(250);
+        let decoded: MonitorTrack = serde_json::from_value(serde_json::to_value(&track)?)?;
+        assert_eq!(decoded, track);
+        Ok(())
+    }
+
+    #[test]
     fn roundtrip_screenshot_project_preserves_editable_annotations() {
         let tmp = std::env::temp_dir().join(format!("reaper-proj-test-{}", Uuid::new_v4()));
         let shot = ReaperProject::Screenshot(ScreenshotProject {
@@ -796,6 +822,11 @@ mod tests {
                 stroke_width: 4.0,
                 text: None,
                 step_number: None,
+                points: Some(vec![
+                    AnnotationPoint { x: 0.2, y: 0.3 },
+                    AnnotationPoint { x: 0.6, y: 0.5 },
+                ]),
+                redact_style: Some("solid".into()),
             }],
             crop: None,
         });

@@ -134,6 +134,8 @@
   --color-ink-4: var(--ink-4);
   --color-primary: var(--primary);
   --color-primary-hover: var(--primary-hover);
+  --color-primary-fill: var(--primary-fill);
+  --color-primary-fill-hover: var(--primary-fill-hover);
   --color-primary-foreground: var(--primary-foreground);
   --color-primary-ink: var(--primary-ink);
   --color-primary-soft: var(--primary-soft);
@@ -163,6 +165,8 @@
   --color-pill-well: var(--pill-well);
   --color-pill-hover: var(--pill-hover);
   --color-pill-line: var(--pill-line);
+  --color-osd-bg: var(--osd-bg);
+  --color-osd-line: var(--osd-line);
   --color-annot-halo: var(--annot-halo);
   --color-annot-spot: var(--annot-spot);
   --color-annot-spot-line: var(--annot-spot-line);
@@ -229,6 +233,8 @@
   --ink-4: oklch(0.46 0.012 265);
   --primary: oklch(0.6243 0.2056 255.49);
   --primary-hover: oklch(0.685 0.17 253);
+  --primary-fill: oklch(0.5296 0.1899 257.24);
+  --primary-fill-hover: oklch(0.561 0.1994 257.04);
   --primary-foreground: oklch(1 0 0);
   --primary-ink: oklch(0.7 0.16 253);
   --primary-soft: oklch(0.6243 0.2056 255.49 / 0.16);
@@ -258,6 +264,8 @@
   --pill-well: oklch(1 0 0 / 0.06);
   --pill-hover: oklch(1 0 0 / 0.08);
   --pill-line: oklch(1 0 0 / 0.1);
+  --osd-bg: oklch(0.1498 0.0067 270.98 / 0.88);
+  --osd-line: oklch(1 0 0 / 0.12);
   --elev-raised: 0 1px 2px oklch(0 0 0 / 0.5), inset 0 0 0 1px oklch(1 0 0 / 0.06);
   --elev-pop:
     0 0 0 1px oklch(1 0 0 / 0.08), 0 18px 48px -12px oklch(0 0 0 / 0.75),
@@ -282,8 +290,8 @@
   --input: var(--line-strong);
   --ring: var(--primary);
   --range-fill: var(--primary);
-  --primary-bg: var(--primary);
-  --primary-bg-hover: var(--primary-hover);
+  --primary-bg: var(--primary-fill);
+  --primary-bg-hover: var(--primary-fill-hover);
   --primary-fg: var(--primary-foreground);
   --shadow-raised: var(--elev-raised);
   --shadow-pop: var(--elev-pop);
@@ -309,6 +317,8 @@
   --ink-4: oklch(0.72 0.01 265);
   --primary: oklch(0.6028 0.2177 257.42);
   --primary-hover: oklch(0.56 0.205 257.2);
+  --primary-fill: oklch(0.561 0.1994 257.04);
+  --primary-fill-hover: oklch(0.5133 0.1819 256.95);
   --primary-foreground: oklch(1 0 0);
   --primary-ink: oklch(0.513 0.182 257);
   --primary-soft: oklch(0.6028 0.2177 257.42 / 0.12);
@@ -338,6 +348,8 @@
   --pill-well: oklch(1 0 0 / 0.06);
   --pill-hover: oklch(1 0 0 / 0.08);
   --pill-line: oklch(1 0 0 / 0.1);
+  --osd-bg: oklch(0.1498 0.0067 270.98 / 0.88);
+  --osd-line: oklch(1 0 0 / 0.12);
   --elev-raised: 0 1px 2px oklch(0.18 0.01 265 / 0.08), inset 0 0 0 1px oklch(0.18 0.01 265 / 0.08);
   --elev-pop:
     0 0 0 1px oklch(0.18 0.01 265 / 0.07), 0 18px 44px -14px oklch(0.18 0.01 265 / 0.22),

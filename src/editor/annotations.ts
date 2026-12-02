@@ -1,11 +1,23 @@
 import { drawDemoReleasePage } from "../lib/artwork";
-import type { AnnotationItem, ScreenshotProject } from "../lib/types";
+import type { AnnotationItem, AnnotationPoint, RedactStyle, ScreenshotProject } from "../lib/types";
 import { paintBackdrop } from "./composite";
 
-export type RedactStyle = "pixelate" | "blur";
+export type { RedactStyle };
 
-export function redactStyleOf(a: AnnotationItem): RedactStyle {
-  return a.text === "blur" ? "blur" : "pixelate";
+export const REDACT_STYLES: readonly RedactStyle[] = ["pixelate", "blur", "solid"];
+export const REDACT_SOLID_FILL = "#000000";
+
+export function isRedactStyle(v: unknown): v is RedactStyle {
+  return REDACT_STYLES.some((s) => s === v);
+}
+
+export function redactStyleOf(a: Pick<AnnotationItem, "redact_style" | "text">): RedactStyle {
+  if (isRedactStyle(a.redact_style)) return a.redact_style;
+  return isRedactStyle(a.text) ? a.text : "pixelate";
+}
+
+export function needsDerivedLayers(annotations: readonly AnnotationItem[]): boolean {
+  return annotations.some((a) => a.kind === "blur" && redactStyleOf(a) !== "solid");
 }
 
 export function shotUnit(w: number, h: number): number {
@@ -52,11 +64,69 @@ export function rectOf(a: AnnotationItem, W: number, H: number) {
   return { x, y, w: Math.abs(a.x2 - a.x1) * W, h: Math.abs(a.y2 - a.y1) * H };
 }
 
+export function ellipseOf(a: AnnotationItem, W: number, H: number) {
+  const r = rectOf(a, W, H);
+  return { cx: r.x + r.w / 2, cy: r.y + r.h / 2, rx: r.w / 2, ry: r.h / 2 };
+}
+
+export type PenSink = Pick<CanvasPath, "moveTo" | "lineTo" | "quadraticCurveTo">;
+
+export function tracePen(
+  sink: PenSink,
+  points: readonly AnnotationPoint[],
+  W: number,
+  H: number,
+): void {
+  const first = points[0];
+  if (!first) return;
+  sink.moveTo(first.x * W, first.y * H);
+  points.slice(1, -1).forEach((p, i) => {
+    const next = points[i + 2] ?? p;
+    sink.quadraticCurveTo(p.x * W, p.y * H, ((p.x + next.x) / 2) * W, ((p.y + next.y) / 2) * H);
+  });
+  const last = points[points.length - 1] ?? first;
+  sink.lineTo(last.x * W, last.y * H);
+}
+
+const svgNum = (v: number) => String(Math.round(v * 100) / 100);
+
+export function penPathData(points: readonly AnnotationPoint[], W: number, H: number): string {
+  const parts: string[] = [];
+  tracePen(
+    {
+      moveTo: (x, y) => parts.push(`M${svgNum(x)} ${svgNum(y)}`),
+      lineTo: (x, y) => parts.push(`L${svgNum(x)} ${svgNum(y)}`),
+      quadraticCurveTo: (cx, cy, x, y) =>
+        parts.push(`Q${svgNum(cx)} ${svgNum(cy)} ${svgNum(x)} ${svgNum(y)}`),
+    },
+    points,
+    W,
+    H,
+  );
+  return parts.join(" ");
+}
+
+export function pointsBounds(points: readonly AnnotationPoint[]) {
+  const first = points[0];
+  if (!first) return null;
+  let x1 = first.x;
+  let y1 = first.y;
+  let x2 = first.x;
+  let y2 = first.y;
+  for (const p of points) {
+    x1 = Math.min(x1, p.x);
+    y1 = Math.min(y1, p.y);
+    x2 = Math.max(x2, p.x);
+    y2 = Math.max(y2, p.y);
+  }
+  return { x1, y1, x2, y2 };
+}
+
 export function stepRadius(u: number) {
   return 17 * u;
 }
 
-const FONT_STACK = `"Geist Variable", "Inter", ui-sans-serif, system-ui, sans-serif`;
+export const FONT_STACK = `"Geist Variable", "Inter", ui-sans-serif, system-ui, sans-serif`;
 let measureCtx: CanvasRenderingContext2D | null = null;
 
 export function textFont(u: number) {
@@ -234,6 +304,19 @@ export function drawAnnotation(
     ctx.beginPath();
     ctx.roundRect(r.x, r.y, r.w, r.h, 8 * u);
     ctx.stroke();
+  } else if (a.kind === "ellipse") {
+    const e = ellipseOf(a, W, H);
+    ctx.strokeStyle = a.color;
+    ctx.lineWidth = strokeOf(a, u);
+    ctx.beginPath();
+    ctx.ellipse(e.cx, e.cy, e.rx, e.ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (a.kind === "pen" && a.points?.length) {
+    ctx.strokeStyle = a.color;
+    ctx.lineWidth = strokeOf(a, u);
+    ctx.beginPath();
+    tracePen(ctx, a.points, W, H);
+    ctx.stroke();
   } else if (a.kind === "highlight") {
     const r = rectOf(a, W, H);
     ctx.globalAlpha = 0.34;
@@ -258,11 +341,12 @@ export function drawAnnotation(
     ctx.beginPath();
     ctx.roundRect(r.x, r.y, r.w, r.h, 6 * u);
     ctx.clip();
-    const layer = derived ? (redactStyleOf(a) === "blur" ? derived.blur : derived.pixelate) : null;
+    const style = redactStyleOf(a);
+    const layer = derived && style !== "solid" ? derived[style] : null;
     if (layer) {
       ctx.drawImage(layer, 0, 0, W, H);
     } else {
-      ctx.fillStyle = "#1B1B1F";
+      ctx.fillStyle = style === "solid" ? REDACT_SOLID_FILL : "#1B1B1F";
       ctx.fillRect(r.x, r.y, r.w, r.h);
     }
   } else if (a.kind === "step") {
@@ -345,7 +429,7 @@ export function renderShotComposite(
   const mode = opts.annotations ?? "all";
   if (mode !== "none") {
     let derived: DerivedLayers | null = null;
-    if (effectiveSrc && project.annotations.some((a) => a.kind === "blur")) {
+    if (effectiveSrc && needsDerivedLayers(project.annotations)) {
       try {
         derived = derivedLayers(effectiveSrc, W, H);
       } catch {

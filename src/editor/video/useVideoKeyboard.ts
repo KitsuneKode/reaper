@@ -34,18 +34,13 @@ type Command = (e: KeyboardEvent, a: VideoKeyActions) => void;
 const ARROW_REPEAT_MS = 160;
 const SEEK_RUN_MS = 1000;
 
-function shuttleBy(a: VideoKeyActions, dir: -1 | 1) {
-  const s = a.shuttle(dir);
-  a.flashOsd(`${dir > 0 ? "▶" : "◀"} ${s.rate}×`);
-}
-
 const COMMANDS: Partial<Record<string, Command>> = {
-  KeyJ: (_e, a) => shuttleBy(a, -1),
+  KeyJ: (_e, a) => a.shuttle(-1),
   KeyK: (_e, a) => {
     if (a.isMoving()) a.shuttle(0);
     else a.togglePlay();
   },
-  KeyL: (_e, a) => shuttleBy(a, 1),
+  KeyL: (_e, a) => a.shuttle(1),
   KeyI: (e, a) => (e.shiftKey ? a.togglePip() : a.setTrimPoint("in")),
   KeyO: (_e, a) => a.setTrimPoint("out"),
   KeyS: (_e, a) => a.cutAtPlayhead(),

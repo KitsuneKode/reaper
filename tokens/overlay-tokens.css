@@ -10,6 +10,8 @@
 @define-color reaper_dark_ink_3 rgb(138, 142, 149);
 @define-color reaper_dark_primary rgb(10, 132, 255);
 @define-color reaper_dark_primary_hover rgb(64, 156, 255);
+@define-color reaper_dark_primary_fill rgb(0, 102, 214);
+@define-color reaper_dark_primary_fill_hover rgb(0, 111, 230);
 @define-color reaper_dark_primary_foreground rgb(255, 255, 255);
 @define-color reaper_dark_primary_soft rgba(10, 132, 255, 0.16);
 @define-color reaper_dark_danger rgb(255, 69, 58);
@@ -26,6 +28,8 @@
 @define-color reaper_light_ink_3 rgb(101, 105, 113);
 @define-color reaper_light_primary rgb(0, 122, 255);
 @define-color reaper_light_primary_hover rgb(0, 110, 233);
+@define-color reaper_light_primary_fill rgb(0, 111, 230);
+@define-color reaper_light_primary_fill_hover rgb(0, 98, 204);
 @define-color reaper_light_primary_foreground rgb(255, 255, 255);
 @define-color reaper_light_primary_soft rgba(0, 122, 255, 0.12);
 @define-color reaper_light_danger rgb(255, 59, 48);

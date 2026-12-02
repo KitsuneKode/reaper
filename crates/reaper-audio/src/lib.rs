@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use ebur128::{EbuR128, Mode};
 use nnnoiseless::DenoiseState;
-use reaper_scene::EditDecisionList;
+pub use reaper_scene::EditDecisionList;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
@@ -273,6 +273,32 @@ fn probe_audio_stream_count(input_path: &Path) -> Result<usize> {
     Ok(count)
 }
 
+/// Whether rendering this source with the current Studio controls would produce audio.
+pub fn has_unmuted_source_audio(
+    path: &Path,
+    cfg: &AudioMixConfig,
+    audio_tracks: &[String],
+) -> Result<bool> {
+    let music = cfg.music_gain > 0.0 && cfg.music_path.as_ref().is_some_and(|p| !p.is_empty());
+    let count = probe_audio_stream_count(path)?;
+    if count == 0 {
+        return Ok(music);
+    }
+    if audio_tracks.len() != count {
+        return Ok(music || cfg.system_gain != 0.0 || cfg.mic_gain != 0.0);
+    }
+    let has_discrete = audio_tracks
+        .iter()
+        .any(|role| role == "mic" || role == "system");
+    Ok(music
+        || audio_tracks.iter().any(|role| match role.as_str() {
+            "system" => cfg.system_gain != 0.0,
+            "mix" => !has_discrete && cfg.system_gain != 0.0,
+            "mic" => cfg.mic_gain != 0.0,
+            _ => true,
+        }))
+}
+
 fn decode_audio_stream_f32(input_path: &Path, stream_index: usize) -> Result<Vec<f32>> {
     let map = format!("0:a:{stream_index}");
     let out = Command::new("ffmpeg")
@@ -329,6 +355,19 @@ fn atempo_filter(mut speed: f64) -> Result<Option<String>> {
     Ok(Some(stages.join(",")))
 }
 
+fn write_pcm_f32le(mut writer: impl Write, samples: &[f32]) -> std::io::Result<()> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut bytes = [0u8; CHUNK_BYTES];
+    for chunk in samples.chunks(CHUNK_BYTES / size_of::<f32>()) {
+        let used = &mut bytes[..size_of_val(chunk)];
+        for (dest, sample) in used.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            dest.copy_from_slice(&sample.to_le_bytes());
+        }
+        writer.write_all(used)?;
+    }
+    Ok(())
+}
+
 fn encode_opus_from_f32(
     interleaved: &[f32],
     edl: &EditDecisionList,
@@ -362,16 +401,16 @@ fn encode_opus_from_f32(
         .stderr(Stdio::null())
         .spawn()
         .context("failed to spawn ffmpeg opus encoder")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut buf = Vec::with_capacity(interleaved.len() * 4);
-        for &s in interleaved {
-            buf.extend_from_slice(&s.to_le_bytes());
-        }
-        stdin
-            .write_all(&buf)
-            .context("failed writing PCM to ffmpeg")?;
-    }
-    let st = child.wait()?;
+    let write_result = child
+        .stdin
+        .take()
+        .context("missing FFmpeg encoder stdin")
+        .and_then(|stdin| {
+            write_pcm_f32le(stdin, interleaved).context("failed writing PCM to ffmpeg")
+        });
+    let status = child.wait();
+    write_result?;
+    let st = status?;
     if !st.success() {
         bail!("ffmpeg opus encode failed ({st})");
     }
@@ -440,8 +479,10 @@ pub fn render_studio_mix_with_tracks(
     audio_tracks: &[String],
     out_opus: &Path,
 ) -> Result<f64> {
+    let has_music =
+        cfg.music_gain > 0.0 && cfg.music_path.as_deref().is_some_and(|p| !p.is_empty());
     let (mut sys, mut mic) = decode_studio_tracks(video_path, audio_tracks)?;
-    if sys.is_empty() && mic.is_empty() {
+    if sys.is_empty() && mic.is_empty() && !has_music {
         bail!("video has no audio streams");
     }
 
@@ -460,15 +501,26 @@ pub fn render_studio_mix_with_tracks(
         }
         apply_vocal_compressor(&mut mic);
     }
-    let mic = assemble_edl_audio(&mic, edl);
-    let sys = assemble_edl_audio(&sys, edl);
+    let edited_mic = assemble_edl_audio(&mic, edl);
+    drop(mic);
+    let mut mixed = assemble_edl_audio(&sys, edl);
+    drop(sys);
 
-    let len = mic.len().max(sys.len());
-    let mut mixed = vec![0.0f32; len];
-    for (i, out_s) in mixed.iter_mut().enumerate() {
-        let s = sys.get(i).copied().unwrap_or(0.0) * cfg.system_gain;
-        let m = mic.get(i).copied().unwrap_or(0.0) * mic_gain;
-        *out_s = s + m;
+    let min_samples = if has_music && mixed.is_empty() && edited_mic.is_empty() {
+        let kept_ms: u64 = edl
+            .segments_ms
+            .iter()
+            .map(|(a, b)| b.saturating_sub(*a))
+            .sum();
+        let kept_secs = (kept_ms as f64) / 1000.0;
+        ((kept_secs * SAMPLE_RATE as f64).round() as usize).saturating_mul(CHANNELS)
+    } else {
+        0
+    };
+    mixed.resize(mixed.len().max(edited_mic.len()).max(min_samples), 0.0);
+    for (index, sample) in mixed.iter_mut().enumerate() {
+        let mic = edited_mic.get(index).copied().unwrap_or(0.0) * mic_gain;
+        *sample = *sample * cfg.system_gain + mic;
     }
 
     if cfg.music_gain > 0.0 {
@@ -477,13 +529,15 @@ pub fn render_studio_mix_with_tracks(
                 .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
             mix_with_ducked_music(
                 &mut mixed,
-                if mic_gain > 0.0 { &mic } else { &[] },
+                if mic_gain > 0.0 { &edited_mic } else { &[] },
                 &music_pcm,
                 cfg.music_gain,
                 cfg.auto_duck_music,
             );
         }
     }
+
+    drop(edited_mic);
 
     let final_lufs = if cfg.normalize_lufs {
         normalize_ebu_r128(&mut mixed, cfg.target_lufs)?
@@ -546,6 +600,33 @@ mod tests {
     }
 
     #[test]
+    fn pcm_writer_sends_bounded_little_endian_chunks() -> Result<()> {
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let samples = [-0.25f32, 0.5].repeat(16_385);
+        let mut writes = Writes::default();
+        write_pcm_f32le(&mut writes, &samples)?;
+        let sizes: Vec<_> = writes.0.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [65_536, 65_536, 8]);
+        let expected: Vec<_> = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert_eq!(writes.0.concat(), expected);
+        Ok(())
+    }
+
+    #[test]
     fn atempo_stages_stay_within_half_to_double_speed() -> Result<()> {
         for (speed, expected) in [
             (0.25, Some("atempo=0.5,atempo=0.5")),
@@ -574,6 +655,15 @@ mod tests {
 
         for (role, audible) in [("system", true), ("mic", false), ("legacy", true)] {
             let output = fixture.0.join(format!("{role}.opus"));
+            let track_roles = if role == "legacy" {
+                vec![]
+            } else {
+                vec![role.into()]
+            };
+            assert_eq!(
+                has_unmuted_source_audio(&input, &cfg, &track_roles)?,
+                audible
+            );
             if role == "legacy" {
                 render_studio_mix(&input, &edl, &cfg, &output)?;
             } else {

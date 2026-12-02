@@ -10,71 +10,91 @@
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
-        studioDist = pkgs.stdenv.mkDerivation {
-          pname = "reaper-studio-dist";
-          version = "0.0.4-alpha.1";
-          src = ./.;
-          nativeBuildInputs = [ pkgs.bun ];
-          buildPhase = ''
-            export HOME=$TMPDIR
-            if [ -d dist ] && [ -f dist/index.html ]; then
-              cp -r dist $out
-            else
-              bun run build
-              cp -r dist $out
-            fi
-          '';
-          installPhase = "true";
-        };
+        mkCore = pkgs.lib.makeOverridable ({ prebuiltDist ? null }:
+          let
+            studioDist =
+              if prebuiltDist != null then
+                prebuiltDist
+              else
+                pkgs.stdenv.mkDerivation {
+                  pname = "reaper-studio-dist";
+                  version = "0.0.4-alpha.1";
+                  src = ./.;
+                  buildPhase = ''
+                    if [ -d dist ] && [ -f dist/index.html ]; then
+                      cp -r dist $out
+                    else
+                      echo "reaper-studio-dist: prebuilt dist/index.html required in pure Nix builds (run 'bun run build' first or override with prebuiltDist)" >&2
+                      exit 1
+                    fi
+                  '';
+                  installPhase = "true";
+                };
+          in
+          pkgs.rustPlatform.buildRustPackage {
+            pname = "reaper-studio-core";
+            version = "0.0.4-alpha.1";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [
+              "-p" "reaper-bridge"
+              "-p" "reaper-overlay"
+              "-p" "reaper-render"
+              "-p" "reaper-mcp"
+            ];
+            nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
+            buildInputs = with pkgs; [
+              gtk4
+              gtk4-layer-shell
+              cairo
+              pango
+              gdk-pixbuf
+              glib
+              wayland
+              vulkan-loader
+            ];
+            postInstall = ''
+              install -Dm755 bin/reaper $out/bin/reaper-studio
+              if [ -x bin/reaper-iphone-cam ]; then
+                install -Dm755 bin/reaper-iphone-cam $out/bin/reaper-iphone-cam
+              fi
+              install -Dm644 public/favicon.svg $out/share/icons/hicolor/scalable/apps/io.github.kitsunekode.Reaper.svg
+              install -Dm644 packaging/reaper.desktop $out/share/applications/io.github.kitsunekode.Reaper.desktop
+              install -dm755 $out/share/reaper/dist
+              cp -r ${studioDist}/. $out/share/reaper/dist/
+              install -dm755 $out/share/reaper/adapters
+              cp -r adapters/. $out/share/reaper/adapters/
+              if [ -d assets/fonts ]; then
+                install -dm755 $out/share/fonts/reaper
+                install -m644 assets/fonts/*.ttf $out/share/fonts/reaper/
+              fi
+              if [ -d electron ]; then
+                install -dm755 $out/lib/reaper-studio
+                cp -r electron/. $out/lib/reaper-studio/
+              fi
+              wrapProgram $out/bin/reaper-studio \
+                --set-default REAPER_DIST_DIR "$out/share/reaper/dist" \
+                --prefix PATH : "$out/bin:${pkgs.lib.makeBinPath (with pkgs; [
+                  ffmpeg-full
+                  gpu-screen-recorder
+                  wl-clipboard
+                  tesseract
+                  curl
+                  xdg-utils
+                  grim
+                  slurp
+                ])}"
+            '';
+            meta = with pkgs.lib; {
+              description = "Native Liquid Glass screen recorder, screenshot annotator, and GPU studio for Wayland/Hyprland";
+              license = licenses.mit;
+              platforms = platforms.linux;
+              mainProgram = "reaper-studio";
+            };
+          });
       in
       {
-        packages.core = pkgs.rustPlatform.buildRustPackage {
-          pname = "reaper-studio-core";
-          version = "0.0.4-alpha.1";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [
-            "-p" "reaper-bridge"
-            "-p" "reaper-overlay"
-            "-p" "reaper-render"
-            "-p" "reaper-mcp"
-          ];
-          nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
-          buildInputs = with pkgs; [
-            gtk4
-            gtk4-layer-shell
-            cairo
-            pango
-            gdk-pixbuf
-            glib
-            wayland
-            vulkan-loader
-          ];
-          postInstall = ''
-            install -Dm755 bin/reaper $out/bin/reaper-studio
-            install -Dm644 public/favicon.svg $out/share/icons/hicolor/scalable/apps/io.github.kitsunekode.Reaper.svg
-            install -Dm644 packaging/reaper.desktop $out/share/applications/io.github.kitsunekode.Reaper.desktop
-            install -dm755 $out/share/reaper/dist
-            cp -r ${studioDist}/. $out/share/reaper/dist/
-            wrapProgram $out/bin/reaper-studio \
-              --prefix PATH : ${pkgs.lib.makeBinPath (with pkgs; [
-                ffmpeg-full
-                gpu-screen-recorder
-                wl-clipboard
-                tesseract
-                curl
-                xdg-utils
-                grim
-                slurp
-              ])}
-          '';
-          meta = with pkgs.lib; {
-            description = "Native Liquid Glass screen recorder, screenshot annotator, and GPU studio for Wayland/Hyprland";
-            license = licenses.mit;
-            platforms = platforms.linux;
-            mainProgram = "reaper-studio";
-          };
-        };
+        packages.core = mkCore { };
 
         packages.default = self.packages.${system}.core;
 

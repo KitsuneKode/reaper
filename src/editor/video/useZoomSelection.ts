@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ZoomKeyframe } from "../../lib/types";
 
 export function useZoomSelection(zooms: ZoomKeyframe[]) {
@@ -17,16 +17,20 @@ export function useZoomSelection(zooms: ZoomKeyframe[]) {
     setAimMode(false);
   }, []);
 
-  return {
-    selectedId: validId,
-    selectedIdRef,
-    selectedZoom,
-    setSelectedId,
-    aimMode,
-    setAimMode,
-    aimActive: aimMode && validId !== null,
-    clearSelection,
-  };
+  const aimActive = aimMode && validId !== null;
+  return useMemo(
+    () => ({
+      selectedId: validId,
+      selectedIdRef,
+      selectedZoom,
+      setSelectedId,
+      aimMode,
+      setAimMode,
+      aimActive,
+      clearSelection,
+    }),
+    [validId, selectedZoom, aimMode, aimActive, clearSelection],
+  );
 }
 
 export type ZoomSelection = ReturnType<typeof useZoomSelection>;

@@ -12,7 +12,7 @@ window.reaper-window:backdrop {
   margin: 0;
   padding: 0;
   color: rgba(255, 255, 255, 0.92);
-  font-family: "Inter 18pt", "Inter", "SF Pro Text", "Geist", system-ui, sans-serif;
+  font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
   font-size: 12px;
   font-weight: 500;
   letter-spacing: -0.01em;
@@ -117,7 +117,7 @@ window.reaper-window.theme-light.background {
 }
 
 .reaper-window button.pill-ear-close:hover {
-  background-color: #ff453a;
+  background-color: @reaper_dark_danger;
   border-color: rgba(255, 255, 255, 0.30);
   color: #ffffff;
 }
@@ -129,7 +129,7 @@ window.reaper-window.theme-light.background {
 }
 
 .theme-light button.pill-ear-close:hover {
-  background-color: #ff3b30;
+  background-color: @reaper_light_danger;
   border-color: transparent;
   color: #ffffff;
 }
@@ -169,7 +169,7 @@ window.reaper-window.theme-light.background {
 }
 
 .reaper-window button.pill-btn.is-on {
-  color: #409cff;
+  color: @reaper_dark_primary_hover;
 }
 
 .reaper-window button.pill-btn.pill-source.is-active,
@@ -205,7 +205,7 @@ window.reaper-window.theme-light.background {
 }
 
 .theme-light button.pill-btn.is-on {
-  color: #007aff;
+  color: @reaper_light_primary;
 }
 
 .theme-light button.pill-btn.pill-source.is-active,
@@ -276,7 +276,7 @@ window.reaper-window.theme-light.background {
   min-width: 8px;
   min-height: 8px;
   border-radius: 4px;
-  background-color: #ff3b30;
+  background-color: @reaper_light_danger;
 }
 
 .pill-live-dot.is-paused {
@@ -284,7 +284,7 @@ window.reaper-window.theme-light.background {
 }
 
 .pill-stop-icon {
-  color: #ff3b30;
+  color: @reaper_light_danger;
 }
 
 .pill-live {
@@ -292,7 +292,7 @@ window.reaper-window.theme-light.background {
 }
 
 .pill-timer {
-  font-family: "JetBrains Mono", "SF Mono", "Geist Mono", monospace;
+  font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 13px;
   font-weight: 600;
   font-feature-settings: "tnum";
@@ -318,23 +318,23 @@ popover.pill-popover > arrow {
 }
 
 popover.pill-popover > contents {
-  background-color: rgba(22, 22, 26, 0.82);
+  background-color: rgba(18, 19, 23, 0.91);
   background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.0) 38%, rgba(0, 0, 0, 0.10) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 14px;
   padding: 6px;
   margin: 0;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
-  color: rgba(255, 255, 255, 0.94);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.95);
   min-width: 232px;
 }
 
 .theme-light popover.pill-popover > contents {
-  background-color: rgba(250, 251, 253, 0.90);
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.70) 0%, rgba(255, 255, 255, 0.0) 40%);
-  border: 1px solid rgba(0, 0, 0, 0.09);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  color: rgba(10, 12, 16, 0.90);
+  background-color: rgba(250, 251, 253, 0.93);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.0) 40%);
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  color: rgba(10, 12, 16, 0.92);
 }
 
 .pop-heading {
@@ -404,12 +404,12 @@ popover.pill-popover > contents {
 }
 
 .pop-check {
-  color: #409cff;
+  color: @reaper_dark_primary_hover;
   font-weight: 700;
 }
 
 .theme-light .pop-check {
-  color: #007aff;
+  color: @reaper_light_primary;
 }
 
 .pop-row {
@@ -431,7 +431,7 @@ popover.pill-popover > contents {
 }
 
 .reaper-window switch:checked {
-  background-color: #0a84ff;
+  background-color: @reaper_dark_primary;
 }
 
 .reaper-window switch > slider {
@@ -454,7 +454,7 @@ popover.pill-popover > contents {
 }
 
 .theme-light switch:checked {
-  background-color: #007aff;
+  background-color: @reaper_light_primary;
 }
 
 /* Tooltips: the node is cleared so only the rounded .reaper-tip paints */
@@ -476,7 +476,7 @@ tooltip.background {
   border-radius: 10px;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
   padding: 7px 11px;
-  font-family: "SF Pro Text", "Inter 18pt", "Inter", system-ui, sans-serif;
+  font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
   letter-spacing: -0.01em;
 }
 
@@ -526,16 +526,16 @@ tooltip.background {
 .shot-toast-thumb,
 .pin-thumb {
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  background-color: rgba(0, 0, 0, 0.35);
-  color: rgba(255, 255, 255, 0.40);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background-color: rgba(12, 13, 16, 0.62);
+  color: rgba(255, 255, 255, 0.45);
 }
 
 .theme-light .shot-toast-thumb,
 .theme-light .pin-thumb {
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  background-color: rgba(220, 225, 232, 0.70);
-  color: rgba(10, 12, 16, 0.35);
+  border: 1px solid rgba(0, 0, 0, 0.10);
+  background-color: rgba(226, 230, 236, 0.88);
+  color: rgba(10, 12, 16, 0.40);
 }
 
 .shot-toast-meta {
@@ -549,26 +549,26 @@ tooltip.background {
 }
 
 .reaper-window button.shot-action {
-  background-color: rgba(255, 255, 255, 0.09);
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  background-color: rgba(255, 255, 255, 0.13);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 9px;
   padding: 5px 9px;
   font-size: 11px;
   font-weight: 600;
-  color: rgba(255, 255, 255, 0.94);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.95);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   transition: background-color 120ms ease-out;
 }
 
 .reaper-window button.shot-action:hover {
-  background-color: rgba(255, 255, 255, 0.17);
+  background-color: rgba(255, 255, 255, 0.21);
   color: #ffffff;
 }
 
 .theme-light button.shot-action {
-  background-color: rgba(255, 255, 255, 0.70);
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  color: rgba(10, 12, 16, 0.88);
+  background-color: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(0, 0, 0, 0.10);
+  color: rgba(10, 12, 16, 0.90);
   box-shadow: inset 0 1px 0 #ffffff;
 }
 
@@ -649,7 +649,7 @@ tooltip.background {
 
 .reaper-window button.tray-chip.is-on,
 .reaper-window button.tray-chip.is-accent {
-  background-color: #0a84ff;
+  background-color: @reaper_dark_primary;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
   color: #ffffff;
 }
@@ -667,7 +667,7 @@ tooltip.background {
 
 .theme-light button.tray-chip.is-on,
 .theme-light button.tray-chip.is-accent {
-  background-color: #007aff;
+  background-color: @reaper_light_primary;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30);
   color: #ffffff;
 }
@@ -733,11 +733,11 @@ tooltip.background {
 }
 
 .pin-card:focus-visible .pin-thumb {
-  border-color: #0a84ff;
+  border-color: @reaper_dark_primary;
 }
 
 .theme-light .pin-card:focus-visible .pin-thumb {
-  border-color: #007aff;
+  border-color: @reaper_light_primary;
 }
 
 .pin-badge,
@@ -749,7 +749,7 @@ tooltip.background {
   font-weight: 700;
   letter-spacing: 0.04em;
   color: #ffffff;
-  background-color: rgba(0, 0, 0, 0.52);
+  background-color: rgba(10, 11, 14, 0.78);
 }
 
 .pin-stamp {
@@ -763,7 +763,7 @@ tooltip.background {
   min-width: 24px;
   min-height: 24px;
   border-radius: 7px;
-  background-color: rgba(0, 0, 0, 0.55);
+  background-color: rgba(10, 11, 14, 0.78);
   color: #ffffff;
   opacity: 0;
   transition: opacity 140ms ease-out, background-color 120ms ease-out;
@@ -775,7 +775,7 @@ tooltip.background {
 }
 
 .reaper-window button.pin-annotate:hover {
-  background-color: #0a84ff;
+  background-color: @reaper_dark_primary;
 }
 
 .pin-flash {
@@ -793,12 +793,12 @@ tooltip.background {
 }
 
 .pin-ring {
-  border: 2px solid #0a84ff;
+  border: 2px solid @reaper_dark_primary;
   border-radius: 10px;
 }
 
 .theme-light .pin-ring {
-  border-color: #007aff;
+  border-color: @reaper_light_primary;
 }
 
 .pin-count {
@@ -808,7 +808,7 @@ tooltip.background {
   font-size: 11px;
   font-weight: 700;
   color: #ffffff;
-  background-color: #0a84ff;
+  background-color: @reaper_dark_primary;
 }
 
 .pin-drag .pin-thumb {
@@ -830,14 +830,14 @@ tooltip.background {
 
 .reaper-window button.pill-btn.qa-tool.is-active,
 .reaper-window button.pill-btn.qa-tool.is-active:hover {
-  background-color: #0a84ff;
+  background-color: @reaper_dark_primary;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
   color: #ffffff;
 }
 
 .theme-light button.pill-btn.qa-tool.is-active,
 .theme-light button.pill-btn.qa-tool.is-active:hover {
-  background-color: #007aff;
+  background-color: @reaper_light_primary;
   color: #ffffff;
 }
 
@@ -852,7 +852,7 @@ tooltip.background {
 }
 
 .reaper-window button.pill-btn.qa-size {
-  font-family: "JetBrains Mono", "SF Mono", "Geist Mono", monospace;
+  font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 12px;
   font-weight: 700;
   min-width: 30px;
@@ -870,7 +870,7 @@ tooltip.background {
 }
 
 .qa-dims {
-  font-family: "JetBrains Mono", "SF Mono", "Geist Mono", monospace;
+  font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 11px;
   font-weight: 500;
   font-feature-settings: "tnum";
@@ -887,7 +887,7 @@ tooltip.background {
   padding: 0 16px 0 13px;
   font-size: 13px;
   font-weight: 600;
-  background-color: #007aff;
+  background-color: @reaper_light_primary;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30);
   color: #ffffff;
   transition: background-color 120ms ease-out;
@@ -940,10 +940,10 @@ tooltip.background {
   padding: 0 11px;
 }
 
-.qa-text-pop entry {
+.qa-text-pop textview {
   min-width: 240px;
   min-height: 30px;
-  padding: 0 10px;
+  padding: 6px 10px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   background-color: rgba(255, 255, 255, 0.08);
@@ -951,19 +951,24 @@ tooltip.background {
   box-shadow: none;
   outline: none;
   color: #ffffff;
-  caret-color: #0a84ff;
+  caret-color: @reaper_dark_primary;
   font-size: 13px;
 }
 
-.qa-text-pop entry:focus-within {
+.qa-text-pop textview text {
+  background-color: transparent;
+  color: inherit;
+}
+
+.qa-text-pop textview:focus-within {
   border-color: rgba(10, 132, 255, 0.80);
 }
 
-.theme-light .qa-text-pop entry {
+.theme-light .qa-text-pop textview {
   border: 1px solid rgba(0, 0, 0, 0.10);
   background-color: rgba(255, 255, 255, 0.80);
   color: #050505;
-  caret-color: #007aff;
+  caret-color: @reaper_light_primary;
 }
 
 /* Freeze-shot live selection size badge */
@@ -972,7 +977,7 @@ tooltip.background {
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 9px;
   padding: 4px 10px;
-  font-family: "SF Mono", "JetBrains Mono", monospace;
+  font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 11px;
   font-weight: 600;
   font-feature-settings: "tnum";
@@ -1026,7 +1031,7 @@ tooltip.background {
 }
 
 .theme-light button.qa-cancel:hover {
-  background-color: #ff3b30;
+  background-color: @reaper_light_danger;
   border-color: transparent;
   color: #ffffff;
 }
@@ -1073,7 +1078,7 @@ tooltip.background {
 }
 
 .qa-zoom-label {
-  font-family: "SF Mono", "JetBrains Mono", monospace;
+  font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 11px;
   font-weight: 600;
   font-feature-settings: "tnum";
@@ -1112,7 +1117,7 @@ tooltip.background {
 }
 
 .reaper-window button.qa-font.is-active {
-  background-color: #0a84ff;
+  background-color: @reaper_dark_primary;
   color: #ffffff;
 }
 
@@ -1121,14 +1126,33 @@ tooltip.background {
 }
 
 .theme-light button.qa-font.is-active {
-  background-color: #007aff;
+  background-color: @reaper_light_primary;
   color: #ffffff;
 }
 
-.qa-font-display { font-family: "SF Pro Display", "Inter", sans-serif; }
-.qa-font-rounded { font-family: "SF Pro Rounded", "SF Pro Display", sans-serif; }
-.qa-font-mono { font-family: "SF Mono", "JetBrains Mono", monospace; }
-.qa-font-serif { font-family: Georgia, serif; }
+.reaper-window button.qa-font.qa-font-sans {
+  font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
+  font-weight: 600;
+  letter-spacing: -0.1px;
+}
+
+.reaper-window button.qa-font.qa-font-display {
+  font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
+  font-weight: 800;
+  letter-spacing: -0.3px;
+}
+
+.reaper-window button.qa-font.qa-font-mono {
+  font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
+  font-weight: 600;
+}
+
+.reaper-window button.qa-font.qa-font-serif {
+  font-family: "Instrument Serif", Georgia, FreeSerif, "Noto Serif", serif;
+  font-style: italic;
+  font-weight: 400;
+  font-size: 12px;
+}
 
 .qa-resize {
   background-color: transparent;
@@ -1209,7 +1233,7 @@ tooltip.background {
 }
 
 .count-number {
-  font-family: "SF Pro Display", "Inter", sans-serif;
+  font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
   font-size: 54px;
   font-weight: 700;
   font-feature-settings: "tnum";

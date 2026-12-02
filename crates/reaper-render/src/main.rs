@@ -1,7 +1,8 @@
 mod encode;
 
 use anyhow::{bail, ensure, Context, Result};
-use encode::VideoEncoder;
+use encode::{VideoEncoder, EXPORT_AUDIO_BITRATE_BPS};
+use reaper_core::export::video_bitrate_budget;
 use reaper_core::project::{
     resolve_canvas_dims, MonitorSwitch, MonitorTrack, ReaperProject, VideoProject,
 };
@@ -101,54 +102,6 @@ fn output_geometry(
     )
 }
 
-fn source_audio_streams(path: &Path) -> Result<usize> {
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a",
-            "-show_entries",
-            "stream=index",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .context("starting FFprobe to inspect source audio")?;
-    ensure!(
-        probe.status.success(),
-        "could not inspect source audio: {}",
-        String::from_utf8_lossy(&probe.stderr).trim()
-    );
-    Ok(String::from_utf8(probe.stdout)?
-        .lines()
-        .filter(|s| !s.trim().is_empty())
-        .count())
-}
-
-fn has_unmuted_audio(proj: &VideoProject, count: usize) -> bool {
-    if count == 0 {
-        return false;
-    }
-    let cfg = &proj.audio_mix;
-    let music = cfg.music_gain != 0.0 && cfg.music_path.as_ref().is_some_and(|p| !p.is_empty());
-    if proj.audio_tracks.len() != count {
-        return music || cfg.system_gain != 0.0 || cfg.mic_gain != 0.0;
-    }
-    let has_discrete = proj
-        .audio_tracks
-        .iter()
-        .any(|role| role == "mic" || role == "system");
-    music
-        || proj.audio_tracks.iter().any(|role| match role.as_str() {
-            "system" => cfg.system_gain != 0.0,
-            "mix" => !has_discrete && cfg.system_gain != 0.0,
-            "mic" => cfg.mic_gain != 0.0,
-            _ => true,
-        })
-}
-
 /// Output frames for `kept_ms` of source at `source_fps` (rounded once, so cuts never drift).
 fn frames_for(kept_ms: u64, source_fps: f64) -> u64 {
     (kept_ms as f64 * source_fps / 1000.0).ceil() as u64
@@ -171,6 +124,22 @@ impl DecodedFrame {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct DecoderTiming {
+    seek_ms: f64,
+    first_frame_delay_ms: f64,
+}
+
+impl DecoderTiming {
+    fn new(source_ms: f64, first_frame_offset_ms: Option<i64>) -> Self {
+        let track_ms = source_ms - first_frame_offset_ms.unwrap_or_default() as f64;
+        Self {
+            seek_ms: track_ms.max(0.0),
+            first_frame_delay_ms: (-track_ms).max(0.0),
+        }
+    }
+}
+
 struct SegmentDecoder {
     process: Child,
     output: BufReader<ChildStdout>,
@@ -179,15 +148,22 @@ struct SegmentDecoder {
 impl SegmentDecoder {
     fn open(
         path: &Path,
-        first_source_ms: f64,
+        timing: DecoderTiming,
         source_fps: f64,
         frames: u64,
         size: Option<(u32, u32)>,
     ) -> Result<Self> {
         // Let the fps filter see the preceding keyframe so a low-rate webcam still
         // shows the frame held at the cut. Both streams sample the same source clock.
-        let mut filter =
-            format!("tpad=stop_mode=clone:stop=-1,fps={source_fps:.9}:start_time=0:round=up");
+        let mut filter = String::new();
+        if timing.first_frame_delay_ms > 0.0 {
+            // A positive first PTS makes fps hold the first image from time zero.
+            let delay_s = timing.first_frame_delay_ms / 1000.0;
+            filter.push_str(&format!("setpts=PTS-STARTPTS+{delay_s:.9}/TB,"));
+        }
+        filter.push_str(&format!(
+            "tpad=stop_mode=clone:stop=-1,fps={source_fps:.9}:start_time=0:round=up"
+        ));
         if let Some((w, h)) = size {
             filter.push_str(&format!(",scale={w}:{h}"));
         }
@@ -196,7 +172,7 @@ impl SegmentDecoder {
                 "-loglevel",
                 "error",
                 "-ss",
-                &format!("{:.9}", first_source_ms / 1000.0),
+                &format!("{:.9}", timing.seek_ms / 1000.0),
                 "-noaccurate_seek",
                 "-threads:v",
                 "0",
@@ -401,6 +377,7 @@ fn render_video_gpu(
     preset: &str,
     fps: u32,
     max_height: Option<u32>,
+    max_size_mb: Option<f64>,
 ) -> Result<()> {
     let fps = fps.clamp(24, 120);
     let pad = (proj.frame.padding.round().clamp(0.0, 180.0) as u32) & !1;
@@ -454,7 +431,7 @@ fn render_video_gpu(
                     t_ms: s.t_ms,
                     x: s.x,
                     y: s.y,
-                    clicked: s.clicked,
+                    clicked: s.clicked && s.button.as_deref() != Some("dwell"),
                 })
                 .collect()
         })
@@ -467,7 +444,9 @@ fn render_video_gpu(
     let duration_s = total_frames as f64 / f64::from(fps);
 
     let source = Path::new(&proj.video_path);
-    let audio = if preset != "gif" && has_unmuted_audio(proj, source_audio_streams(source)?) {
+    let audio = if preset != "gif"
+        && reaper_audio::has_unmuted_source_audio(source, &proj.audio_mix, &proj.audio_tracks)?
+    {
         let temp = TempFile::unique("reaper-render-audio", "opus")?;
         reaper_audio::render_studio_mix_with_tracks(
             source,
@@ -492,6 +471,16 @@ fn render_video_gpu(
     );
 
     let audio_length_filter = audio_filter(duration_s);
+    let audio_bps = if audio.is_some() {
+        EXPORT_AUDIO_BITRATE_BPS
+    } else {
+        0
+    };
+    let bitrate = max_size_mb
+        .filter(|_| preset != "gif")
+        .map(|limit| video_bitrate_budget(limit, duration_s, audio_bps))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let mut encoder = VideoEncoder::open(
         preset,
         (out_w, out_h),
@@ -500,6 +489,7 @@ fn render_video_gpu(
         audio
             .as_ref()
             .map(|file| (file.path.as_path(), audio_length_filter.as_str())),
+        bitrate,
     )?;
 
     // Decode source frames cleanly per kept EDL segment
@@ -557,7 +547,7 @@ fn render_video_gpu(
         } else {
             Some(SegmentDecoder::open(
                 Path::new(&proj.video_path),
-                first_ms,
+                DecoderTiming::new(first_ms, None),
                 source_fps,
                 count,
                 Some((src_w, src_h)),
@@ -568,7 +558,7 @@ fn render_video_gpu(
             for track in &proj.monitor_tracks {
                 decs.push(SegmentDecoder::open(
                     Path::new(&track.video_path),
-                    first_ms,
+                    DecoderTiming::new(first_ms, track.first_frame_offset_ms),
                     source_fps,
                     count,
                     Some((src_w, src_h)),
@@ -579,7 +569,15 @@ fn render_video_gpu(
             Vec::new()
         };
         let mut webcam = webcam_path
-            .map(|path| SegmentDecoder::open(path, first_ms, source_fps, count, None))
+            .map(|path| {
+                SegmentDecoder::open(
+                    path,
+                    DecoderTiming::new(first_ms, None),
+                    source_fps,
+                    count,
+                    None,
+                )
+            })
             .transpose()?;
         // At an exact cut the frame belongs to the incoming half-open segment.
         let segment = EditDecisionList {
@@ -718,7 +716,7 @@ fn render_video_gpu(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: reaper-render <project.json> <output.mp4|output.gif> [preset] [fps] [max_height]");
+        eprintln!("Usage: reaper-render <project.json> <output.mp4|output.gif> [preset] [fps] [max_height] [max_size_mb]");
         std::process::exit(2);
     }
     let proj_path = PathBuf::from(&args[1]);
@@ -726,6 +724,12 @@ fn main() -> Result<()> {
     let preset = args.get(3).map(String::as_str).unwrap_or("share");
     let fps: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60);
     let max_height: Option<u32> = args.get(5).and_then(|s| s.parse().ok()).filter(|&h| h > 0);
+
+    let max_size_mb = args
+        .get(6)
+        .map(|value| value.parse::<f64>())
+        .transpose()
+        .context("invalid export size limit in MB")?;
 
     let raw = fs::read_to_string(&proj_path).context("failed to read project json")?;
     let proj: VideoProject = match serde_json::from_str::<ReaperProject>(&raw) {
@@ -735,7 +739,7 @@ fn main() -> Result<()> {
             .context("failed to parse VideoProject json")?,
     };
 
-    render_video_gpu(&proj, &out_path, preset, fps, max_height)
+    render_video_gpu(&proj, &out_path, preset, fps, max_height, max_size_mb)
 }
 
 #[cfg(test)]
@@ -817,6 +821,80 @@ mod tests {
     }
 
     #[test]
+    fn monitor_decode_timing_aligns_late_early_and_legacy_tracks() {
+        assert_eq!(
+            DecoderTiming::new(600.0, Some(250)),
+            DecoderTiming {
+                seek_ms: 350.0,
+                first_frame_delay_ms: 0.0,
+            }
+        );
+        assert_eq!(
+            DecoderTiming::new(100.0, Some(250)),
+            DecoderTiming {
+                seek_ms: 0.0,
+                first_frame_delay_ms: 150.0,
+            }
+        );
+        assert_eq!(DecoderTiming::new(100.0, Some(-25)).seek_ms, 125.0);
+        assert_eq!(DecoderTiming::new(100.0, None).seek_ms, 100.0);
+    }
+
+    #[test]
+    fn late_monitor_decoder_holds_its_first_frame_until_start() -> Result<()> {
+        let fixture = TempFile::unique("reaper-late-monitor", "mkv")?;
+        ensure!(
+            Command::new("ffmpeg")
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=64x64:rate=10:duration=1",
+                    "-c:v",
+                    "ffv1",
+                ])
+                .arg(&fixture.path)
+                .status()?
+                .success(),
+            "could not create monitor timing fixture"
+        );
+
+        let frames = |source_ms, offset, count| -> Result<Vec<Vec<u8>>> {
+            let mut decoder = SegmentDecoder::open(
+                &fixture.path,
+                DecoderTiming::new(source_ms, offset),
+                10.0,
+                count,
+                None,
+            )?;
+            let mut frame = DecodedFrame::default();
+            (0..count)
+                .map(|_| {
+                    ensure!(decoder.read_frame(&mut frame)?, "missing fixture frame");
+                    Ok(frame.pixels.clone())
+                })
+                .collect()
+        };
+        let native = frames(0.0, None, 5)?;
+        assert_ne!(native[0], native[1]);
+        let late = frames(0.0, Some(200), 5)?;
+        assert_eq!(frames(400.0, Some(200), 3)?, native[2..]);
+        assert_eq!(
+            late,
+            [
+                native[0].clone(),
+                native[0].clone(),
+                native[0].clone(),
+                native[1].clone(),
+                native[2].clone()
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn monitor_transition_slides_along_physical_layout() {
         let tracks = vec![
             MonitorTrack {
@@ -827,6 +905,7 @@ mod tests {
                 height: 1440,
                 video_path: "/tmp/a.mp4".into(),
                 proxy_path: None,
+                first_frame_offset_ms: None,
             },
             MonitorTrack {
                 name: "DP-3".into(),
@@ -836,6 +915,7 @@ mod tests {
                 height: 1440,
                 video_path: "/tmp/b.mp4".into(),
                 proxy_path: None,
+                first_frame_offset_ms: None,
             },
         ];
         let switches = vec![MonitorSwitch {

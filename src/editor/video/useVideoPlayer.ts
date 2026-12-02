@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDelayedFlag, useFlash } from "../../hooks/useFlash";
 import {
   chapterTitleAt,
@@ -27,8 +27,12 @@ const IDLE_HOLD: HoldState = { active: false, wasPlaying: false, source: null };
 const OSD_MS = 900;
 const SPINNER_DELAY_MS = 300;
 const HOLD_RATE = 2;
+const WEBCAM_DRIFT_S = 0.12;
+const WEBCAM_TAIL_S = 0.05;
+const REVERSE_SAFETY_MS = 250;
+const REVERSE_MAX_STEP_MS = 250;
 
-interface ShuttleState {
+export interface ShuttleState {
   dir: -1 | 0 | 1;
   rate: number;
 }
@@ -52,6 +56,37 @@ function releasePipStream(pv: HTMLVideoElement | null) {
 
 function alignMedia(el: HTMLMediaElement, ms: number, slopMs: number) {
   if (Math.abs(el.currentTime * 1000 - ms) > slopMs) el.currentTime = ms / 1000;
+}
+
+function recordedWebcam(el: HTMLVideoElement | null): HTMLVideoElement | null {
+  return el && !el.srcObject && el.readyState >= 1 ? el : null;
+}
+
+function webcamTimeAt(el: HTMLMediaElement, ms: number): number {
+  const t = Math.max(0, ms / 1000);
+  return Number.isFinite(el.duration) && el.duration > 0 ? Math.min(t, el.duration) : t;
+}
+
+function alignWebcam(el: HTMLVideoElement | null, ms: number, slopS: number) {
+  const wv = recordedWebcam(el);
+  if (!wv) return null;
+  const target = webcamTimeAt(wv, ms);
+  if (Math.abs(wv.currentTime - target) > slopS) wv.currentTime = target;
+  return { wv, target };
+}
+
+function followWebcam(el: HTMLVideoElement | null, ms: number) {
+  const hit = alignWebcam(el, ms, WEBCAM_DRIFT_S);
+  if (hit?.wv.paused && hit.target < hit.wv.duration - WEBCAM_TAIL_S) playQuietly(hit.wv);
+}
+
+function onEveryCameraFrame(el: HTMLVideoElement, fn: () => void): () => void {
+  if (typeof el.requestVideoFrameCallback === "function") {
+    const id = el.requestVideoFrameCallback(fn);
+    return () => el.cancelVideoFrameCallback(id);
+  }
+  const id = requestAnimationFrame(fn);
+  return () => cancelAnimationFrame(id);
 }
 
 function nextFrameMs(
@@ -120,6 +155,7 @@ export function useVideoPlayer({
   const [holdFast, setHoldFast] = useState(false);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
+  const [shuttleState, setShuttleState] = useState<ShuttleState>(IDLE_SHUTTLE);
   const { value: osd, show: showOsd } = useFlash<string>();
   const buffering = useDelayedFlag(SPINNER_DELAY_MS);
 
@@ -136,7 +172,7 @@ export function useVideoPlayer({
   const chapterRef = useRef<string | null>(null);
   const scrubRef = useRef<{ id: number; wasPlaying: boolean } | null>(null);
   const shuttleRef = useRef<ShuttleState>(IDLE_SHUTTLE);
-  const reverseRafRef = useRef(0);
+  const reverseStopRef = useRef<(() => void) | null>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -202,6 +238,11 @@ export function useVideoPlayer({
     setPlaying(next);
   }, []);
 
+  const setShuttleBoth = useCallback((next: ShuttleState) => {
+    shuttleRef.current = next;
+    setShuttleState(next);
+  }, []);
+
   const seekTo = useCallback(
     (ms: number) => {
       const { trim } = projectRef.current;
@@ -212,6 +253,7 @@ export function useVideoPlayer({
       eachMonitor(monitorVideosRef.current, (mv) => {
         if (mv.readyState >= 1) mv.currentTime = clamped / 1000;
       });
+      alignWebcam(webcamVideoRef.current, clamped, 0.001);
       syncMixAudio(clamped, true);
       renderAt(clamped);
       syncUi(clamped);
@@ -232,8 +274,8 @@ export function useVideoPlayer({
   }, [storageKey]);
 
   const stopReverse = useCallback(() => {
-    cancelAnimationFrame(reverseRafRef.current);
-    reverseRafRef.current = 0;
+    reverseStopRef.current?.();
+    reverseStopRef.current = null;
   }, []);
 
   const playbackRate = useCallback((speed = projectRef.current.trim.speed) => {
@@ -244,11 +286,11 @@ export function useVideoPlayer({
 
   const togglePlay = useCallback(() => {
     stopReverse();
-    shuttleRef.current = IDLE_SHUTTLE;
+    setShuttleBoth(IDLE_SHUTTLE);
     const { trim } = projectRef.current;
     if (!playingRef.current && playheadRef.current >= trim.end_ms - 30) seekTo(trim.start_ms);
     setPlayingBoth(!playingRef.current);
-  }, [seekTo, setPlayingBoth, stopReverse]);
+  }, [seekTo, setPlayingBoth, setShuttleBoth, stopReverse]);
 
   const applyMediaRate = useCallback(
     (speed = projectRef.current.trim.speed) => {
@@ -263,6 +305,11 @@ export function useVideoPlayer({
         mv.playbackRate = rate;
         mv.muted = true;
       });
+      const wv = webcamVideoRef.current;
+      if (wv && !wv.srcObject) {
+        wv.playbackRate = rate;
+        wv.muted = true;
+      }
       const mix = mixAudioRef.current;
       if (mix) {
         mix.playbackRate = rate / Math.max(0.25, speed);
@@ -276,44 +323,72 @@ export function useVideoPlayer({
   const stepFrames = useCallback(
     (frames: number) => {
       stopReverse();
-      shuttleRef.current = IDLE_SHUTTLE;
+      setShuttleBoth(IDLE_SHUTTLE);
       if (playingRef.current) setPlayingBoth(false);
       const p = projectRef.current;
       return seekTo(frameStepTarget(playheadRef.current, frames, p.fps));
     },
-    [seekTo, setPlayingBoth, stopReverse],
+    [seekTo, setPlayingBoth, setShuttleBoth, stopReverse],
   );
 
   const runReverse = useCallback(() => {
-    if (reverseRafRef.current) return;
+    if (reverseStopRef.current) return;
     let last = performance.now();
-    const step = (now: number) => {
+    let raf = 0;
+    let timer = 0;
+    let waitingOn: HTMLVideoElement | null = null;
+    const clear = () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+      waitingOn?.removeEventListener("seeked", onSeeked);
+      waitingOn = null;
+    };
+    const finish = (idle: boolean) => {
+      clear();
+      reverseStopRef.current = null;
+      if (idle) setShuttleBoth(IDLE_SHUTTLE);
+    };
+    const step = () => {
+      clear();
       const s = shuttleRef.current;
-      const { trim } = projectRef.current;
+      const p = projectRef.current;
+      const { trim } = p;
       if (s.dir >= 0 || scrubRef.current) {
-        reverseRafRef.current = 0;
-        if (s.dir < 0) shuttleRef.current = IDLE_SHUTTLE;
+        finish(s.dir < 0);
         return;
       }
-      const dt = Math.min(64, now - last);
+      const now = performance.now();
+      const dt = Math.min(REVERSE_MAX_STEP_MS, now - last);
       last = now;
       const wanted = reverseTarget(playheadRef.current - dt * s.rate * trim.speed, trim.cuts);
       const landed = seekTo(Math.max(trim.start_ms, wanted));
       if (landed <= trim.start_ms) {
-        shuttleRef.current = IDLE_SHUTTLE;
-        reverseRafRef.current = 0;
+        finish(true);
         return;
       }
-      reverseRafRef.current = requestAnimationFrame(step);
+      const vid = videoRef.current;
+      if (vid && !p.demo_mode && vid.readyState >= 1 && vid.seeking) {
+        waitingOn = vid;
+        vid.addEventListener("seeked", onSeeked, { once: true });
+        timer = window.setTimeout(step, REVERSE_SAFETY_MS);
+        return;
+      }
+      raf = requestAnimationFrame(step);
     };
-    reverseRafRef.current = requestAnimationFrame(step);
-  }, [seekTo]);
+    function onSeeked() {
+      waitingOn = null;
+      window.clearTimeout(timer);
+      raf = requestAnimationFrame(step);
+    }
+    reverseStopRef.current = clear;
+    raf = requestAnimationFrame(step);
+  }, [seekTo, setShuttleBoth]);
 
   const shuttle = useCallback(
     (dir: -1 | 0 | 1): ShuttleState => {
       if (dir === 0) {
         stopReverse();
-        shuttleRef.current = IDLE_SHUTTLE;
+        setShuttleBoth(IDLE_SHUTTLE);
         applyMediaRate();
         setPlayingBoth(false);
         return IDLE_SHUTTLE;
@@ -324,7 +399,7 @@ export function useVideoPlayer({
         dir,
         SHUTTLE_MAX,
       );
-      shuttleRef.current = next;
+      setShuttleBoth(next);
       if (dir > 0) {
         stopReverse();
         const { trim } = projectRef.current;
@@ -337,7 +412,7 @@ export function useVideoPlayer({
       runReverse();
       return next;
     },
-    [applyMediaRate, runReverse, seekTo, setPlayingBoth, stopReverse],
+    [applyMediaRate, runReverse, seekTo, setPlayingBoth, setShuttleBoth, stopReverse],
   );
 
   const isMoving = useCallback(() => playingRef.current || shuttleRef.current.dir < 0, []);
@@ -421,11 +496,11 @@ export function useVideoPlayer({
       renderAt(endMs);
       syncUi(endMs);
       holdRef.current = IDLE_HOLD;
-      shuttleRef.current = IDLE_SHUTTLE;
+      setShuttleBoth(IDLE_SHUTTLE);
       setHoldFast(false);
       setPlayingBoth(false);
     },
-    [renderAt, syncUi, setPlayingBoth],
+    [renderAt, syncUi, setPlayingBoth, setShuttleBoth],
   );
 
   useEffect(() => {
@@ -446,6 +521,17 @@ export function useVideoPlayer({
     drawFrame(project, aimActive, playheadRef.current);
   }, [project, aimActive, drawFrame]);
 
+  const syncWebcam = useCallback(() => {
+    applyMediaRate();
+    const ms = playheadRef.current;
+    if (playingRef.current) {
+      followWebcam(webcamVideoRef.current, ms);
+      return;
+    }
+    alignWebcam(webcamVideoRef.current, ms, 0.001);
+    renderAt(ms);
+  }, [applyMediaRate, renderAt]);
+
   useEffect(() => {
     applyMediaRate();
     const vid = videoRef.current;
@@ -455,6 +541,7 @@ export function useVideoPlayer({
       vid?.pause();
       mix?.pause();
       eachMonitor(monitors, (mv) => mv.pause());
+      recordedWebcam(webcamVideoRef.current)?.pause();
       return;
     }
     const at = playheadRef.current;
@@ -462,6 +549,7 @@ export function useVideoPlayer({
       alignMedia(vid, at, 120);
       playQuietly(vid);
     }
+    followWebcam(webcamVideoRef.current, at);
     if (mix) {
       syncMixAudio(at);
       playQuietly(mix);
@@ -501,6 +589,7 @@ export function useVideoPlayer({
       eachMonitor(monitorVideosRef.current, (mv) => {
         if (mv.readyState >= 1) alignMedia(mv, next, 150);
       });
+      followWebcam(webcamVideoRef.current, next);
       renderAt(next);
       syncUi(next);
       schedule();
@@ -523,6 +612,33 @@ export function useVideoPlayer({
       vid?.removeEventListener("seeking", wake);
     };
   }, [playing, renderAt, syncUi, syncMixAudio, stopAtEnd, playbackRate]);
+
+  useEffect(() => {
+    const wv = webcamVideoRef.current;
+    if (playing || !wv) return;
+    let cancel: (() => void) | null = null;
+    const frame = () => {
+      cancel = null;
+      if (!(wv.srcObject instanceof MediaStream)) return;
+      renderAt(playheadRef.current);
+      cancel = onEveryCameraFrame(wv, frame);
+    };
+    const start = () => {
+      if (!cancel) frame();
+    };
+    const stop = () => {
+      cancel?.();
+      cancel = null;
+    };
+    start();
+    wv.addEventListener("playing", start);
+    wv.addEventListener("emptied", stop);
+    return () => {
+      stop();
+      wv.removeEventListener("playing", start);
+      wv.removeEventListener("emptied", stop);
+    };
+  }, [playing, renderAt]);
 
   useEffect(() => stopReverse, [stopReverse]);
 
@@ -547,53 +663,92 @@ export function useVideoPlayer({
     };
   }, [persistPlayhead]);
 
-  return {
-    playing,
-    holdFast,
-    volume,
-    muted,
-    osd,
-    showSpinner: buffering.on,
-    markBuffering: buffering.arm,
-    clearBuffering: buffering.clear,
-    projectRef,
-    playheadRef,
-    playingRef,
-    aimRef,
-    trackWidthRef,
-    tlZoomRef,
-    scrubRef,
-    stageRef,
-    canvasRef,
-    videoRef,
-    mixAudioRef,
-    webcamVideoRef,
-    pipVideoRef,
-    monitorVideosRef,
-    tlScrollRef,
-    playheadElRef,
-    timecodeElRef,
-    chapterElRef,
-    flashOsd,
-    renderAt,
-    syncUi,
-    syncMixAudio,
-    setPlayingBoth,
-    seekTo,
-    togglePlay,
-    stepFrames,
-    shuttle,
-    isMoving,
-    applyMediaRate,
-    beginHold,
-    endHold,
-    holdSource,
-    setVolumeBoth,
-    currentVolume,
-    toggleMute,
-    toggleFullscreen,
-    togglePip,
-  };
+  const showSpinner = buffering.on;
+  const markBuffering = buffering.arm;
+  const clearBuffering = buffering.clear;
+
+  return useMemo(
+    () => ({
+      playing,
+      holdFast,
+      volume,
+      muted,
+      osd,
+      shuttleState,
+      showSpinner,
+      markBuffering,
+      clearBuffering,
+      projectRef,
+      playheadRef,
+      playingRef,
+      aimRef,
+      trackWidthRef,
+      tlZoomRef,
+      scrubRef,
+      stageRef,
+      canvasRef,
+      videoRef,
+      mixAudioRef,
+      webcamVideoRef,
+      pipVideoRef,
+      monitorVideosRef,
+      tlScrollRef,
+      playheadElRef,
+      timecodeElRef,
+      chapterElRef,
+      flashOsd,
+      renderAt,
+      syncUi,
+      syncMixAudio,
+      syncWebcam,
+      setPlayingBoth,
+      seekTo,
+      togglePlay,
+      stepFrames,
+      shuttle,
+      isMoving,
+      applyMediaRate,
+      beginHold,
+      endHold,
+      holdSource,
+      setVolumeBoth,
+      currentVolume,
+      toggleMute,
+      toggleFullscreen,
+      togglePip,
+    }),
+    [
+      playing,
+      holdFast,
+      volume,
+      muted,
+      osd,
+      shuttleState,
+      showSpinner,
+      markBuffering,
+      clearBuffering,
+      flashOsd,
+      renderAt,
+      syncUi,
+      syncMixAudio,
+      syncWebcam,
+      setPlayingBoth,
+      seekTo,
+      togglePlay,
+      stepFrames,
+      shuttle,
+      isMoving,
+      applyMediaRate,
+      beginHold,
+      endHold,
+      holdSource,
+      setVolumeBoth,
+      currentVolume,
+      toggleMute,
+      toggleFullscreen,
+      togglePip,
+    ],
+  );
 }
 
 export type VideoPlayer = ReturnType<typeof useVideoPlayer>;

@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"

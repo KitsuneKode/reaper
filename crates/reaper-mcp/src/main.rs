@@ -326,6 +326,7 @@ fn tool_definitions() -> Value {
                     "project_id": { "type": "string" },
                     "preset": { "type": "string", "enum": ["share", "sharp", "showcase", "gif"] },
                     "fps": { "type": "integer" },
+                    "max_size_mb": { "type": "number", "exclusiveMinimum": 0 },
                     "output_name": { "type": "string" }
                 },
                 "required": ["project_id"]
@@ -514,12 +515,21 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             };
             let fps = args["fps"].as_u64().map(|v| v as u32).unwrap_or(vp.fps);
             let output_name = args["output_name"].as_str().map(str::to_string);
+            let max_size_mb = args
+                .get("max_size_mb")
+                .map(|value| {
+                    value
+                        .as_f64()
+                        .ok_or_else(|| "max_size_mb must be a number".to_string())
+                })
+                .transpose()?;
             let res = export_video(
                 &vp,
                 &ExportOptions {
                     preset,
                     fps,
                     max_height: None,
+                    max_size_mb,
                     output_name,
                 },
             )?;
@@ -661,6 +671,15 @@ mod tests {
             params: json!({}),
         })
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8);
+        let export = tools
+            .iter()
+            .find(|tool| tool["name"] == "reaper_export_video")
+            .unwrap();
+        assert_eq!(
+            export["inputSchema"]["properties"]["max_size_mb"]["type"],
+            "number"
+        );
     }
 }

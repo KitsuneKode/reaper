@@ -102,7 +102,11 @@ export function VideoMedia({
         className="hidden"
         muted
         playsInline
-        loop
+        preload="auto"
+        onLoadedData={player.syncWebcam}
+        onSeeked={() => {
+          if (!player.playingRef.current) player.renderAt(player.playheadRef.current);
+        }}
       />
       <video ref={player.pipVideoRef} className="hidden" muted playsInline />
       {!demo && monitorTracks.map((t) => <MonitorVideo key={t.name} track={t} player={player} />)}

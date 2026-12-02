@@ -419,7 +419,7 @@
     position: absolute;
     inset: 0;
     border-radius: 999px;
-    background: var(--primary);
+    background: var(--primary-bg);
   }
 
   .pill-active.neutral {
@@ -510,13 +510,17 @@
     align-items: center;
     gap: 6px;
     border-radius: 999px;
-    background: rgba(10, 10, 12, 0.78);
+    background: var(--osd-bg);
     color: #fafafa;
     font-size: var(--text-xs);
     font-weight: 550;
     font-variant-numeric: tabular-nums;
     backdrop-filter: blur(14px);
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08) inset;
+    box-shadow: 0 0 0 1px var(--osd-line) inset;
+  }
+
+  .osd-shuttle {
+    left: 14px;
   }
 
   .tl-hover {
@@ -1247,7 +1251,7 @@
     height: 20px;
     padding: 0 7px;
     border-radius: 6px;
-    background: rgba(9, 9, 11, 0.74);
+    background: var(--osd-bg);
     color: #f4f4f5;
     font-size: var(--text-2xs);
     font-weight: 500;
@@ -1324,8 +1328,8 @@
     gap: 1px;
     padding: 2px;
     border-radius: 9px;
-    background: rgba(9, 9, 11, 0.76);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    background: var(--osd-bg);
+    box-shadow: inset 0 0 0 1px var(--osd-line);
     backdrop-filter: blur(12px);
     opacity: 0;
     transform: translateY(-2px);
@@ -1407,7 +1411,7 @@
     height: 26px;
     padding: 0 10px;
     border-radius: 999px;
-    background: rgba(9, 9, 11, 0.82);
+    background: var(--osd-bg);
     color: #f4f4f5;
     font-size: var(--text-xs);
     font-weight: 500;

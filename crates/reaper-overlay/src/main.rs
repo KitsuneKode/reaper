@@ -1,4 +1,5 @@
 mod bridge_client;
+mod fonts;
 mod freeze_shot;
 mod glass;
 mod hypr;
@@ -44,7 +45,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const OVERLAY_CSS: &str = include_str!("theme.css");
+const OVERLAY_CSS: &str = concat!(
+    include_str!("../../../tokens/overlay-tokens.css"),
+    "\n",
+    include_str!("theme.css")
+);
 const DEFAULT_BOTTOM: i32 = 18;
 const TRAY_GAP: i32 = 10;
 const SLIDE_MS: f64 = 170.0;
@@ -345,6 +350,74 @@ fn monitor_named(name: &str) -> Option<gdk::Monitor> {
         .find(|m| m.connector().as_deref() == Some(name))
 }
 
+fn focused_gdk_monitor() -> Option<gdk::Monitor> {
+    let monitors = hypr::monitors();
+    let focused = monitors.iter().find(|m| m.focused)?;
+    monitor_named(&focused.name)
+}
+
+fn hypr_monitor_at_point(x: f64, y: f64) -> Option<hypr::MonitorInfo> {
+    hypr::monitors().into_iter().find(|m| {
+        let (mx, my, mw, mh) = m.logical_rect();
+        x >= f64::from(mx) && x < f64::from(mx + mw) && y >= f64::from(my) && y < f64::from(my + mh)
+    })
+}
+
+fn move_pill_to_monitor(
+    win: &ApplicationWindow,
+    pos: &Rc<Cell<Option<PillPos>>>,
+    target: &gdk::Monitor,
+) {
+    let current_conn = pill_monitor(win).and_then(|m| m.connector());
+    let target_conn = target.connector();
+    if current_conn == target_conn {
+        return;
+    }
+    let was_visible = win.is_visible();
+    if was_visible {
+        win.set_visible(false);
+    }
+    win.set_monitor(Some(target));
+    if let Some(p) = pos.get() {
+        let g = target.geometry();
+        let w = win.width().max(320);
+        let h = win.height().max(glass::PILL_HEIGHT as i32);
+        let clamped = clamp_pos(p, (g.width(), g.height()), (w, h));
+        pos.set(Some(clamped));
+        place_pill(win, Some(clamped));
+    } else {
+        place_pill(win, None);
+    }
+    if was_visible {
+        win.set_visible(true);
+    }
+}
+
+fn same_monitor(a: Option<&gdk::Monitor>, b: Option<&gdk::Monitor>) -> bool {
+    match (a.and_then(|m| m.connector()), b.and_then(|m| m.connector())) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Who moves the pill during a drag: exactly one scheduler, never both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragCadence {
+    /// The `DRAG_STEP` timer reads Hyprland's cursor, so it keeps going while the
+    /// compositor sends no motion or frame events.
+    Ticker,
+    /// No compositor cursor: GTK's motion events drive the moves, throttled to `DRAG_STEP`.
+    Motion,
+}
+
+fn drag_cadence(compositor_cursor: bool) -> DragCadence {
+    if compositor_cursor {
+        DragCadence::Ticker
+    } else {
+        DragCadence::Motion
+    }
+}
+
 fn place_pill(win: &ApplicationWindow, pos: Option<PillPos>) {
     match pos {
         Some(p) => {
@@ -366,6 +439,91 @@ struct Parked {
     pos: Option<PillPos>,
     monitor: Option<gdk::Monitor>,
     hidden: bool,
+}
+
+/// How long the compositor gets to drop a hidden or moved surface before a capture's first
+/// frame is taken.
+const CAPTURE_SETTLE: Duration = Duration::from_millis(120);
+
+/// How long a capture that just hid the overlay waits for the compositor: nothing if nothing
+/// was showing.
+fn capture_settle(any_visible: bool) -> Duration {
+    if any_visible {
+        CAPTURE_SETTLE
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Which floating pins a capture would see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinCover {
+    /// The capture may land on any monitor.
+    All,
+    /// Only pins on a monitor that overlaps this area.
+    Area(park::Rect),
+}
+
+impl PinCover {
+    /// Whether a pin on `monitor` would be in frame; a pin whose monitor is unknown is.
+    fn sees(self, monitor: Option<park::Rect>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Area(area) => monitor.is_none_or(|m| m.intersects(area)),
+        }
+    }
+}
+
+/// The pins a recording of `source` over `area` would capture: a region is picked with
+/// `slurp` on any monitor, so it hides all of them.
+fn record_pin_cover(source: PillSource, area: Option<park::Rect>) -> PinCover {
+    match (source, area) {
+        (PillSource::Region, _) | (_, None) => PinCover::All,
+        (_, Some(area)) => PinCover::Area(area),
+    }
+}
+
+/// What a capture took off screen: whether anything was showing, and the pins to give back
+/// once the capture is done.
+#[derive(Default)]
+struct HiddenSurfaces {
+    any: bool,
+    pins: Vec<glib::WeakRef<gtk4::Window>>,
+}
+
+fn surface_monitor_rect(win: &gtk4::Window) -> Option<park::Rect> {
+    let surface = win.surface()?;
+    let g = WidgetExt::display(win)
+        .monitor_at_surface(&surface)?
+        .geometry();
+    Some(park::Rect::new((g.x(), g.y(), g.width(), g.height())))
+}
+
+/// Shows again the pins a capture hid, unless the user closed them meanwhile.
+fn restore_pins(pins: Vec<glib::WeakRef<gtk4::Window>>) {
+    for pin in pins.iter().filter_map(glib::WeakRef::upgrade) {
+        if pin.application().is_some() {
+            pin.set_visible(true);
+        }
+    }
+}
+
+/// Gives `pins` back once the screenshot that `pending` tracks has finished.
+fn restore_pins_after_shot(pending: &Rc<Cell<bool>>, pins: Vec<glib::WeakRef<gtk4::Window>>) {
+    if pins.is_empty() {
+        return;
+    }
+    let pending = Rc::clone(pending);
+    let mut pins = Some(pins);
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        if pending.get() {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(pins) = pins.take() {
+            restore_pins(pins);
+        }
+        glib::ControlFlow::Break
+    });
 }
 
 /// The area a recording of `snap` will capture in layout pixels; `None` when it may follow
@@ -444,11 +602,12 @@ fn apply_parking(
             place_pill(win, Some(p));
         }
         park::Park::Monitor(name) => {
-            if let Some(m) = monitor_named(name) {
-                win.set_monitor(Some(&m));
-            }
             pos.set(None);
-            place_pill(win, None);
+            if let Some(m) = monitor_named(name) {
+                move_pill_to_monitor(win, pos, &m);
+            } else {
+                place_pill(win, None);
+            }
         }
         park::Park::Hide => {}
     }
@@ -458,11 +617,11 @@ fn apply_parking(
 /// Puts the pill back where it was before the recording and shows it again if the recording
 /// hid it. Stopping from the pill hides it afterwards on purpose: Studio opens on stop.
 fn unpark(win: &ApplicationWindow, pos: &Rc<Cell<Option<PillPos>>>, saved: Parked) {
-    if let Some(m) = saved.monitor {
-        win.set_monitor(Some(&m));
-    }
     pos.set(saved.pos);
-    place_pill(win, saved.pos);
+    if let Some(m) = saved.monitor {
+        move_pill_to_monitor(win, pos, &m);
+    }
+    place_pill(win, pos.get());
     if saved.hidden {
         win.set_visible(true);
     }
@@ -680,6 +839,9 @@ fn close_on_click(btn: &Button, win: &ApplicationWindow) {
 /// Floating preview of one capture; a recording shows its poster with an Open in Studio action.
 pub(crate) fn open_floating_pin(app: &Application, image: &Path, is_video: bool) {
     let win = surface_window(app, "reaper-pin-window", "reaper-pin", Layer::Top);
+    if let Some(mon) = focused_gdk_monitor() {
+        win.set_monitor(Some(&mon));
+    }
     win.set_anchor(Edge::Top, true);
     win.set_anchor(Edge::Right, true);
     win.set_margin(Edge::Top, 28);
@@ -773,6 +935,9 @@ pub(crate) fn open_last_shot(app: &Application) {
 
 fn corner_window(app: &Application) -> ApplicationWindow {
     let win = surface_window(app, "reaper-toast-window", "reaper-toast", Layer::Overlay);
+    if let Some(mon) = focused_gdk_monitor() {
+        win.set_monitor(Some(&mon));
+    }
     win.set_anchor(Edge::Bottom, true);
     win.set_anchor(Edge::Right, true);
     win.set_margin(Edge::Bottom, 20);
@@ -965,6 +1130,10 @@ enum IpcCommand {
     Pins,
     LastShot,
     Stop,
+    /// Clears every overlay surface off screen before the bridge takes a capture itself.
+    HideForCapture,
+    /// Gives back the pins `HideForCapture` took away.
+    RestoreAfterCapture,
     /// A capture, after a `delay`-second countdown when non-zero.
     Shot(ShotRequest, u32),
 }
@@ -995,6 +1164,8 @@ impl IpcCommand {
             "pins" => Self::Pins,
             "last-shot" => Self::LastShot,
             "stop" => Self::Stop,
+            "hide-for-capture" => Self::HideForCapture,
+            "restore-after-capture" => Self::RestoreAfterCapture,
             other => Self::Shot(ShotRequest::from_command(other)?, 0),
         })
     }
@@ -1010,6 +1181,8 @@ impl IpcCommand {
             Self::Pins => "pins".into(),
             Self::LastShot => "last-shot".into(),
             Self::Stop => "stop".into(),
+            Self::HideForCapture => "hide-for-capture".into(),
+            Self::RestoreAfterCapture => "restore-after-capture".into(),
         }
     }
 }
@@ -1065,7 +1238,7 @@ fn idle_exit_arg(args: &[String]) -> u64 {
             args.iter()
                 .find_map(|a| a.strip_prefix("--idle-exit-secs=")?.parse().ok())
         })
-        .unwrap_or(600)
+        .unwrap_or(120)
 }
 
 /// The pill's input region: its drawn silhouette (grown 1px to forgive the antialiased rim),
@@ -1073,6 +1246,17 @@ fn idle_exit_arg(args: &[String]) -> u64 {
 fn pill_input_bands(width: f64, height: f64) -> Vec<(i32, i32, i32, i32)> {
     let [((x, y, w, h), (rl, rr)), _] = glass::pill_geometry(width, height, EAR_WIDTH);
     glass::silhouette_bands((x - 1.0, y - 1.0, w + 2.0, h + 2.0), rl + 1.0, rr + 1.0)
+}
+
+/// Returns the pill silhouette's input bands, or `None` when the widget has not yet been
+/// laid out to a valid size (so the caller resets the Wayland input region to full-surface
+/// rather than locking the pill into an empty 0x0 click-through region).
+fn effective_input_bands(width: f64, height: f64) -> Option<Vec<(i32, i32, i32, i32)>> {
+    if width < 16.0 || height < 16.0 {
+        return None;
+    }
+    let bands = pill_input_bands(width, height);
+    (!bands.is_empty()).then_some(bands)
 }
 
 fn update_input_region(window: &ApplicationWindow, hit: &impl IsA<Widget>, popover_open: bool) {
@@ -1083,15 +1267,21 @@ fn update_input_region(window: &ApplicationWindow, hit: &impl IsA<Widget>, popov
         surface.set_input_region(None);
         return;
     }
-    if let Some(bounds) = hit.compute_bounds(window) {
-        let (ox, oy) = (bounds.x().floor() as i32, bounds.y().floor() as i32);
-        let region = cairo::Region::create();
-        for (x, y, w, h) in pill_input_bands(f64::from(bounds.width()), f64::from(bounds.height()))
-        {
-            let _ = region.union_rectangle(&cairo::RectangleInt::new(ox + x, oy + y, w, h));
-        }
-        surface.set_input_region(Some(&region));
+    let Some(bounds) = hit.compute_bounds(window) else {
+        surface.set_input_region(None);
+        return;
+    };
+    let Some(bands) = effective_input_bands(f64::from(bounds.width()), f64::from(bounds.height()))
+    else {
+        surface.set_input_region(None);
+        return;
+    };
+    let (ox, oy) = (bounds.x().floor() as i32, bounds.y().floor() as i32);
+    let region = cairo::Region::create();
+    for (x, y, w, h) in bands {
+        let _ = region.union_rectangle(&cairo::RectangleInt::new(ox + x, oy + y, w, h));
     }
+    surface.set_input_region(Some(&region));
 }
 
 fn make_pop_heading(text: &str) -> Label {
@@ -1903,13 +2093,21 @@ fn build_ui(
     let pos_path = pill_pos_path();
     let pos = Rc::new(Cell::new(load_pill_pos(&pos_path)));
     place_pill(&window, pos.get());
-    let home_monitor = prefs
-        .borrow()
-        .pill_display
-        .as_deref()
-        .and_then(monitor_named);
+    let home_monitor = focused_gdk_monitor().or_else(|| {
+        prefs
+            .borrow()
+            .pill_display
+            .as_deref()
+            .and_then(monitor_named)
+    });
     if let Some(monitor) = home_monitor.as_ref() {
         window.set_monitor(Some(monitor));
+        if let Some(p) = pos.get() {
+            let g = monitor.geometry();
+            let clamped = clamp_pos(p, (g.width(), g.height()), (420, glass::PILL_HEIGHT as i32));
+            pos.set(Some(clamped));
+            place_pill(&window, Some(clamped));
+        }
     }
 
     let placement: Box<dyn Fn() -> Placement> = {
@@ -1921,11 +2119,13 @@ fn build_ui(
                 return Placement {
                     left: None,
                     bottom: DEFAULT_BOTTOM + glass::PILL_HEIGHT as i32 + TRAY_GAP,
-                    monitor: prefs
-                        .borrow()
-                        .pill_display
-                        .as_deref()
-                        .and_then(monitor_named),
+                    monitor: focused_gdk_monitor().or_else(|| {
+                        prefs
+                            .borrow()
+                            .pill_display
+                            .as_deref()
+                            .and_then(monitor_named)
+                    }),
                 };
             };
             let monitor = pill_monitor(&win);
@@ -2315,6 +2515,19 @@ fn build_ui(
     }
 
     {
+        let hit = glass_overlay.clone();
+        let st = Rc::clone(&state);
+        window.connect_map(move |win| {
+            if let Some(surface) = win.surface() {
+                surface.set_input_region(None);
+            }
+            let win = win.clone();
+            let hit = hit.clone();
+            let open = st.borrow().popover_open;
+            glib::idle_add_local_once(move || update_input_region(&win, &hit, open));
+        });
+    }
+    {
         let win = window.clone();
         let hit = glass_overlay.clone();
         let st = Rc::clone(&state);
@@ -2365,8 +2578,11 @@ fn build_ui(
         let latest: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
         let last_step: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         let flush_queued = Rc::new(Cell::new(false));
+        let dragging = Rc::new(Cell::new(false));
+        let drag_generation = Rc::new(Cell::new(0u32));
         let anchor: Rc<Cell<Option<(PillPos, hypr::CursorPos)>>> = Rc::new(Cell::new(None));
         let origin: Rc<Cell<Option<PillPos>>> = Rc::new(Cell::new(None));
+        let grab_offset: Rc<Cell<(f64, f64)>> = Rc::new(Cell::new((0.0, 0.0)));
         let samples: Rc<RefCell<Vec<(Instant, f64)>>> = Rc::new(RefCell::new(Vec::new()));
         let step: Rc<dyn Fn()> = {
             let win = window.clone();
@@ -2404,26 +2620,38 @@ fn build_ui(
         };
         let restore_ear: Rc<dyn Fn()> = {
             let ear = ear.downgrade();
+            let win = window.clone();
+            let hit = glass_overlay.clone();
+            let st = Rc::clone(&state);
             Rc::new(move || {
                 if let Some(ear) = ear.upgrade() {
                     ear.set_cursor_from_name(Some("grab"));
                     ear.set_has_tooltip(true);
                 }
+                let pop_open = st.borrow().popover_open;
+                update_input_region(&win, &hit, pop_open);
             })
         };
         {
             let win = window.clone();
+            let hit = glass_overlay.clone();
             let pos = Rc::clone(&pos);
             let ear = ear.downgrade();
             let latest = Rc::clone(&latest);
             let last_step = Rc::clone(&last_step);
+            let dragging = Rc::clone(&dragging);
             let anchor = Rc::clone(&anchor);
             let origin = Rc::clone(&origin);
+            let grab_offset = Rc::clone(&grab_offset);
             let samples = Rc::clone(&samples);
-            drag.connect_drag_begin(move |_, _, _| {
+            let step = Rc::clone(&step);
+            let generation = Rc::clone(&drag_generation);
+            drag.connect_drag_begin(move |gesture, start_x, start_y| {
+                gesture.set_state(EventSequenceState::Claimed);
                 latest.set(None);
                 last_step.set(None);
                 samples.borrow_mut().clear();
+                grab_offset.set((start_x, start_y));
                 if pos.get().is_none() {
                     let mw = monitor_size(&win).map_or(win.width(), |m| m.0);
                     let start = PillPos {
@@ -2435,18 +2663,37 @@ fn build_ui(
                 }
                 origin.set(pos.get());
                 anchor.set(pos.get().zip(hypr::cursor_pos()));
+                update_input_region(&win, &hit, true);
                 if let Some(ear) = ear.upgrade() {
                     ear.set_has_tooltip(false);
-                    ear.trigger_tooltip_query();
                     ear.set_cursor_from_name(Some("grabbing"));
+                }
+                dragging.set(true);
+                let this_drag = generation.get().wrapping_add(1);
+                generation.set(this_drag);
+                if anchor.get().is_some() {
+                    let dragging_tick = Rc::clone(&dragging);
+                    let generation_tick = Rc::clone(&generation);
+                    let step_tick = Rc::clone(&step);
+                    glib::timeout_add_local(DRAG_STEP, move || {
+                        if !dragging_tick.get() || generation_tick.get() != this_drag {
+                            return glib::ControlFlow::Break;
+                        }
+                        step_tick();
+                        glib::ControlFlow::Continue
+                    });
                 }
             });
         }
         {
             let latest = Rc::clone(&latest);
             let step = Rc::clone(&step);
+            let anchor = Rc::clone(&anchor);
             drag.connect_drag_update(move |_, dx, dy| {
                 latest.set(Some((dx, dy)));
+                if drag_cadence(anchor.get().is_some()) == DragCadence::Ticker {
+                    return;
+                }
                 let wait = last_step
                     .get()
                     .map_or(Duration::ZERO, |t| DRAG_STEP.saturating_sub(t.elapsed()));
@@ -2479,12 +2726,35 @@ fn build_ui(
             let path = pos_path.clone();
             let step = Rc::clone(&step);
             let restore = Rc::clone(&restore_ear);
+            let dragging = Rc::clone(&dragging);
             let anchor = Rc::clone(&anchor);
+            let grab_offset = Rc::clone(&grab_offset);
             let win = window.clone();
             let remember = Rc::clone(&remember_monitor);
             let st = Rc::clone(&state);
             drag.connect_drag_end(move |_, _, _| {
+                dragging.set(false);
                 step();
+                if let Some(now) = hypr::cursor_pos() {
+                    if let Some(drop_mon) = hypr_monitor_at_point(now.x, now.y) {
+                        let cur_conn = pill_monitor(&win).and_then(|m| m.connector());
+                        if cur_conn.as_deref() != Some(drop_mon.name.as_str()) {
+                            if let Some(gdk_mon) = monitor_named(&drop_mon.name) {
+                                let (mx, my, mw, mh) = drop_mon.logical_rect();
+                                let (gx, gy) = grab_offset.get();
+                                let (pw, ph) = (win.width().max(320), win.height().max(44));
+                                let raw = PillPos {
+                                    left: (now.x - f64::from(mx) - gx).round() as i32,
+                                    bottom: (f64::from(my + mh) - now.y - (f64::from(ph) - gy))
+                                        .round() as i32,
+                                };
+                                let clamped = clamp_pos(raw, (mw, mh), (pw, ph));
+                                pos.set(Some(clamped));
+                                move_pill_to_monitor(&win, &pos, &gdk_mon);
+                            }
+                        }
+                    }
+                }
                 restore();
                 anchor.set(None);
                 let flung = pos.get().is_some_and(|p| {
@@ -2504,7 +2774,9 @@ fn build_ui(
             let pos = Rc::clone(&pos);
             let path = pos_path.clone();
             let restore = Rc::clone(&restore_ear);
+            let dragging = Rc::clone(&dragging);
             drag.connect_cancel(move |_, _| {
+                dragging.set(false);
                 latest.take();
                 anchor.set(None);
                 restore();
@@ -2538,7 +2810,9 @@ fn build_ui(
         btn.connect_clicked(move |_| set(on));
     }
 
+    let popovers: Rc<RefCell<Vec<glib::WeakRef<Popover>>>> = Rc::new(RefCell::new(Vec::new()));
     let track_popover = |pop: &Popover, on_show: Rc<dyn Fn()>| {
+        popovers.borrow_mut().push(pop.downgrade());
         let st = Rc::clone(&state);
         let win = window.clone();
         let hit = glass_overlay.clone();
@@ -2718,22 +2992,74 @@ fn build_ui(
         on_secondary_click(&pins_btn, move || pop.popup());
     }
 
-    let start_shot: Rc<dyn Fn(ShotRequest)> = {
+    let hide_transient_surfaces: Rc<dyn Fn(bool, PinCover) -> HiddenSurfaces> = {
+        let app = app.clone();
         let win = window.clone();
+        let tray = Rc::clone(&tray);
+        let popovers = Rc::clone(&popovers);
+        Rc::new(move |hide_pill: bool, pins: PinCover| {
+            let mut hidden = HiddenSurfaces::default();
+            popovers.borrow_mut().retain(|weak| {
+                let Some(pop) = weak.upgrade() else {
+                    return false;
+                };
+                if pop.is_visible() {
+                    pop.popdown();
+                    hidden.any = true;
+                }
+                true
+            });
+            if tray.is_open() {
+                tray.close();
+                hidden.any = true;
+            }
+            for other in app.windows() {
+                if !other.is_visible() {
+                    continue;
+                }
+                if other.has_css_class("reaper-toast-window") {
+                    other.close();
+                    hidden.any = true;
+                } else if other.has_css_class("reaper-pin-window")
+                    && pins.sees(surface_monitor_rect(&other))
+                {
+                    other.set_visible(false);
+                    hidden.pins.push(other.downgrade());
+                    hidden.any = true;
+                }
+            }
+            if hide_pill && win.is_visible() {
+                win.set_visible(false);
+                hidden.any = true;
+            }
+            if hidden.any {
+                WidgetExt::display(&win).sync();
+            }
+            hidden
+        })
+    };
+
+    let start_shot: Rc<dyn Fn(ShotRequest)> = {
         let app = app.clone();
         let cli = Rc::clone(&client);
         let pending = Rc::clone(&shot_pending);
         let st = Rc::clone(&state);
+        let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         Rc::new(move |shot: ShotRequest| {
             st.borrow_mut().last_visible_at = Instant::now();
-            win.set_visible(false);
-            WidgetExt::display(&win).sync();
+            let hidden = hide_surfaces(true, PinCover::All);
             let app = app.clone();
             let cli = Rc::clone(&cli);
             let pending = Rc::clone(&pending);
-            glib::timeout_add_local_once(Duration::from_millis(90), move || {
+            let run = move || {
                 shot.start(&app, &cli, &pending);
-            });
+                restore_pins_after_shot(&pending, hidden.pins);
+            };
+            if hidden.any {
+                glib::timeout_add_local_once(CAPTURE_SETTLE, run);
+            } else {
+                run();
+            }
         })
     };
     {
@@ -2761,6 +3087,8 @@ fn build_ui(
     }
 
     let parked: Rc<RefCell<Option<Parked>>> = Rc::new(RefCell::new(None));
+    let record_pins: Rc<RefCell<Vec<glib::WeakRef<gtk4::Window>>>> =
+        Rc::new(RefCell::new(Vec::new()));
     {
         let st_c = Rc::clone(&state);
         let cli_c = Rc::clone(&client);
@@ -2768,8 +3096,14 @@ fn build_ui(
         let win_c = window.clone();
         let pos_c = Rc::clone(&pos);
         let parked_c = Rc::clone(&parked);
+        let pins_c = Rc::clone(&record_pins);
+        let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         let start_record: Rc<dyn Fn()> = Rc::new(move || {
+            st_c.borrow_mut().last_visible_at = Instant::now();
             let snap = st_c.borrow().clone();
+            let area = capture_area(&snap);
+            let hidden = hide_surfaces(false, record_pin_cover(snap.source, area));
+            pins_c.borrow_mut().extend(hidden.pins);
             let mut cli = cli_c.borrow().clone();
             cli.refresh_token();
             let payload = StartRecordPayload {
@@ -2788,28 +3122,39 @@ fn build_ui(
                 camera_device: snap.selected_camera.clone(),
                 follow_monitor: snap.follow_monitor && snap.source == PillSource::Screen,
             };
-            let plan = plan_parking(&win_c, pos_c.get(), capture_area(&snap));
+            let plan = plan_parking(&win_c, pos_c.get(), area);
             let hide = plan == park::Park::Hide;
             let mut saved = apply_parking(&win_c, &pos_c, &plan);
             if let Some(s) = saved.as_mut() {
                 s.hidden = hide;
             }
-            if saved.is_some() {
+            let moved = saved.is_some();
+            if moved {
                 *parked_c.borrow_mut() = saved;
             }
-            if snap.source == PillSource::Region || hide {
+            let pill_off = (snap.source == PillSource::Region || hide) && win_c.is_visible();
+            if pill_off {
                 win_c.set_visible(false);
             }
+            WidgetExt::display(&win_c).sync();
             sfx::play(Sound::RecordStart);
             let (tx, rx) = mpsc::channel::<Result<BridgeStatus, String>>();
-            thread::spawn(move || {
-                let _ = tx.send(cli.start_recording(&payload));
-            });
+            let begin = move || {
+                thread::spawn(move || {
+                    let _ = tx.send(cli.start_recording(&payload));
+                });
+            };
+            if hidden.any || moved || pill_off {
+                glib::timeout_add_local_once(CAPTURE_SETTLE, begin);
+            } else {
+                begin();
+            }
             let st_done = Rc::clone(&st_c);
             let ref_done = Rc::clone(&ref_c);
             let win_done = win_c.clone();
             let pos_done = Rc::clone(&pos_c);
             let parked_done = Rc::clone(&parked_c);
+            let pins_done = Rc::clone(&pins_c);
             glib::timeout_add_local(Duration::from_millis(40), move || {
                 let result = match rx.try_recv() {
                     Ok(result) => result,
@@ -2831,6 +3176,7 @@ fn build_ui(
                             if let Some(saved) = parked_done.borrow_mut().take() {
                                 unpark(&win_done, &pos_done, saved);
                             }
+                            restore_pins(pins_done.take());
                         }
                         win_done.set_visible(!hide || !status.recording);
                     }
@@ -2839,6 +3185,7 @@ fn build_ui(
                         if let Some(saved) = parked_done.borrow_mut().take() {
                             unpark(&win_done, &pos_done, saved);
                         }
+                        restore_pins(pins_done.take());
                         win_done.set_visible(true);
                     }
                 }
@@ -2875,6 +3222,7 @@ fn build_ui(
         let win_c = window.clone();
         let pos_c = Rc::clone(&pos);
         let parked_c = Rc::clone(&parked);
+        let pins_c = Rc::clone(&record_pins);
         Rc::new(move || {
             {
                 let mut state = st_c.borrow_mut();
@@ -2895,6 +3243,7 @@ fn build_ui(
             let win_done = win_c.clone();
             let pos_done = Rc::clone(&pos_c);
             let parked_done = Rc::clone(&parked_c);
+            let pins_done = Rc::clone(&pins_c);
             glib::timeout_add_local(Duration::from_millis(40), move || {
                 let result = match rx.try_recv() {
                     Ok(res) => res,
@@ -2914,6 +3263,7 @@ fn build_ui(
                         if let Some(saved) = parked_done.borrow_mut().take() {
                             unpark(&win_done, &pos_done, saved);
                         }
+                        restore_pins(pins_done.take());
                         ref_done();
                         win_done.set_visible(false);
                         sfx::play(Sound::RecordStop);
@@ -2922,13 +3272,17 @@ fn build_ui(
                     }
                     Err(e) => {
                         eprintln!("reaper-overlay: stop failed: {e}");
-                        {
+                        let still_recording = {
                             let mut s = st_done.borrow_mut();
                             s.stop = if s.recording {
                                 StopState::Failed
                             } else {
                                 StopState::Ready
                             };
+                            s.recording
+                        };
+                        if !still_recording {
+                            restore_pins(pins_done.take());
                         }
                         win_done.set_visible(true);
                         ref_done();
@@ -2957,8 +3311,11 @@ fn build_ui(
     }
     window.add_controller(key_ctrl);
 
-    let run_command: Rc<dyn Fn(IpcCommand)> = {
+    let bridge_hidden_pins: Rc<RefCell<Vec<glib::WeakRef<gtk4::Window>>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let run_command: Rc<dyn Fn(IpcCommand) -> Duration> = {
         let win = window.clone();
+        let pos = Rc::clone(&pos);
         let state = Rc::clone(&state);
         let client = Rc::clone(&client);
         let refresh = Rc::clone(&refresh_ui);
@@ -2966,9 +3323,17 @@ fn build_ui(
         let tray = Rc::clone(&tray);
         let start_shot = Rc::clone(&start_shot);
         let stop_record = Rc::clone(&stop_record);
+        let hide_surfaces = Rc::clone(&hide_transient_surfaces);
+        let bridge_pins = Rc::clone(&bridge_hidden_pins);
         Rc::new(move |command: IpcCommand| {
             state.borrow_mut().last_visible_at = Instant::now();
             match command {
+                IpcCommand::HideForCapture => {
+                    let hidden = hide_surfaces(true, PinCover::All);
+                    bridge_pins.borrow_mut().extend(hidden.pins);
+                    return capture_settle(hidden.any);
+                }
+                IpcCommand::RestoreAfterCapture => restore_pins(bridge_pins.take()),
                 IpcCommand::Shot(shot, 0) => start_shot(shot),
                 IpcCommand::Shot(shot, secs) => {
                     let start = Rc::clone(&start_shot);
@@ -2987,18 +3352,36 @@ fn build_ui(
                 IpcCommand::Pins => tray.toggle(),
                 IpcCommand::LastShot => open_last_shot(&app),
                 IpcCommand::Show => {
+                    if !state.borrow().recording {
+                        if let Some(target) = focused_gdk_monitor() {
+                            move_pill_to_monitor(&win, &pos, &target);
+                        }
+                    }
                     win.set_visible(true);
                     refresh();
                     notify_captures_changed();
                 }
                 IpcCommand::Hide => win.set_visible(false),
                 IpcCommand::Toggle => {
-                    let next = !win.is_visible();
-                    if next && state.borrow().stop != StopState::Pending {
-                        let mut cli = client.borrow_mut();
-                        cli.refresh_token();
-                        if let Ok(status) = cli.status() {
-                            state.borrow_mut().sync_recording_status(status);
+                    let currently_visible = win.is_visible();
+                    let focused = focused_gdk_monitor();
+                    let summon_other_monitor = currently_visible
+                        && !state.borrow().recording
+                        && focused.is_some()
+                        && !same_monitor(pill_monitor(&win).as_ref(), focused.as_ref());
+                    let next = !currently_visible || summon_other_monitor;
+                    if next {
+                        if !state.borrow().recording {
+                            if let Some(target) = focused.as_ref() {
+                                move_pill_to_monitor(&win, &pos, target);
+                            }
+                        }
+                        if state.borrow().stop != StopState::Pending {
+                            let mut cli = client.borrow_mut();
+                            cli.refresh_token();
+                            if let Ok(status) = cli.status() {
+                                state.borrow_mut().sync_recording_status(status);
+                            }
                         }
                     }
                     win.set_visible(next);
@@ -3007,6 +3390,7 @@ fn build_ui(
                 }
                 IpcCommand::Quit => app.quit(),
             }
+            Duration::ZERO
         })
     };
 
@@ -3032,6 +3416,13 @@ fn build_ui(
                         return;
                     };
                     let command = IpcCommand::parse(line.trim());
+                    let answer_after_run = command == Some(IpcCommand::HideForCapture);
+                    if let Some(command) = command.filter(|_| answer_after_run) {
+                        let settle = run(command);
+                        if !settle.is_zero() {
+                            glib::timeout_future(settle).await;
+                        }
+                    }
                     let response = if command.is_some() {
                         b"ok\n".as_slice()
                     } else {
@@ -3041,7 +3432,7 @@ fn build_ui(
                         .output_stream()
                         .write_all_future(response, glib::Priority::DEFAULT)
                         .await;
-                    if let Some(command) = command {
+                    if let Some(command) = command.filter(|_| !answer_after_run) {
                         run(command);
                     }
                 });
@@ -3070,6 +3461,7 @@ fn build_ui(
         let win_c = window.clone();
         let pos_c = Rc::clone(&pos);
         let parked_c = Rc::clone(&parked);
+        let pins_c = Rc::clone(&record_pins);
         let tick = Cell::new(0u32);
         glib::timeout_add_local(Duration::from_millis(500), move || {
             let (is_rec, lost, stop, last_vis) = {
@@ -3094,6 +3486,7 @@ fn build_ui(
                     let win = win_c.clone();
                     let pos = Rc::clone(&pos_c);
                     let parked = Rc::clone(&parked_c);
+                    let pins = Rc::clone(&pins_c);
                     glib::spawn_future_local(async move {
                         let result = gio::spawn_blocking(move || bridge.status())
                             .await
@@ -3108,6 +3501,7 @@ fn build_ui(
                             if let Some(saved) = parked.borrow_mut().take() {
                                 unpark(&win, &pos, saved);
                             }
+                            restore_pins(pins.take());
                         }
                         refresh();
                     });
@@ -3212,6 +3606,7 @@ fn main() {
         }
     };
 
+    fonts::ensure_bundled_fonts();
     let idle_exit_secs = idle_exit_arg(&args);
     let start_visible = !args.iter().any(|a| a == "--hidden");
     let initial = action;
@@ -3266,6 +3661,55 @@ mod tests {
     }
 
     #[test]
+    fn ipc_parses_the_bridge_capture_handshake() {
+        assert_eq!(
+            IpcCommand::parse("hide-for-capture"),
+            Some(IpcCommand::HideForCapture)
+        );
+        assert_eq!(
+            IpcCommand::parse("restore-after-capture"),
+            Some(IpcCommand::RestoreAfterCapture)
+        );
+        for cmd in [IpcCommand::HideForCapture, IpcCommand::RestoreAfterCapture] {
+            assert_eq!(IpcCommand::parse(&cmd.line()), Some(cmd));
+        }
+        for bad in [
+            "hide-for-capture now",
+            "Hide-For-Capture",
+            "restore-after-capture 1",
+            "hide-for",
+        ] {
+            assert_eq!(IpcCommand::parse(bad), None, "{bad}");
+        }
+        assert_eq!(capture_settle(true), CAPTURE_SETTLE);
+        assert_eq!(capture_settle(false), Duration::ZERO, "nothing to wait for");
+    }
+
+    #[test]
+    fn a_region_recording_hides_pins_on_every_monitor() {
+        let left = park::Rect::new((0, 0, 2560, 1440));
+        let right = park::Rect::new((2560, 0, 1920, 1080));
+        let cover = record_pin_cover(PillSource::Region, Some(left));
+        assert_eq!(cover, PinCover::All, "slurp may pick any monitor");
+        assert!(cover.sees(Some(right)));
+        assert_eq!(
+            record_pin_cover(PillSource::Screen, Some(left)),
+            PinCover::Area(left)
+        );
+        assert_eq!(
+            record_pin_cover(PillSource::Window, Some(left)),
+            PinCover::Area(left)
+        );
+        assert_eq!(record_pin_cover(PillSource::Screen, None), PinCover::All);
+    }
+
+    #[test]
+    fn one_scheduler_moves_a_drag() {
+        assert_eq!(drag_cadence(true), DragCadence::Ticker);
+        assert_eq!(drag_cadence(false), DragCadence::Motion);
+    }
+
+    #[test]
     fn cli_flags_map_to_ipc_commands() {
         assert_eq!(flag_command("--pins-tray"), Some("pins"));
         assert_eq!(flag_command("--last-shot"), Some("last-shot"));
@@ -3289,7 +3733,7 @@ mod tests {
     #[test]
     fn idle_exit_accepts_both_spellings() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(idle_exit_arg(&args(&["x"])), 600);
+        assert_eq!(idle_exit_arg(&args(&["x"])), 120);
         assert_eq!(idle_exit_arg(&args(&["x", "--idle-exit", "30"])), 30);
         assert_eq!(idle_exit_arg(&args(&["x", "--idle-exit-secs", "45"])), 45);
         assert_eq!(idle_exit_arg(&args(&["x", "--idle-exit-secs=0"])), 0);
@@ -3489,6 +3933,31 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_hides_only_the_pins_it_would_see() {
+        let left = park::Rect::new((0, 0, 2560, 1440));
+        let right = park::Rect::new((2560, 0, 1920, 1080));
+        let window = park::Rect::new((400, 300, 1200, 800));
+        assert!(
+            PinCover::All.sees(Some(right)),
+            "a follow-focus recording sees every pin"
+        );
+        assert!(PinCover::Area(left).sees(Some(left)));
+        assert!(
+            !PinCover::Area(left).sees(Some(right)),
+            "the other monitor isn't recorded"
+        );
+        assert!(
+            PinCover::Area(window).sees(Some(left)),
+            "same monitor as the window"
+        );
+        assert!(!PinCover::Area(window).sees(Some(right)));
+        assert!(
+            PinCover::Area(left).sees(None),
+            "an unplaced pin is hidden to be safe"
+        );
+    }
+
+    #[test]
     fn a_silent_bridge_never_counts_as_a_confirmed_stop() {
         let live = BridgeStatus {
             recording: true,
@@ -3610,7 +4079,7 @@ mod proof {
     };
     use gtk4::gdk_pixbuf::{Pixbuf, PixbufLoader};
     use icons::draw_icon;
-    use quick_annotate::{Area, Mark, Shape, Size, Snapshot, TextFont, Tool, SWATCHES};
+    use quick_annotate::{Area, Mark, Redact, Shape, Size, Snapshot, TextFont, Tool, SWATCHES};
     use std::f64::consts::TAU;
 
     type Res<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -3624,17 +4093,14 @@ mod proof {
     const RED: Rgba = Rgba::rgb8(0xff, 0x3b, 0x30, 1.0);
     const WHITE: Rgba = Rgba::new(1.0, 1.0, 1.0, 1.0);
     const COPY_BLUE: Rgba = Rgba::rgb8(0x00, 0x7a, 0xff, 1.0);
-    const UI_FONT: &str = "SF Pro Text";
-    const MONO_FONT: &str = "JetBrains Mono";
 
     /// A font family and whether it is set heavy (CSS 600 and up).
     #[derive(Clone, Copy)]
     struct Face(&'static str, bool);
-    const TEXT: Face = Face(UI_FONT, false);
-    const SEMI: Face = Face(UI_FONT, true);
-    const TIMER: Face = Face(MONO_FONT, true);
-    const DIMS: Face = Face(MONO_FONT, false);
-    const SF_MONO: Face = Face("SF Mono", true);
+    const TEXT: Face = Face(fonts::GEIST, false);
+    const SEMI: Face = Face(fonts::GEIST, true);
+    const GEIST_MONO: Face = Face(fonts::GEIST_MONO, true);
+    const GEIST_MONO_REGULAR: Face = Face(fonts::GEIST_MONO, false);
 
     /// The colours theme.css gives each surface, per theme.
     struct Ink {
@@ -3726,7 +4192,7 @@ mod proof {
 
     fn code_lines(cr: &cairo::Context, x: f64, y0: f64, y1: f64, dark: bool, size: f64) -> Res {
         cr.select_font_face(
-            MONO_FONT,
+            GEIST_MONO_REGULAR.0,
             cairo::FontSlant::Normal,
             cairo::FontWeight::Normal,
         );
@@ -4190,7 +4656,7 @@ mod proof {
     }
 
     fn rec_widths() -> Res<Vec<f64>> {
-        let live = 10.0 + 8.0 + 7.0 + text_width("00:14", TIMER, 13.0)? + 6.0;
+        let live = 10.0 + 8.0 + 7.0 + text_width("00:14", GEIST_MONO, 13.0)? + 6.0;
         Ok(vec![live, DIV, BTN, DIV, cta_width(18.0, "Stop")?])
     }
 
@@ -4205,7 +4671,7 @@ mod proof {
         draw_pill_backdrop(cr, rec_width()?, H, theme, true, EAR_WIDTH)?;
         icon_at(cr, Icon::GripDots, 2.0, (H - 18.0) * 0.5, i.grip, None)?;
         red_dot(cr, xs[0] + 10.0)?;
-        text_mid(cr, "00:14", xs[0] + 25.0, H * 0.5, i.text, TIMER, 13.0)?;
+        text_mid(cr, "00:14", xs[0] + 25.0, H * 0.5, i.text, GEIST_MONO, 13.0)?;
         for k in [1, 3] {
             draw_dashed_divider(cr, xs[k] + 6.0, 11.5, H - 11.5, i.divider)?;
         }
@@ -4261,14 +4727,27 @@ mod proof {
                     Size::Medium,
                 ),
                 mark(
-                    Shape::Blur(Area {
-                        x: 372.0,
-                        y: line(6.0) - 30.0,
-                        w: 532.0,
-                        h: 40.0,
-                    }),
+                    Shape::Redact {
+                        area: Area {
+                            x: 372.0,
+                            y: line(6.0) - 30.0,
+                            w: 532.0,
+                            h: 40.0,
+                        },
+                        style: Redact::Pixelate,
+                    },
                     0,
                     Size::Medium,
+                ),
+                mark(
+                    Shape::Ellipse(Area {
+                        x: 8.0,
+                        y: 6.0,
+                        w: 96.0,
+                        h: 44.0,
+                    }),
+                    3,
+                    Size::Small,
                 ),
                 mark(
                     Shape::Rect(Area {
@@ -4292,7 +4771,8 @@ mod proof {
                     Shape::Text {
                         at: (1060.0, 600.0),
                         text: "Never ship this key".into(),
-                        font: TextFont::Display,
+                        font: TextFont::Sans,
+                        pill: true,
                     },
                     4,
                     Size::Medium,
@@ -4305,8 +4785,8 @@ mod proof {
         }
     }
 
-    const QA_W: f64 = 860.0;
-    const CANVAS: (f64, f64) = (836.0, 470.0);
+    const QA_W: f64 = 1080.0;
+    const CANVAS: (f64, f64) = (1056.0, 594.0);
     /// `.qa-body` padding.
     const QA_PAD: f64 = 12.0;
     /// `.qa-topbar`: a 34px row plus 4px bottom padding.
@@ -4355,7 +4835,7 @@ mod proof {
         };
         Ok(vec![
             slot("−", SEMI, 0.0)?,
-            slot(readout, SF_MONO, 12.0)?,
+            slot(readout, GEIST_MONO, 12.0)?,
             slot("+", SEMI, 0.0)?,
             slot("Fit", SEMI, 0.0)?,
         ])
@@ -4369,7 +4849,7 @@ mod proof {
         x += QA_ROUND + 4.0;
         x += text_mid(cr, "Quick Annotate", x, mid, i.title, SEMI, 13.0)? + 8.0;
         let dims = format!("{} × {}", shot.width(), shot.height());
-        text_mid(cr, &dims, x, mid, i.muted, DIMS, 11.0)?;
+        text_mid(cr, &dims, x, mid, i.muted, GEIST_MONO_REGULAR, 11.0)?;
 
         let mut right = QA_W - QA_PAD - 2.0;
         right -= icon_chip_width("Copy", (13.0, 16.0))?;
@@ -4511,13 +4991,13 @@ mod proof {
             }
             x += 24.0 + GAP;
         }
-        text_in(cr, "M", (x, 30.0), mid, i.icon, TIMER, 12.0)?;
+        text_in(cr, "M", (x, 30.0), mid, i.icon, GEIST_MONO, 12.0)?;
         x += 30.0 + GAP;
 
         let faces: Vec<(TextFont, Face, f64)> = TextFont::ALL
             .into_iter()
             .map(|f| {
-                let face = Face(f.family(), true);
+                let face = Face(f.primary(), true);
                 Ok((f, face, (text_width(f.label(), face, 11.0)? + 18.0).round()))
             })
             .collect::<Res<_>>()?;
@@ -4534,6 +5014,13 @@ mod proof {
             fx += w + 3.0;
         }
         x += fw + GAP;
+        let rect = (x, CAPSULE_INSET, BTN, BTN);
+        glass::rounded_rect(cr, x, CAPSULE_INSET, BTN, BTN, glass::SOURCE_RADIUS);
+        i.accent.set(cr);
+        cr.fill()?;
+        top_lip(cr, rect, glass::SOURCE_RADIUS, 0.28)?;
+        button_icon(cr, Icon::TextPill, x, BTN, WHITE)?;
+        x += BTN + GAP;
         draw_dashed_divider(cr, x + 6.0, mid - 10.5, mid + 10.5, i.divider)?;
         x += DIV + GAP;
         button_icon(cr, Icon::Undo, x, BTN, i.icon)?;
@@ -4541,7 +5028,7 @@ mod proof {
         button_icon(cr, Icon::Redo, x, BTN, i.faint)?;
         x += BTN + GAP;
         let right = QA_W - QA_PAD - 2.0 - 8.0;
-        let hint = "Click where the label goes";
+        let hint = Tool::Text.hint();
         if let Some(s) = ellipsized(hint, TEXT, 11.0, right - x - 8.0)? {
             let sw = text_width(&s, TEXT, 11.0)?;
             text_mid(cr, &s, right - sw, mid, i.status, TEXT, 11.0)?;
@@ -4685,7 +5172,7 @@ mod proof {
         let (tw, th) = toast::thumb_size(thumb.width(), thumb.height());
         let (tw, th) = (f64::from(tw), f64::from(th));
 
-        let w = 900.0;
+        let w = 1120.0;
         let row1 = 40.0;
         let (tip_title, tip_desc) = ("Camera bubble", "Click to toggle · right-click for devices");
         let (tip_w, tip_h) = tip_size(tip_title, tip_desc)?;

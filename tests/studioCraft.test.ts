@@ -118,6 +118,7 @@ describe("social presets", () => {
       preset: "share",
       fps: 30,
       max_height: 720,
+      max_size_mb: 10,
     });
     expect(exportOptionsFor("share", 24, socialPresetById("vertical"))).toEqual({
       preset: "share",

@@ -1,4 +1,4 @@
-import type { ExportPreset, FrameAspect, TransitionStyle } from "../../lib/types";
+import type { ExportOptions, ExportPreset, FrameAspect, TransitionStyle } from "../../lib/types";
 
 export type InspectorTab = "canvas" | "motion" | "audio" | "camera";
 
@@ -20,8 +20,16 @@ export const SHARE_MAX_HEIGHT = 1080;
 
 export const EXPORT_PRESETS: { value: ExportPreset; label: string; hint: string }[] = [
   { value: "share", label: "Share (H.264)", hint: "Share · 1080p H.264, plays everywhere" },
-  { value: "sharp", label: "Master (HEVC)", hint: "Master · source size, 10-bit HEVC" },
-  { value: "showcase", label: "Showcase (AV1)", hint: "Showcase · source size, 10-bit AV1" },
+  {
+    value: "sharp",
+    label: "Master (HEVC)",
+    hint: "Master · source size, 10-bit HEVC (8-bit fallback)",
+  },
+  {
+    value: "showcase",
+    label: "Showcase (AV1)",
+    hint: "Showcase · source size, 10-bit AV1 (8-bit fallback)",
+  },
   { value: "gif", label: "GIF", hint: "GIF · silent loop" },
 ];
 
@@ -35,10 +43,13 @@ export interface SocialPreset {
   preset: ExportPreset;
   maxHeight: number;
   fps?: number;
+  maxSizeMb?: number;
   maxBytes?: number;
 }
 
-export const GITHUB_MAX_BYTES = 10 * 1024 * 1024;
+export const GITHUB_MAX_MB = 10;
+export const BYTES_PER_MB = 1_000_000;
+export const GITHUB_MAX_BYTES = GITHUB_MAX_MB * BYTES_PER_MB;
 
 export const SOCIAL_PRESETS: SocialPreset[] = [
   {
@@ -81,6 +92,7 @@ export const SOCIAL_PRESETS: SocialPreset[] = [
     preset: "share",
     maxHeight: 720,
     fps: 30,
+    maxSizeMb: GITHUB_MAX_MB,
     maxBytes: GITHUB_MAX_BYTES,
   },
 ];
@@ -98,9 +110,18 @@ export function activeSocialPreset(
   return social && social.aspect === aspect && social.preset === preset ? social : null;
 }
 
-export function exportOptionsFor(preset: ExportPreset, fps: number, social?: SocialPreset | null) {
+export function exportOptionsFor(
+  preset: ExportPreset,
+  fps: number,
+  social?: SocialPreset | null,
+): ExportOptions {
   if (social && social.preset === preset)
-    return { preset, fps: Math.min(fps, social.fps ?? fps), max_height: social.maxHeight };
+    return {
+      preset,
+      fps: Math.min(fps, social.fps ?? fps),
+      max_height: social.maxHeight,
+      ...(social.maxSizeMb ? { max_size_mb: social.maxSizeMb } : {}),
+    };
   return preset === "share" ? { preset, fps, max_height: SHARE_MAX_HEIGHT } : { preset, fps };
 }
 

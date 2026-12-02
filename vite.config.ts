@@ -21,14 +21,6 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
           if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
-          if (/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(id))
-            return "motion";
-          if (
-            /node_modules\/(@base-ui|@floating-ui|sonner|tailwind-merge|clsx|class-variance-authority)\//.test(
-              id,
-            )
-          )
-            return "ui";
           return undefined;
         },
       },

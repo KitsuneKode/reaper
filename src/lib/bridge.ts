@@ -3,7 +3,7 @@ import type {
   CameraInventory,
   CaptureCapabilities,
   CaptureSource,
-  ExportPreset,
+  ExportOptions,
   HyprWindow,
   ReaperProject,
   RecordingStatus,
@@ -351,6 +351,26 @@ export async function revealInFiles(path: string): Promise<void> {
   });
 }
 
+export interface PickedFile {
+  supported: boolean;
+  path: string | null;
+}
+
+export async function pickAudioFile(): Promise<PickedFile> {
+  try {
+    const res = await httpJson<Partial<PickedFile>>("/api/dialog/pick-audio", {
+      method: "POST",
+      body: "{}",
+    });
+    return {
+      supported: res.supported !== false,
+      path: typeof res.path === "string" && res.path ? res.path : null,
+    };
+  } catch {
+    return { supported: false, path: null };
+  }
+}
+
 export type RevealFolder = "exports" | "screenshots";
 
 export async function revealFolder(folder: RevealFolder): Promise<void> {
@@ -362,7 +382,7 @@ export async function revealFolder(folder: RevealFolder): Promise<void> {
 
 export async function exportVideoRemote(
   projectId: string,
-  options: { preset: ExportPreset; fps: number; max_height?: number; output_name?: string },
+  options: ExportOptions,
   expectedRevision?: number,
 ): Promise<{ output_path: string; size_bytes: number }> {
   return httpJson("/api/export/video", {
