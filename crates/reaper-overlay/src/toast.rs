@@ -1,0 +1,611 @@
+//! The post-capture corner thumbnail (progressive disclosure: a clean draggable squircle at
+//! rest; corner micro-actions and Copy / Save pills on hover) and the shot countdown.
+
+use crate::bridge_client::BridgeClient;
+use crate::glass::{self, GlassTheme};
+use crate::icons::{Icon, IconView};
+use crate::pins_tray;
+use crate::provenance::Source;
+use crate::sfx::{self, Sound};
+use gtk4::accessible::Property as A11y;
+use gtk4::gdk_pixbuf::Pixbuf;
+use gtk4::prelude::*;
+use gtk4::{
+    cairo, gdk, gio, glib, Align, Application, Box as GtkBox, Button, DragSource, DrawingArea,
+    EventControllerMotion, Label, Orientation, Overlay,
+};
+use gtk4_layer_shell::{Edge, Layer, LayerShell};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// The thumbnail's longest side, in logical pixels.
+pub const THUMB_LONG: f64 = 248.0;
+pub const THUMB_RADIUS: f64 = 14.0;
+const AUTO_DISMISS: Duration = Duration::from_secs(9);
+
+/// A `w`×`h` capture fitted into the thumbnail: long side 248, short side at least 112.
+pub fn thumb_size(w: i32, h: i32) -> (i32, i32) {
+    let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let s = THUMB_LONG / w.max(h);
+    let (tw, th) = (w * s, h * s);
+    (
+        tw.clamp(112.0, THUMB_LONG).round() as i32,
+        th.clamp(112.0, THUMB_LONG).round() as i32,
+    )
+}
+
+/// Paints a capture cover-fitted into a squircle with a hairline rim and a soft top sheen.
+pub fn draw_thumbnail(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    image: Option<&Pixbuf>,
+    theme: GlassTheme,
+    hovered: bool,
+) -> Result<(), cairo::Error> {
+    cr.save()?;
+    glass::rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, THUMB_RADIUS);
+    cr.clip_preserve();
+    if theme == GlassTheme::Light {
+        cr.set_source_rgba(0.86, 0.88, 0.92, 0.92);
+    } else {
+        cr.set_source_rgba(0.08, 0.08, 0.10, 0.92);
+    }
+    cr.fill()?;
+    if let Some(pb) = image {
+        let (iw, ih) = (f64::from(pb.width()), f64::from(pb.height()));
+        let s = (w / iw).max(h / ih);
+        cr.save()?;
+        cr.translate((w - iw * s) * 0.5, (h - ih * s) * 0.5);
+        cr.scale(s, s);
+        cr.set_source_pixbuf(pb, 0.0, 0.0);
+        cr.source().set_filter(cairo::Filter::Good);
+        cr.paint()?;
+        cr.restore()?;
+    }
+    if hovered {
+        let scrim = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
+        scrim.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.42);
+        scrim.add_color_stop_rgba(0.5, 0.0, 0.0, 0.0, 0.30);
+        scrim.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.46);
+        cr.set_source(&scrim)?;
+        cr.paint()?;
+    }
+    let sheen = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
+    sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.10);
+    sheen.add_color_stop_rgba(0.25, 1.0, 1.0, 1.0, 0.0);
+    cr.set_source(&sheen)?;
+    cr.paint()?;
+    cr.restore()?;
+    glass::rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, THUMB_RADIUS);
+    if theme == GlassTheme::Light {
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.14);
+    } else {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+    }
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+    glass::rounded_rect(cr, 1.5, 1.5, w - 3.0, h - 3.0, THUMB_RADIUS - 1.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, if hovered { 0.10 } else { 0.16 });
+    cr.stroke()
+}
+
+/// What a drop target gets: the file (as a file list and `text/uri-list`), the PNG bytes
+/// themselves and the plain path.
+fn drag_content(path: &Path) -> gdk::ContentProvider {
+    let mut parts = vec![pins_tray::uri_provider(&[path.to_path_buf()])];
+    if let Ok(png) = std::fs::read(path) {
+        parts.insert(
+            0,
+            gdk::ContentProvider::for_bytes("image/png", &glib::Bytes::from_owned(png)),
+        );
+    }
+    gdk::ContentProvider::new_union(&parts)
+}
+
+fn corner_button(icon: Icon, label: &'static str, halign: Align, valign: Align) -> Button {
+    let btn = Button::new();
+    btn.set_child(Some(IconView::new(icon).widget()));
+    btn.add_css_class("ct-corner");
+    btn.set_halign(halign);
+    btn.set_valign(valign);
+    btn.update_property(&[A11y::Label(label)]);
+    crate::attach_custom_tooltip(&btn, label, "");
+    btn
+}
+
+fn pill(label: &str) -> Button {
+    let btn = Button::with_label(label);
+    btn.add_css_class("ct-pill");
+    btn
+}
+
+fn flash(label: &glib::WeakRef<Label>, text: &str) {
+    let Some(l) = label.upgrade() else {
+        return;
+    };
+    l.set_text(text);
+    l.add_css_class("is-shown");
+    let weak = l.downgrade();
+    glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+        if let Some(l) = weak.upgrade() {
+            l.remove_css_class("is-shown");
+        }
+    });
+}
+
+fn local_ocr(path: &Path) -> Result<Option<String>, String> {
+    let out = Command::new("tesseract")
+        .arg(path)
+        .args(["stdout", "--psm", "3"])
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(o) if o.status.success() => {
+            Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_owned()))
+        }
+        Ok(_) => Err("tesseract failed".into()),
+    }
+}
+
+/// The CleanShot-style corner thumbnail for a saved capture.
+pub fn show_thumbnail(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    source: Source,
+    status: &str,
+) {
+    let path = thumbnail_path(&source);
+    let win = crate::corner_window(app);
+    let dims = Pixbuf::file_info(&path).map_or((16, 10), |(_, w, h)| (w, h));
+    let (tw, th) = thumb_size(dims.0, dims.1);
+
+    let root = Overlay::new();
+    root.add_css_class("ct-root");
+    root.set_size_request(tw, th);
+    root.set_cursor_from_name(Some("grab"));
+    root.update_property(&[A11y::Label("Screenshot thumbnail: drag it into any app")]);
+
+    let image: Rc<RefCell<Option<Pixbuf>>> = Rc::new(RefCell::new(None));
+    let texture: Rc<RefCell<Option<gdk::Texture>>> = Rc::new(RefCell::new(None));
+    let hovered = Rc::new(Cell::new(false));
+    let canvas = DrawingArea::new();
+    canvas.set_content_width(tw);
+    canvas.set_content_height(th);
+    canvas.set_can_target(false);
+    {
+        let image = Rc::clone(&image);
+        let hovered = Rc::clone(&hovered);
+        canvas.set_draw_func(move |_, cr, w, h| {
+            let _ = draw_thumbnail(
+                cr,
+                f64::from(w),
+                f64::from(h),
+                image.borrow().as_ref(),
+                crate::current_theme(),
+                hovered.get(),
+            );
+        });
+    }
+    root.set_child(Some(&canvas));
+    {
+        let image = Rc::clone(&image);
+        let texture = Rc::clone(&texture);
+        let canvas = canvas.downgrade();
+        pins_tray::load_pixbuf(path.clone(), tw * 2, th * 2, move |pb| {
+            if let Some(pb) = pb {
+                *texture.borrow_mut() = Some(
+                    gdk::MemoryTexture::new(
+                        pb.width(),
+                        pb.height(),
+                        if pb.has_alpha() {
+                            gdk::MemoryFormat::R8g8b8a8
+                        } else {
+                            gdk::MemoryFormat::R8g8b8
+                        },
+                        &pb.read_pixel_bytes(),
+                        usize::try_from(pb.rowstride()).unwrap_or(0),
+                    )
+                    .upcast(),
+                );
+                *image.borrow_mut() = Some(pb);
+            }
+            if let Some(c) = canvas.upgrade() {
+                c.queue_draw();
+            }
+        });
+    }
+
+    let controls = Overlay::new();
+    controls.add_css_class("ct-controls");
+    let fill = GtkBox::new(Orientation::Vertical, 0);
+    fill.set_can_target(false);
+    controls.set_child(Some(&fill));
+    let close_b = corner_button(Icon::Close, "Close", Align::Start, Align::Start);
+    let pin_b = corner_button(Icon::Pin, "Pin", Align::End, Align::Start);
+    let edit_b = corner_button(Icon::Annotate, "Annotate", Align::Start, Align::End);
+    let ocr_b = corner_button(Icon::Text, "Copy text", Align::End, Align::End);
+    for b in [&close_b, &pin_b, &edit_b, &ocr_b] {
+        controls.add_overlay(b);
+    }
+    let pills = GtkBox::new(Orientation::Horizontal, 6);
+    pills.set_halign(Align::Center);
+    pills.set_valign(Align::Center);
+    let copy_b = pill("Copy");
+    let save_b = pill("Save");
+    pills.append(&copy_b);
+    pills.append(&save_b);
+    controls.add_overlay(&pills);
+    root.add_overlay(&controls);
+
+    let note = Label::new(None);
+    note.add_css_class("ct-flash");
+    note.set_halign(Align::Center);
+    note.set_valign(Align::End);
+    note.set_margin_bottom(10);
+    note.set_can_target(false);
+    root.add_overlay(&note);
+
+    let frame = GtkBox::new(Orientation::Vertical, 0);
+    frame.add_css_class("ct-frame");
+    frame.append(&root);
+    win.set_child(Some(&frame));
+
+    let busy = Rc::new(Cell::new(false));
+    let close_now = {
+        let win = win.downgrade();
+        move || {
+            if let Some(w) = win.upgrade() {
+                w.close();
+            }
+        }
+    };
+    let note_ref = note.downgrade();
+
+    {
+        let close_now = close_now.clone();
+        close_b.connect_clicked(move |_| close_now());
+    }
+    {
+        let close_now = close_now.clone();
+        let app = app.downgrade();
+        let p = path.clone();
+        pin_b.connect_clicked(move |_| {
+            close_now();
+            if let Some(app) = app.upgrade() {
+                sfx::play(Sound::Pin);
+                crate::open_floating_pin(&app, &p, false);
+            }
+        });
+    }
+    {
+        let close_now = close_now.clone();
+        let app = app.downgrade();
+        let client = Rc::clone(client);
+        let source = source.clone();
+        edit_b.connect_clicked(move |_| {
+            close_now();
+            if let Some(app) = app.upgrade() {
+                crate::quick_annotate::open(&app, &client, source.clone());
+            }
+        });
+    }
+    {
+        let p = path.clone();
+        let note = note_ref.clone();
+        copy_b.connect_clicked(move |_| {
+            let p = p.clone();
+            let note = note.clone();
+            pins_tray::in_background(
+                move || pins_tray::copy_image_file(&p),
+                move |ok| {
+                    if ok {
+                        sfx::play(Sound::Copy);
+                    }
+                    flash(&note, if ok { "Copied" } else { "Couldn't copy" });
+                },
+            );
+        });
+    }
+    {
+        let p = path.clone();
+        let note = note_ref.clone();
+        let busy = Rc::clone(&busy);
+        save_b.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::builder()
+                .title("Save Screenshot")
+                .modal(false)
+                .initial_name(
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Screenshot.png"),
+                )
+                .initial_folder(&gio::File::for_path(pins_tray::pictures_dir()))
+                .build();
+            busy.set(true);
+            let p = p.clone();
+            let note = note.clone();
+            let busy = Rc::clone(&busy);
+            dialog.save(
+                None::<&gtk4::Window>,
+                gio::Cancellable::NONE,
+                move |picked| {
+                    busy.set(false);
+                    let Some(dest) = picked.ok().and_then(|f| f.path()) else {
+                        return;
+                    };
+                    let src = p.clone();
+                    let note = note.clone();
+                    pins_tray::in_background(
+                        move || std::fs::copy(&src, &dest).map(|_| ()),
+                        move |ok| flash(&note, if ok { "Saved" } else { "Couldn't save" }),
+                    );
+                },
+            );
+        });
+    }
+    {
+        let p = path.clone();
+        let note = note_ref.clone();
+        let client = Rc::clone(client);
+        ocr_b.connect_clicked(move |_| {
+            flash(&note, "Reading text…");
+            let p = p.clone();
+            let note = note.clone();
+            let mut bridge = client.borrow().clone();
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || match local_ocr(&p)? {
+                    Some(text) if text.is_empty() => Ok(0),
+                    Some(text) => {
+                        let n = text.chars().count();
+                        pins_tray::copy_text("text/plain;charset=utf-8", text)
+                            .map_err(|e| e.to_string())?;
+                        Ok(n)
+                    }
+                    None => {
+                        bridge.refresh_token();
+                        bridge
+                            .ocr_image(&p.to_string_lossy())
+                            .map(|t| t.chars().count())
+                    }
+                })
+                .await;
+                match result {
+                    Ok(Ok(0)) => flash(&note, "No text found"),
+                    Ok(Ok(n)) => {
+                        sfx::play(Sound::Copy);
+                        flash(&note, &format!("Copied {n} characters"));
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("reaper-overlay: OCR failed: {e}");
+                        flash(&note, "Couldn't read text");
+                    }
+                    Err(_) => flash(&note, "Couldn't read text"),
+                }
+            });
+        });
+    }
+
+    let dragging = Rc::new(Cell::new(false));
+    let source_ctl = DragSource::new();
+    source_ctl.set_actions(gdk::DragAction::COPY);
+    {
+        let p = path.clone();
+        source_ctl.connect_prepare(move |_, _, _| Some(drag_content(&p)));
+    }
+    {
+        let texture = Rc::clone(&texture);
+        let dragging = Rc::clone(&dragging);
+        source_ctl.connect_drag_begin(move |src, _| {
+            dragging.set(true);
+            if let Some(t) = texture.borrow().as_ref() {
+                src.set_icon(Some(t), t.width() / 4, t.height() / 4);
+            }
+        });
+    }
+    let cancelled = Rc::new(Cell::new(false));
+    {
+        let cancelled = Rc::clone(&cancelled);
+        source_ctl.connect_drag_cancel(move |_, _, _| {
+            cancelled.set(true);
+            false
+        });
+    }
+    {
+        let close_now = close_now.clone();
+        let dragging = Rc::clone(&dragging);
+        source_ctl.connect_drag_end(move |_, _, _| {
+            dragging.set(false);
+            if !cancelled.replace(false) {
+                close_now();
+            }
+        });
+    }
+    root.add_controller(source_ctl);
+
+    let motion = EventControllerMotion::new();
+    {
+        let h = Rc::clone(&hovered);
+        let c = canvas.downgrade();
+        let r = root.downgrade();
+        motion.connect_enter(move |_, _, _| {
+            h.set(true);
+            if let Some(r) = r.upgrade() {
+                r.add_css_class("is-hovered");
+            }
+            if let Some(c) = c.upgrade() {
+                c.queue_draw();
+            }
+        });
+        let h = Rc::clone(&hovered);
+        let c = canvas.downgrade();
+        let r = root.downgrade();
+        motion.connect_leave(move |_| {
+            h.set(false);
+            if let Some(r) = r.upgrade() {
+                r.remove_css_class("is-hovered");
+            }
+            if let Some(c) = c.upgrade() {
+                c.queue_draw();
+            }
+        });
+    }
+    win.add_controller(motion);
+    win.present();
+    if !status.is_empty() {
+        flash(&note_ref, status);
+    }
+
+    let weak = win.downgrade();
+    let started = Instant::now();
+    glib::timeout_add_local(Duration::from_millis(500), move || {
+        let Some(w) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if started.elapsed() >= AUTO_DISMISS && !hovered.get() && !busy.get() && !dragging.get() {
+            w.close();
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// A centred glass `3 · 2 · 1` that pointer events pass straight through; `then` runs once
+/// it has left the screen, so it is never in the shot.
+pub fn countdown(app: &Application, secs: u32, then: impl FnOnce() + 'static) {
+    let secs = secs.clamp(1, 10);
+    if gdk::Display::default().is_none() || !gtk4_layer_shell::is_supported() {
+        glib::timeout_add_local_once(Duration::from_secs(u64::from(secs)), then);
+        return;
+    }
+    let win = crate::surface_window(app, "reaper-count-window", "reaper-toast", Layer::Overlay);
+    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        win.set_anchor(edge, false);
+    }
+    let body = GtkBox::new(Orientation::Vertical, 2);
+    body.add_css_class("count-body");
+    let number = Label::new(Some(&secs.to_string()));
+    number.add_css_class("count-number");
+    let trail = Label::new(None);
+    trail.add_css_class("count-trail");
+    trail.set_use_markup(true);
+    trail.set_markup(&trail_markup(secs, secs));
+    body.append(&number);
+    body.append(&trail);
+    win.set_child(Some(&glass::glass_surface(
+        &body,
+        28.0,
+        &crate::theme_cell(),
+    )));
+    win.connect_map(|win| {
+        if let Some(surface) = win.surface() {
+            surface.set_input_region(Some(&cairo::Region::create()));
+        }
+    });
+    win.present();
+    let left = Rc::new(Cell::new(secs));
+    let then = RefCell::new(Some(then));
+    let weak = win.downgrade();
+    glib::timeout_add_local(Duration::from_secs(1), move || {
+        let remaining = left.get().saturating_sub(1);
+        left.set(remaining);
+        if remaining == 0 {
+            if let Some(w) = weak.upgrade() {
+                w.close();
+            }
+            if let Some(then) = then.borrow_mut().take() {
+                glib::timeout_add_local_once(Duration::from_millis(180), then);
+            }
+            return glib::ControlFlow::Break;
+        }
+        number.set_text(&remaining.to_string());
+        trail.set_markup(&trail_markup(secs, remaining));
+        glib::ControlFlow::Continue
+    });
+}
+
+/// `3 · 2 · 1` with the current number bright and the rest quiet. Digits only, so the
+/// markup is built from nothing outside the overlay.
+pub fn trail_markup(total: u32, current: u32) -> String {
+    (1..=total)
+        .rev()
+        .map(|n| {
+            if n == current {
+                format!("<b>{n}</b>")
+            } else {
+                format!("<span alpha=\"45%\">{n}</span>")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("<span alpha=\"35%\"> · </span>")
+}
+
+/// Where the thumbnail opens a capture from: its media file when it has one.
+pub fn thumbnail_path(source: &Source) -> PathBuf {
+    source.media.clone().unwrap_or_else(|| source.path.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnails_keep_aspect_inside_the_card() {
+        assert_eq!(thumb_size(2560, 1440), (248, 140));
+        assert_eq!(thumb_size(1080, 1920), (140, 248));
+        assert_eq!(
+            thumb_size(4000, 400),
+            (248, 112),
+            "very wide is held at a usable height"
+        );
+        assert_eq!(thumb_size(100, 100), (248, 248));
+    }
+
+    #[test]
+    fn countdown_trail_highlights_the_current_number() {
+        let m = trail_markup(3, 2);
+        assert!(m.starts_with("<span alpha=\"45%\">3</span>"));
+        assert!(m.contains("<b>2</b>"));
+        assert!(m.ends_with("<span alpha=\"45%\">1</span>"));
+        assert_eq!(m.matches(" · ").count(), 2);
+    }
+
+    #[test]
+    fn thumbnail_squircle_is_clear_outside_and_hover_dims_for_controls(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let pb = Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, true, 8, 64, 40).ok_or("pixbuf")?;
+        pb.fill(0xf0f0_f0ff);
+        let alpha_and_luma = |hovered: bool| -> Result<(u8, u8), Box<dyn std::error::Error>> {
+            let mut s = cairo::ImageSurface::create(cairo::Format::ARgb32, 248, 140)?;
+            {
+                let cr = cairo::Context::new(&s)?;
+                draw_thumbnail(&cr, 248.0, 140.0, Some(&pb), GlassTheme::Dark, hovered)?;
+            }
+            s.flush();
+            let stride = s.stride() as usize;
+            let d = s.data()?;
+            Ok((d[3], d[70 * stride + 124 * 4 + 1]))
+        };
+        let (corner, rest) = alpha_and_luma(false)?;
+        let (_, hover) = alpha_and_luma(true)?;
+        assert_eq!(corner, 0, "outside the squircle stays clear");
+        assert!(rest > 200, "the capture shows through at rest: {rest}");
+        assert!(
+            hover < rest,
+            "hover scrim keeps the pills legible: {hover} < {rest}"
+        );
+        let p = PathBuf::from("/m/shot-1.png");
+        let s = Source {
+            path: PathBuf::from("/d/draft.png"),
+            media: Some(p.clone()),
+            ..Source::default()
+        };
+        assert_eq!(thumbnail_path(&s), p);
+        Ok(())
+    }
+}

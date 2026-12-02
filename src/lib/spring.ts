@@ -1,4 +1,11 @@
-import type { CursorSample, EasingStyle, KeystrokeEvent, ZoomKeyframe } from "./types";
+import type {
+  CursorSample,
+  EasingStyle,
+  KeystrokeEvent,
+  VideoTrimRange,
+  WebcamConfig,
+  ZoomKeyframe,
+} from "./types";
 
 export interface CameraState {
   scale: number;
@@ -6,49 +13,182 @@ export interface CameraState {
   centerY: number;
   cursorX: number;
   cursorY: number;
+  cursorClickScale: number;
+  cursorOpacity: number;
   rippleProgress: number | null;
   activeKeystroke: string | null;
+  keystrokeAlpha: number;
 }
 
-function easeCurve(t: number, style: EasingStyle): number {
+const OMEGA: Record<EasingStyle, number> = {
+  quick: 11,
+  smooth: 8,
+  mellow: 5.5,
+};
+
+export function springProgress(t: number, style: EasingStyle = "smooth"): number {
   const x = Math.max(0, Math.min(1, t));
-  if (style === "quick") {
-    return 1 - Math.pow(1 - x, 4);
-  }
-  if (style === "mellow") {
-    return x * x * (3 - 2 * x);
-  }
-  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  const w = OMEGA[style] ?? OMEGA.smooth;
+  const raw = 1 - (1 + w * x) * Math.exp(-w * x);
+  const end = 1 - (1 + w) * Math.exp(-w);
+  return Math.min(1, raw / end);
 }
 
-export function evaluateZoomAt(tMs: number, zooms: ZoomKeyframe[]): { scale: number; cx: number; cy: number } {
-  let scale = 1;
-  let cx = 0.5;
-  let cy = 0.5;
+export function logLerp(a: number, b: number, t: number): number {
+  const sa = Math.max(1e-6, a);
+  const sb = Math.max(1e-6, b);
+  return Math.exp(Math.log(sa) + (Math.log(sb) - Math.log(sa)) * t);
+}
+
+export const ZOOM_MIN_SCALE = 1;
+export const ZOOM_MAX_SCALE = 4;
+const ZOOM_RAMP_MAX_MS = 520;
+const ZOOM_RAMP_FRACTION = 0.32;
+const ZOOM_MIN_DURATION_MS = 200;
+
+const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+
+export function zoomWeightAt(tMs: number, z: ZoomKeyframe): number {
+  if (tMs < z.start_ms || tMs > z.end_ms) return 0;
+  const dur = Math.max(ZOOM_MIN_DURATION_MS, z.end_ms - z.start_ms);
+  const ramp = Math.min(ZOOM_RAMP_MAX_MS, dur * ZOOM_RAMP_FRACTION);
+  if (tMs < z.start_ms + ramp) return springProgress((tMs - z.start_ms) / ramp, z.easing);
+  if (tMs > z.end_ms - ramp) return springProgress((z.end_ms - tMs) / ramp, z.easing);
+  return 1;
+}
+
+export function evaluateZoomAt(
+  tMs: number,
+  zooms: ZoomKeyframe[],
+): { scale: number; cx: number; cy: number } {
+  let best: ZoomKeyframe | null = null;
+  let bestWeight = 0;
+  let bestScale = 1;
   for (const z of zooms) {
-    const dur = Math.max(200, z.end_ms - z.start_ms);
-    const ramp = Math.min(480, dur * 0.32);
-    if (tMs < z.start_ms || tMs > z.end_ms) continue;
-    let weight = 1;
-    if (tMs < z.start_ms + ramp) {
-      weight = easeCurve((tMs - z.start_ms) / ramp, z.easing);
-    } else if (tMs > z.end_ms - ramp) {
-      weight = easeCurve((z.end_ms - tMs) / ramp, z.easing);
-    }
-    const candidateScale = 1 + (z.scale - 1) * weight;
-    if (candidateScale > scale) {
-      scale = candidateScale;
-      cx = 0.5 + (z.target_x - 0.5) * weight;
-      cy = 0.5 + (z.target_y - 0.5) * weight;
+    const w = zoomWeightAt(tMs, z);
+    if (w <= 0) continue;
+    const s = logLerp(1, Math.min(ZOOM_MAX_SCALE, Math.max(ZOOM_MIN_SCALE, z.scale)), w);
+    if (s > bestScale) {
+      bestScale = s;
+      bestWeight = w;
+      best = z;
     }
   }
-  return { scale, cx, cy };
+  if (!best) return { scale: 1, cx: 0.5, cy: 0.5 };
+  return {
+    scale: bestScale,
+    cx: 0.5 + (clamp01(best.target_x) - 0.5) * bestWeight,
+    cy: 0.5 + (clamp01(best.target_y) - 0.5) * bestWeight,
+  };
+}
+
+const CLICK_LEAD_MS = 130;
+const CLICK_TAIL_MS = 260;
+const CLICK_DIP = 0.2;
+const IDLE_HOLD_MS = 2500;
+const IDLE_FADE_MS = 450;
+const IDLE_MOVE_EPS = 0.003;
+
+export function cursorClickScaleAndOpacity(
+  tMs: number,
+  samples: CursorSample[],
+): { clickScale: number; opacity: number } {
+  if (samples.length === 0) return { clickScale: 1, opacity: 1 };
+  let clickScale = 1;
+  for (const s of samples) {
+    if (!s.clicked) continue;
+    const dt = tMs - s.t_ms;
+    if (dt >= -CLICK_LEAD_MS && dt <= CLICK_TAIL_MS) {
+      const dip =
+        dt < 0
+          ? 1 - clamp01(1 + dt / CLICK_LEAD_MS) * CLICK_DIP
+          : 1 - CLICK_DIP + clamp01(dt / CLICK_TAIL_MS) * CLICK_DIP;
+      clickScale = Math.min(clickScale, dip);
+    }
+  }
+  let lastActiveMs = 0;
+  let prevX: number | null = null;
+  let prevY: number | null = null;
+  for (const s of samples) {
+    if (s.t_ms > tMs) break;
+    const moved =
+      prevX === null || prevY === null || Math.hypot(s.x - prevX, s.y - prevY) > IDLE_MOVE_EPS;
+    if (moved || s.clicked) {
+      lastActiveMs = s.t_ms;
+      prevX = s.x;
+      prevY = s.y;
+    }
+  }
+  const idleMs = Math.max(0, tMs - lastActiveMs);
+  const opacity = idleMs <= IDLE_HOLD_MS ? 1 : clamp01(1 - (idleMs - IDLE_HOLD_MS) / IDLE_FADE_MS);
+  return { clickScale, opacity };
+}
+
+export function editSegments(trim: VideoTrimRange): [number, number][] {
+  const cuts = trim.cuts
+    .filter(([a, b]) => b > a)
+    .map(([a, b]) => [a, b] as [number, number])
+    .toSorted((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const merged: [number, number][] = [];
+  for (const [a, b] of cuts) {
+    const last = merged[merged.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else merged.push([a, b]);
+  }
+  const segments: [number, number][] = [];
+  let cursor = trim.start_ms;
+  for (const [ca, cb] of merged) {
+    if (cb <= trim.start_ms || ca >= trim.end_ms) continue;
+    const a = Math.max(ca, trim.start_ms);
+    const b = Math.min(cb, trim.end_ms);
+    if (a > cursor) segments.push([cursor, a]);
+    cursor = Math.max(cursor, b);
+  }
+  if (cursor < trim.end_ms) segments.push([cursor, trim.end_ms]);
+  return segments;
+}
+
+/** Kept source time (cuts removed, before speed) at a source time; divide by speed for the studio mix clock. */
+export function sourceToMixMs(tMs: number, segments: [number, number][]): number {
+  let kept = 0;
+  for (const [a, b] of segments) {
+    if (tMs < a) return kept;
+    if (tMs < b) return kept + (tMs - a);
+    kept += b - a;
+  }
+  return kept;
 }
 
 export function computeWebcamBubbleScale(zoomScale: number, autoShrink: boolean): number {
   if (!autoShrink || zoomScale <= 1.02) return 1;
   const zoomIntensity = Math.min(1, (zoomScale - 1) / 0.85);
   return 1 - zoomIntensity * 0.32;
+}
+
+export interface BubbleRect {
+  x: number;
+  y: number;
+  size: number;
+}
+
+export function anchoredBubbleRect(
+  outW: number,
+  outH: number,
+  wc: Pick<WebcamConfig, "x" | "y" | "size">,
+  shrink: number,
+  margin = 8,
+): BubbleRect {
+  const full = Math.round(outH * Math.max(0.1, Math.min(0.36, wc.size)));
+  const fx = Math.max(margin, Math.min(outW - full - margin, wc.x * outW - full / 2));
+  const fy = Math.max(margin, Math.min(outH - full - margin, wc.y * outH - full / 2));
+  const size = full * Math.max(0.2, Math.min(1, shrink));
+  const anchorRight = fx + full / 2 > outW / 2;
+  const anchorBottom = fy + full / 2 > outH / 2;
+  return {
+    x: anchorRight ? fx + full - size : fx,
+    y: anchorBottom ? fy + full - size : fy,
+    size,
+  };
 }
 
 export function skipCutAt(tMs: number, cuts: [number, number][]): number {
@@ -63,10 +203,10 @@ export function skipCutAt(tMs: number, cuts: [number, number][]): number {
 export function chapterTitleAt(
   tMs: number,
   chapters: { t_ms: number; title: string }[] | undefined,
-  zooms: ZoomKeyframe[]
+  zooms: ZoomKeyframe[],
 ): string | null {
   if (chapters && chapters.length > 0) {
-    let active: string | null = chapters[0].title;
+    let active: string | null = chapters[0]?.title ?? null;
     for (const ch of chapters) {
       if (ch.t_ms <= tMs) active = ch.title;
       else break;
@@ -81,7 +221,7 @@ export function transitionOpacityAt(
   tMs: number,
   startMs: number,
   endMs: number,
-  transition: string | undefined
+  transition: string | undefined,
 ): number {
   if (transition !== "fade" && transition !== "dissolve") return 1;
   const fadeMs = Math.min(360, (endMs - startMs) * 0.18);
@@ -95,7 +235,11 @@ export function transitionOpacityAt(
   return 1;
 }
 
-export function gradientVector(w: number, h: number, angleDeg: number): [number, number, number, number] {
+export function gradientVector(
+  w: number,
+  h: number,
+  angleDeg: number,
+): [number, number, number, number] {
   const rad = ((angleDeg - 90) * Math.PI) / 180;
   const dx = Math.cos(rad);
   const dy = Math.sin(rad);
@@ -105,10 +249,31 @@ export function gradientVector(w: number, h: number, angleDeg: number): [number,
   return [cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half];
 }
 
+function hermite(
+  p0: number,
+  p1: number,
+  p2: number,
+  p3: number,
+  t0: number,
+  t1: number,
+  t2: number,
+  t3: number,
+  f: number,
+): number {
+  const span = t2 - t1;
+  const m1 = t2 > t0 ? ((p2 - p0) / (t2 - t0)) * span : p2 - p1;
+  const m2 = t3 > t1 ? ((p3 - p1) / (t3 - t1)) * span : p2 - p1;
+  const f2 = f * f;
+  const f3 = f2 * f;
+  return (
+    (2 * f3 - 3 * f2 + 1) * p1 + (f3 - 2 * f2 + f) * m1 + (-2 * f3 + 3 * f2) * p2 + (f3 - f2) * m2
+  );
+}
+
 export function sampleCursorAt(
   tMs: number,
   samples: CursorSample[],
-  smooth: boolean
+  smooth: boolean,
 ): { x: number; y: number; ripple: number | null } {
   const n = samples.length;
   if (!n) return { x: 0.5, y: 0.5, ripple: null };
@@ -117,26 +282,37 @@ export function sampleCursorAt(
   let hi = n - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (samples[mid].t_ms <= tMs) lo = mid;
+    if ((samples[mid]?.t_ms ?? Infinity) <= tMs) lo = mid;
     else hi = mid - 1;
   }
   const idx = lo;
   const cur = samples[idx];
   const next = samples[Math.min(n - 1, idx + 1)];
+  if (!cur || !next) return { x: 0.5, y: 0.5, ripple: null };
   let x = cur.x;
   let y = cur.y;
-  if (next.t_ms > cur.t_ms) {
+  if (next.t_ms > cur.t_ms && tMs > cur.t_ms) {
     const f = Math.max(0, Math.min(1, (tMs - cur.t_ms) / (next.t_ms - cur.t_ms)));
-    const w = smooth ? easeCurve(f, "smooth") : f;
-    x = cur.x + (next.x - cur.x) * w;
-    y = cur.y + (next.y - cur.y) * w;
+    if (smooth) {
+      const prev = samples[Math.max(0, idx - 1)] ?? cur;
+      const after = samples[Math.min(n - 1, idx + 2)] ?? next;
+      x = hermite(prev.x, cur.x, next.x, after.x, prev.t_ms, cur.t_ms, next.t_ms, after.t_ms, f);
+      y = hermite(prev.y, cur.y, next.y, after.y, prev.t_ms, cur.t_ms, next.t_ms, after.t_ms, f);
+      x = Math.max(0, Math.min(1, x));
+      y = Math.max(0, Math.min(1, y));
+    } else {
+      x = cur.x + (next.x - cur.x) * f;
+      y = cur.y + (next.y - cur.y) * f;
+    }
   }
 
   let ripple: number | null = null;
   for (let i = idx; i >= 0; i--) {
-    const dt = tMs - samples[i].t_ms;
+    const s = samples[i];
+    if (!s) continue;
+    const dt = tMs - s.t_ms;
     if (dt > 550) break;
-    if (samples[i].clicked && dt >= 0) {
+    if (s.clicked && dt >= 0) {
       ripple = dt / 550;
       break;
     }
@@ -149,26 +325,40 @@ export function evaluateCamera(
   zooms: ZoomKeyframe[],
   samples: CursorSample[],
   keystrokes: KeystrokeEvent[],
-  smoothCursor: boolean
+  smoothCursor: boolean,
 ): CameraState {
   const z = evaluateZoomAt(tMs, zooms);
   const c = sampleCursorAt(tMs, samples, smoothCursor);
   let activeKeystroke: string | null = null;
+  let keystrokeAlpha = 0;
   for (let i = keystrokes.length - 1; i >= 0; i--) {
-    const dt = tMs - keystrokes[i].t_ms;
+    const ks = keystrokes[i];
+    if (!ks) continue;
+    const dt = tMs - ks.t_ms;
     if (dt >= 0 && dt <= 1400) {
-      activeKeystroke = keystrokes[i].label;
+      activeKeystroke = ks.label;
+      if (dt < 140) keystrokeAlpha = dt / 140;
+      else if (dt > 1160) keystrokeAlpha = Math.max(0, (1400 - dt) / 240);
+      else keystrokeAlpha = 1;
       break;
     }
   }
+  const { clickScale: cursorClickScale, opacity: cursorOpacity } = cursorClickScaleAndOpacity(
+    tMs,
+    samples,
+  );
+
   return {
     scale: z.scale,
     centerX: z.cx,
     centerY: z.cy,
     cursorX: c.x,
     cursorY: c.y,
+    cursorClickScale,
+    cursorOpacity,
     rippleProgress: c.ripple,
     activeKeystroke,
+    keystrokeAlpha,
   };
 }
 
@@ -183,6 +373,13 @@ export function formatTimecode(ms: number): string {
 
 export function formatPillTimer(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return `${mins}:${String(secs).padStart(2, "0")}`;

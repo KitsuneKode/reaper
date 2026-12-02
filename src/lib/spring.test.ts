@@ -1,10 +1,24 @@
 import { describe, expect, test } from "bun:test";
-import { evaluateCamera, evaluateZoomAt, formatPillTimer, formatTimecode, sampleCursorAt } from "./spring";
+import {
+  evaluateCamera,
+  evaluateZoomAt,
+  formatPillTimer,
+  formatTimecode,
+  sampleCursorAt,
+} from "./spring";
 import type { CursorSample, ZoomKeyframe } from "./types";
 
 describe("Reaper camera spring & auto-zoom evaluator", () => {
   const zooms: ZoomKeyframe[] = [
-    { id: "z1", start_ms: 1000, end_ms: 3000, target_x: 0.75, target_y: 0.25, scale: 1.8, easing: "smooth" },
+    {
+      id: "z1",
+      start_ms: 1000,
+      end_ms: 3000,
+      target_x: 0.75,
+      target_y: 0.25,
+      scale: 1.8,
+      easing: "smooth",
+    },
   ];
   const samples: CursorSample[] = [
     { t_ms: 0, x: 0.2, y: 0.2, clicked: false },

@@ -13,21 +13,50 @@ bridge_bin() {
     local bin="$ROOT/target/release/reaper-bridge"
     [ -x "$bin" ] || bin="$ROOT/target/debug/reaper-bridge"
     if [ ! -x "$bin" ]; then
-        (cd "$ROOT" && cargo build --release -p reaper-bridge) >&2
-        bin="$ROOT/target/release/reaper-bridge"
+        echo "reaper: bridge binary not built (run: cd $ROOT && cargo build --release -p reaper-bridge)" >&2
+        return 1
     fi
     printf '%s\n' "$bin"
 }
 
+bridge_healthy() {
+    [ -r "$TOKEN_FILE" ] || return 1
+    curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/status" \
+        -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1
+}
+
+reap_stale_bridge() {
+    local ver_json stale_pid cmdline
+    ver_json=$(curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true)
+    stale_pid=$(printf '%s' "$ver_json" | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
+    if [ -n "$stale_pid" ] && [ -r "/proc/$stale_pid/cmdline" ]; then
+        cmdline=$(tr '\0' ' ' < "/proc/$stale_pid/cmdline" 2>/dev/null || true)
+        if [[ "$cmdline" == *reaper-bridge* ]]; then
+            kill -INT "$stale_pid" 2>/dev/null || true
+            sleep 0.25
+        fi
+    fi
+}
+
 ensure_bridge() {
-    if [ -r "$TOKEN_FILE" ] && curl -fsS "http://127.0.0.1:${PORT}/api/status" -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1; then
+    if bridge_healthy; then
         return 0
+    fi
+    reap_stale_bridge
+    if systemctl --user list-unit-files reaper-bridge.service >/dev/null 2>&1; then
+        systemctl --user restart reaper-bridge.service >/dev/null 2>&1 || true
+        for _ in $(seq 30); do
+            if bridge_healthy; then
+                return 0
+            fi
+            sleep 0.1
+        done
     fi
     local bin
     bin=$(bridge_bin)
-    REAPER_DIST_DIR="$ROOT/dist" "$bin" >/dev/null 2>&1 &
+    REAPER_DIST_DIR="$ROOT/dist" REAPER_IDLE_EXIT_SECS="${REAPER_IDLE_EXIT_SECS:-600}" "$bin" >/dev/null 2>&1 &
     for _ in $(seq 30); do
-        if [ -r "$TOKEN_FILE" ] && curl -fsS "http://127.0.0.1:${PORT}/api/status" -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1; then
+        if bridge_healthy; then
             return 0
         fi
         sleep 0.1
@@ -39,31 +68,106 @@ ensure_bridge() {
 api_call() {
     local method=$1 path=$2 body=${3:-}
     ensure_bridge
-    local tok
+    local tok payload
     tok="$(cat "$TOKEN_FILE")"
     if [ "$method" = "GET" ]; then
         curl -fsS "http://127.0.0.1:${PORT}${path}" -H "X-Reaper-Token: ${tok}"
     else
+        payload='{}'
+        if [ -n "$body" ]; then
+            payload="$body"
+        fi
         curl -fsS -X "$method" "http://127.0.0.1:${PORT}${path}" \
             -H "Content-Type: application/json" \
             -H "X-Reaper-Token: ${tok}" \
-            -d "${body:-{}}"
+            -d "$payload"
     fi
 }
 
+overlay_bin() {
+    local bin="$ROOT/target/release/reaper-overlay"
+    [ -x "$bin" ] || bin="$ROOT/target/debug/reaper-overlay"
+    [ -x "$bin" ] && printf '%s\n' "$bin"
+}
+
 toggle_pill() {
+    ensure_bridge
+    local obin
+    obin=$(overlay_bin || true)
+    if [ -n "$obin" ]; then
+        if [ $# -eq 0 ]; then
+            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" --toggle
+        fi
+        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" "$@"
+    fi
     if [ -r "$PILL_PID" ]; then
-        local pid
+        local pid cmdline
         pid=$(cat "$PILL_PID" 2>/dev/null || true)
-        if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-            kill -TERM "$pid" 2>/dev/null || true
-            rm -f "$PILL_PID"
-            return 0
+        if [[ $pid =~ ^[0-9]+$ ]] && [ -r "/proc/$pid/cmdline" ]; then
+            cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+            if [[ "$cmdline" == *reaper-pill* ]]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                rm -f "$PILL_PID"
+                return 0
+            fi
         fi
         rm -f "$PILL_PID"
     fi
-    ensure_bridge
     exec "$ROOT/bin/reaper-pill" "$@"
+}
+
+shot_cmd() {
+    local mode=${1:-freeze} flag obin extra_arg=""
+    case "$mode" in
+        freeze|area) flag=--freeze-shot ;;
+        ocr) flag=--ocr-shot ;;
+        annotate) flag=--annotate-shot ;;
+        window) flag=--window-shot ;;
+        monitor) flag=--monitor-shot ;;
+        quick) flag=--shot-quick ;;
+        all) flag=--shot-all ;;
+        delay)
+            flag=--shot-delay
+            extra_arg="${2:-3}"
+            if ! [[ "$extra_arg" =~ ^[0-9]+$ ]]; then
+                echo "Usage: reaper shot delay [seconds]" >&2
+                return 2
+            fi
+            ;;
+        *)
+            echo "Usage: reaper shot [freeze|area|quick|all|delay [secs]|ocr|annotate|window|monitor]" >&2
+            return 2
+            ;;
+    esac
+    if ! obin=$(overlay_bin); then
+        echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
+        return 1
+    fi
+    case "$mode" in
+        window|monitor) ensure_bridge ;;
+    esac
+    if [ -n "$extra_arg" ]; then
+        exec env GSK_RENDERER=cairo "$obin" "$flag" "$extra_arg"
+    fi
+    exec env GSK_RENDERER=cairo "$obin" "$flag"
+}
+
+pins_cmd() {
+    local obin
+    if ! obin=$(overlay_bin); then
+        echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
+        return 1
+    fi
+    exec env GSK_RENDERER=cairo "$obin" --pins-tray
+}
+
+last_cmd() {
+    local obin
+    if ! obin=$(overlay_bin); then
+        echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
+        return 1
+    fi
+    exec env GSK_RENDERER=cairo "$obin" --last-shot
 }
 
 open_studio() {
@@ -74,19 +178,67 @@ open_studio() {
         cd "$ROOT"
         exec env VITE_REAPER_TOKEN="$tok" bun run dev
     fi
+    local target_project="" print_url=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --url)
+                print_url=1
+                shift
+                ;;
+            --project)
+                target_project="${2:-}"
+                shift 2 || shift
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
     if [ ! -f "$ROOT/dist/index.html" ]; then
-        (cd "$ROOT" && bun run build) >&2
+        echo "reaper: Studio UI not built (run: cd $ROOT && bun run build)" >&2
+        return 1
     fi
-    local tok url
-    tok="$(cat "$TOKEN_FILE")"
-    url="http://127.0.0.1:${PORT}/?token=${tok}"
-    if [ "${1:-}" = "--url" ]; then
+    if [ -n "$target_project" ]; then
+        if ! [[ "$target_project" =~ ^[A-Za-z0-9_-]{1,96}$ ]]; then
+            echo "reaper: invalid project id" >&2
+            return 2
+        fi
+    fi
+    if [ "$print_url" -eq 0 ] && command -v hyprctl >/dev/null 2>&1; then
+        if hyprctl clients -j 2>/dev/null | grep -q '"class": *"dev\.kuwai\.reaper"'; then
+            if [ -n "$target_project" ]; then
+                api_call POST "/api/studio/open" "{\"project_id\":\"${target_project}\"}" >/dev/null 2>&1 || true
+            fi
+            hyprctl dispatch focuswindow 'class:^dev\.kuwai\.reaper$' >/dev/null 2>&1 || true
+            return 0
+        fi
+    fi
+    local code_json code url profile_dir
+    code_json=$(api_call POST "/api/auth/code" "{}")
+    code=$(printf '%s' "$code_json" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')
+    if [ -z "$code" ]; then
+        echo "reaper: failed to obtain one-time sign-in code" >&2
+        return 1
+    fi
+    url="http://127.0.0.1:${PORT}/?code=${code}"
+    if [ -n "$target_project" ]; then
+        url="${url}&project=${target_project}"
+    fi
+    if [ "$print_url" -eq 1 ]; then
         printf '%s\n' "$url"
         return 0
     fi
+    profile_dir="${XDG_STATE_HOME:-$HOME/.local/state}/reaper/chrome"
+    mkdir -p "$profile_dir"
+    chmod 700 "$profile_dir" 2>/dev/null || true
     for browser in google-chrome-stable google-chrome chromium chromium-browser brave; do
         if command -v "$browser" >/dev/null 2>&1; then
-            exec "$browser" --app="$url" --class=dev.kuwai.reaper
+            exec "$browser" \
+                --user-data-dir="$profile_dir" \
+                --disable-extensions \
+                --no-first-run \
+                --class=dev.kuwai.reaper \
+                --app="$url"
         fi
     done
     exec xdg-open "$url"
@@ -126,10 +278,64 @@ agent_cmd() {
     esac
 }
 
+doctor_cmd() {
+    local missing=0
+    echo "=== Reaper Doctor ==="
+    for bin_name in reaper-bridge reaper-overlay reaper-render reaper-mcp; do
+        local p="$ROOT/target/release/$bin_name"
+        if [ -x "$p" ]; then
+            echo "  [ok] $bin_name (release)"
+        elif [ -x "$ROOT/target/debug/$bin_name" ]; then
+            echo "  [ok] $bin_name (debug)"
+        else
+            echo "  [missing] $bin_name"
+            missing=$((missing + 1))
+        fi
+    done
+    for tool in gpu-screen-recorder ffmpeg ffprobe grim slurp wl-copy tesseract hyprctl; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            echo "  [ok] $tool"
+        else
+            echo "  [missing] $tool"
+            missing=$((missing + 1))
+        fi
+    done
+    if command -v wpctl >/dev/null 2>&1; then
+        local bt_auto
+        bt_auto=$(wpctl settings bluetooth.autoswitch-to-headset-profile 2>/dev/null || true)
+        if [[ "$bt_auto" == *"Value: true"* ]]; then
+            echo "  [warn] WirePlumber bluetooth.autoswitch-to-headset-profile is true (recording can degrade Bluetooth A2DP audio; fix: wpctl settings --save bluetooth.autoswitch-to-headset-profile false)"
+        else
+            echo "  [ok] WirePlumber Bluetooth A2DP protected (autoswitch=false)"
+        fi
+    fi
+    if command -v hyprctl >/dev/null 2>&1; then
+        local perm_state
+        perm_state=$(hyprctl getoption ecosystem:enforce_permissions 2>/dev/null || true)
+        if [[ "$perm_state" == *"bool: true"* || "$perm_state" == *"int: 1"* ]]; then
+            echo "  [ok] Hyprland enforce_permissions active (ensure release reaper-overlay is allowlisted for screencopy only)"
+        fi
+    fi
+    if bridge_healthy; then
+        echo "  [ok] bridge healthy on 127.0.0.1:${PORT}"
+        curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true
+        echo
+    else
+        echo "  [idle] bridge not currently running"
+    fi
+    if [ "$missing" -gt 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
 cmd="${1:-pill}"
 shift || true
 
 case "$cmd" in
+    doctor)
+        doctor_cmd
+        ;;
     bridge)
         ensure_bridge
         echo "reaper-bridge ready on http://127.0.0.1:${PORT} (token: ${TOKEN_FILE})"
@@ -141,8 +347,33 @@ case "$cmd" in
     pill)
         toggle_pill "$@"
         ;;
+    shot)
+        shot_cmd "$@"
+        ;;
+    pins)
+        pins_cmd "$@"
+        ;;
+    last)
+        last_cmd "$@"
+        ;;
+    stop)
+        if obin=$(overlay_bin); then
+            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" "$obin" --stop
+        fi
+        ensure_bridge
+        api_call POST "/api/record/stop" "{}"
+        ;;
     studio)
         open_studio "$@"
+        ;;
+    mcp)
+        mbin="$ROOT/target/release/reaper-mcp"
+        [ -x "$mbin" ] || mbin="$ROOT/target/debug/reaper-mcp"
+        if [ ! -x "$mbin" ]; then
+            echo "reaper: reaper-mcp not built (run: cd $ROOT && cargo build --release -p reaper-mcp)" >&2
+            exit 1
+        fi
+        exec "$mbin" "$@"
         ;;
     agent)
         agent_cmd "$@"
@@ -159,7 +390,7 @@ case "$cmd" in
             -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper [pill|studio|bridge|bridge-fg|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper [pill|shot|pins|last|studio|bridge|bridge-fg|mcp|doctor|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac

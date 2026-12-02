@@ -61,9 +61,15 @@ fn parse_hex_rgb(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
     if s.len() != 6 {
         return fallback;
     }
-    let Ok(r) = u8::from_str_radix(&s[0..2], 16) else { return fallback };
-    let Ok(g) = u8::from_str_radix(&s[2..4], 16) else { return fallback };
-    let Ok(b) = u8::from_str_radix(&s[4..6], 16) else { return fallback };
+    let Ok(r) = u8::from_str_radix(&s[0..2], 16) else {
+        return fallback;
+    };
+    let Ok(g) = u8::from_str_radix(&s[2..4], 16) else {
+        return fallback;
+    };
+    let Ok(b) = u8::from_str_radix(&s[4..6], 16) else {
+        return fallback;
+    };
     [r, g, b]
 }
 
@@ -84,6 +90,7 @@ fn sdf_rounded_box(px: f64, py: f64, bx: f64, by: f64, r: f64) -> f64 {
     out + inside - r
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_backdrop_ppm(
     path: &Path,
     out_w: u32,
@@ -150,7 +157,13 @@ fn write_backdrop_ppm(
     fs::write(path, buf).map_err(|e| format!("failed to write backdrop: {e}"))
 }
 
-fn write_rounded_mask_pgm(path: &Path, w: u32, h: u32, radius: f64, shape: &str) -> Result<(), String> {
+fn write_rounded_mask_pgm(
+    path: &Path,
+    w: u32,
+    h: u32,
+    radius: f64,
+    shape: &str,
+) -> Result<(), String> {
     let header = format!("P5\n{w} {h}\n255\n");
     let mut buf = Vec::with_capacity(header.len() + (w * h) as usize);
     buf.extend_from_slice(header.as_bytes());
@@ -215,24 +228,43 @@ pub fn build_atempo_chain(speed: f64) -> String {
     parts.join(",")
 }
 
+pub fn map_source_s_to_output_s(src_s: f64, segments: &[(f64, f64)], speed: f64) -> Option<f64> {
+    let mut acc = 0.0;
+    for &(a, b) in segments {
+        if src_s < a {
+            return Some(acc / speed);
+        }
+        if src_s <= b {
+            return Some((acc + (src_s - a)) / speed);
+        }
+        acc += b - a;
+    }
+    None
+}
+
 pub fn build_zoom_expressions(
     zooms: &[ZoomKeyframe],
-    trim_start_ms: u64,
+    segments: &[(f64, f64)],
     speed: f64,
 ) -> Option<(String, String, String)> {
-    if zooms.is_empty() {
+    if zooms.is_empty() || segments.is_empty() {
         return None;
     }
+    let total_out_s: f64 = segments.iter().map(|(a, b)| (b - a).max(0.0)).sum::<f64>() / speed;
     let mut z_expr = "1".to_string();
     let mut cx_expr = "0.5".to_string();
     let mut cy_expr = "0.5".to_string();
+    let mut added = 0usize;
 
     for z in zooms.iter().take(16) {
-        let s = (z.start_ms.saturating_sub(trim_start_ms) as f64 / 1000.0) / speed;
-        let e = (z.end_ms.saturating_sub(trim_start_ms) as f64 / 1000.0) / speed;
+        let raw_s = z.start_ms as f64 / 1000.0;
+        let raw_e = z.end_ms as f64 / 1000.0;
+        let s = map_source_s_to_output_s(raw_s, segments, speed).unwrap_or(total_out_s);
+        let e = map_source_s_to_output_s(raw_e, segments, speed).unwrap_or(total_out_s);
         if e <= s + 0.1 {
             continue;
         }
+        added += 1;
         let ramp = ((e - s) * 0.32).min(0.48 / speed).max(0.08);
         let scale = z.scale.clamp(1.05, 2.8);
         let tx = z.target_x.clamp(0.05, 0.95);
@@ -248,10 +280,20 @@ pub fn build_zoom_expressions(
         );
         let cand_z = format!("(1+{dz:.4}*({w}))", dz = scale - 1.0, w = w);
         z_expr = format!("max({z_expr},{cand_z})");
-        cx_expr = format!("if(between(t,{s:.3},{e:.3}),0.5+({dx:.4})*({w}),{cx_expr})", dx = tx - 0.5);
-        cy_expr = format!("if(between(t,{s:.3},{e:.3}),0.5+({dy:.4})*({w}),{cy_expr})", dy = ty - 0.5);
+        cx_expr = format!(
+            "if(between(t,{s:.3},{e:.3}),0.5+({dx:.4})*({w}),{cx_expr})",
+            dx = tx - 0.5
+        );
+        cy_expr = format!(
+            "if(between(t,{s:.3},{e:.3}),0.5+({dy:.4})*({w}),{cy_expr})",
+            dy = ty - 0.5
+        );
     }
-    Some((z_expr, cx_expr, cy_expr))
+    if added == 0 {
+        None
+    } else {
+        Some((z_expr, cx_expr, cy_expr))
+    }
 }
 
 pub fn prepare_export_assets(
@@ -291,9 +333,16 @@ pub fn prepare_export_assets(
         project.frame.shadow,
         &project.backdrop,
     )?;
-    write_rounded_mask_pgm(&frame_mask_pgm, frame_w, frame_h, project.frame.radius, "rounded")?;
+    write_rounded_mask_pgm(
+        &frame_mask_pgm,
+        frame_w,
+        frame_h,
+        project.frame.radius,
+        "rounded",
+    )?;
 
-    let webcam_size = (((out_h as f64 * project.webcam.size.clamp(0.10, 0.36)).round() as u32) / 2) * 2;
+    let webcam_size =
+        (((out_h as f64 * project.webcam.size.clamp(0.10, 0.36)).round() as u32) / 2) * 2;
     let webcam_mask_pgm = if project.webcam.enabled
         && project
             .webcam_path
@@ -342,7 +391,9 @@ fn source_has_audio(path: &str) -> bool {
         ])
         .output()
         .ok()
-        .is_some_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .is_some_and(|o| {
+            o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+        })
 }
 
 pub fn build_nvenc_export_args(
@@ -351,17 +402,31 @@ pub fn build_nvenc_export_args(
     out_path: &Path,
     assets: &ExportAssets,
     has_audio: bool,
-) -> Vec<String> {
-    let start_s = project.trim.start_ms as f64 / 1000.0;
-    let end_s = project.trim.end_ms.max(project.trim.start_ms + 250) as f64 / 1000.0;
-    let segments = kept_segments(project.trim.start_ms, project.trim.end_ms, &project.trim.cuts);
-    let has_cuts = !project.trim.cuts.is_empty() && segments.len() > 1;
-    let kept_dur_s: f64 = if segments.is_empty() {
-        (end_s - start_s).max(0.25)
-    } else {
-        segments.iter().map(|(a, b)| (b - a).max(0.05)).sum()
-    };
-    let duration_s = kept_dur_s.max(0.25);
+) -> Result<Vec<String>, String> {
+    build_export_args_with_encoder(project, opts, out_path, assets, has_audio, false)
+}
+
+fn build_export_args_with_encoder(
+    project: &VideoProject,
+    opts: &ExportOptions,
+    out_path: &Path,
+    assets: &ExportAssets,
+    has_audio: bool,
+    software_fallback: bool,
+) -> Result<Vec<String>, String> {
+    let segments = kept_segments(
+        project.trim.start_ms,
+        project.trim.end_ms,
+        &project.trim.cuts,
+    );
+    if segments.is_empty() {
+        return Err("all footage is cut; nothing left to export".into());
+    }
+    let multi_seg = segments.len() > 1;
+    let single_start_s = segments[0].0;
+    let single_dur_s = (segments[0].1 - segments[0].0).max(0.05);
+    let kept_dur_s: f64 = segments.iter().map(|(a, b)| (b - a).max(0.05)).sum();
+    let duration_s = kept_dur_s.max(0.1);
     let speed = project.trim.speed.clamp(0.5, 4.0);
     let target_fps = match opts.preset {
         ExportPreset::Gif => opts.fps.clamp(10, 20),
@@ -380,12 +445,12 @@ pub fn build_nvenc_export_args(
         "-i".into(),
         assets.backdrop_ppm.to_string_lossy().into_owned(),
     ];
-    if !has_cuts {
+    if !multi_seg {
         args.extend([
             "-ss".into(),
-            format!("{start_s:.3}"),
+            format!("{single_start_s:.3}"),
             "-t".into(),
-            format!("{duration_s:.3}"),
+            format!("{single_dur_s:.3}"),
         ]);
     }
     args.extend([
@@ -395,34 +460,50 @@ pub fn build_nvenc_export_args(
         assets.frame_mask_pgm.to_string_lossy().into_owned(),
     ]);
 
-    let has_webcam = assets.webcam_mask_pgm.is_some() && project.webcam_path.is_some();
-    if has_webcam {
+    let webcam_pair = project
+        .webcam_path
+        .as_ref()
+        .zip(assets.webcam_mask_pgm.as_ref());
+    let has_webcam = webcam_pair.is_some();
+    if let Some((webcam_path, mask_pgm)) = webcam_pair {
+        if !multi_seg {
+            args.extend([
+                "-ss".into(),
+                format!("{single_start_s:.3}"),
+                "-t".into(),
+                format!("{single_dur_s:.3}"),
+            ]);
+        }
         args.extend([
-            "-ss".into(),
-            format!("{start_s:.3}"),
-            "-t".into(),
-            format!("{duration_s:.3}"),
             "-i".into(),
-            project.webcam_path.clone().unwrap(),
+            webcam_path.clone(),
             "-i".into(),
-            assets.webcam_mask_pgm.as_ref().unwrap().to_string_lossy().into_owned(),
+            mask_pgm.to_string_lossy().into_owned(),
         ]);
     }
 
     let mut fc = Vec::new();
-    let v_src_label = if has_cuts {
+    let v_src_label = if multi_seg {
         let mut concat_in = String::new();
         for (i, (a, b)) in segments.iter().enumerate() {
-            fc.push(format!("[1:v]trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS[vs{i}]"));
+            fc.push(format!(
+                "[1:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS[vs{i}]"
+            ));
             concat_in.push_str(&format!("[vs{i}]"));
         }
-        fc.push(format!("{concat_in}concat=n={}:v=1:a=0[vcut]", segments.len()));
+        fc.push(format!(
+            "{concat_in}concat=n={}:v=1:a=0[vcut]",
+            segments.len()
+        ));
         "vcut"
     } else {
         "1:v"
     };
 
-    let mut v_chain = vec![format!("scale={}:{}:flags=lanczos", assets.frame_w, assets.frame_h)];
+    let mut v_chain = vec![format!(
+        "scale={}:{}:flags=lanczos",
+        assets.frame_w, assets.frame_h
+    )];
     if (speed - 1.0).abs() > 0.01 {
         v_chain.push(format!("setpts=(PTS-STARTPTS)/{speed:.4}"));
     } else {
@@ -430,7 +511,7 @@ pub fn build_nvenc_export_args(
     }
 
     if let Some((z_expr, cx_expr, cy_expr)) =
-        build_zoom_expressions(&project.zooms, project.trim.start_ms, speed)
+        build_zoom_expressions(&project.zooms, &segments, speed)
     {
         v_chain.push(format!(
             "scale=w='trunc(iw*({z_expr})/2)*2':h='trunc(ih*({z_expr})/2)*2':eval=frame:flags=bicubic"
@@ -443,7 +524,7 @@ pub fn build_nvenc_export_args(
     }
 
     if project.transition == "fade" || project.transition == "dissolve" {
-        let fade_d = (out_duration_s * 0.18).min(0.35).max(0.08);
+        let fade_d = (out_duration_s * 0.18).clamp(0.08, 0.35);
         let fade_out_st = (out_duration_s - fade_d).max(0.0);
         v_chain.push(format!(
             "fade=t=in:st=0:d={fade_d:.3},fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}"
@@ -468,18 +549,31 @@ pub fn build_nvenc_export_args(
             .clamp(8.0, (assets.out_h.saturating_sub(ws + 8)) as f64)
             .round() as i32;
         let flip = if project.webcam.mirror { "hflip," } else { "" };
+        let wc_src = if multi_seg {
+            let mut wcat = String::new();
+            for (i, (a, b)) in segments.iter().enumerate() {
+                fc.push(format!(
+                    "[3:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS[ws{i}]"
+                ));
+                wcat.push_str(&format!("[ws{i}]"));
+            }
+            fc.push(format!("{wcat}concat=n={}:v=1:a=0[wcut]", segments.len()));
+            "wcut"
+        } else {
+            "3:v"
+        };
         let w_pts = if (speed - 1.0).abs() > 0.01 {
             format!("setpts=(PTS-STARTPTS)/{speed:.4},")
         } else {
             "setpts=PTS-STARTPTS,".into()
         };
         fc.push(format!(
-            "[3:v]{w_pts}{flip}scale={ws}:{ws}:force_original_aspect_ratio=increase,crop={ws}:{ws},format=rgba[wc_raw]"
+            "[{wc_src}]{w_pts}{flip}scale={ws}:{ws}:force_original_aspect_ratio=increase,crop={ws}:{ws},format=rgba[wc_raw]"
         ));
         fc.push("[4:v]format=gray[wc_mask]".into());
         fc.push("[wc_raw][wc_mask]alphamerge[wc_bubble]".into());
         fc.push(format!(
-            "[comp0][wc_bubble]overlay={wx}:{wy}:eof_action=pass:shortest=1[comp1]"
+            "[comp0][wc_bubble]overlay={wx}:{wy}:eof_action=pass[comp1]"
         ));
         "comp1"
     } else {
@@ -496,13 +590,18 @@ pub fn build_nvenc_export_args(
 
     let map_audio = has_audio && opts.preset != ExportPreset::Gif;
     if map_audio {
-        let a_src = if has_cuts {
+        let a_src = if multi_seg {
             let mut aconcat_in = String::new();
             for (i, (a, b)) in segments.iter().enumerate() {
-                fc.push(format!("[1:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS[as{i}]"));
+                fc.push(format!(
+                    "[1:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS[as{i}]"
+                ));
                 aconcat_in.push_str(&format!("[as{i}]"));
             }
-            fc.push(format!("{aconcat_in}concat=n={}:v=0:a=1[acut]", segments.len()));
+            fc.push(format!(
+                "{aconcat_in}concat=n={}:v=0:a=1[acut]",
+                segments.len()
+            ));
             "acut"
         } else {
             "1:a"
@@ -523,51 +622,90 @@ pub fn build_nvenc_export_args(
     if map_audio {
         args.extend(["-map".into(), "[aout]".into()]);
     }
+    args.extend(["-t".into(), format!("{out_duration_s:.3}")]);
 
-    match opts.preset {
-        ExportPreset::Share => {
-            args.extend([
-                "-c:v".into(), "h264_nvenc".into(),
-                "-preset".into(), "p6".into(),
-                "-cq".into(), "19".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-                "-movflags".into(), "+faststart".into(),
-            ]);
-            if map_audio {
-                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
-            }
+    if software_fallback && opts.preset != ExportPreset::Gif {
+        args.extend([
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-crf".into(),
+            "19".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+        ]);
+        if map_audio {
+            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
         }
-        ExportPreset::Sharp => {
-            args.extend([
-                "-c:v".into(), "hevc_nvenc".into(),
-                "-preset".into(), "p6".into(),
-                "-cq".into(), "18".into(),
-                "-pix_fmt".into(), "p010le".into(),
-                "-movflags".into(), "+faststart".into(),
-            ]);
-            if map_audio {
-                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "256k".into()]);
+    } else {
+        match opts.preset {
+            ExportPreset::Share => {
+                args.extend([
+                    "-c:v".into(),
+                    "h264_nvenc".into(),
+                    "-preset".into(),
+                    "p6".into(),
+                    "-cq".into(),
+                    "19".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                ]);
+                if map_audio {
+                    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+                }
             }
-        }
-        ExportPreset::Showcase => {
-            args.extend([
-                "-c:v".into(), "av1_nvenc".into(),
-                "-preset".into(), "p6".into(),
-                "-cq".into(), "20".into(),
-                "-pix_fmt".into(), "p010le".into(),
-                "-movflags".into(), "+faststart".into(),
-            ]);
-            if map_audio {
-                args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "192k".into()]);
+            ExportPreset::Sharp => {
+                args.extend([
+                    "-c:v".into(),
+                    "hevc_nvenc".into(),
+                    "-preset".into(),
+                    "p6".into(),
+                    "-cq".into(),
+                    "18".into(),
+                    "-pix_fmt".into(),
+                    "p010le".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                ]);
+                if map_audio {
+                    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "256k".into()]);
+                }
             }
-        }
-        ExportPreset::Gif => {
-            args.extend(["-loop".into(), "0".into()]);
+            ExportPreset::Showcase => {
+                args.extend([
+                    "-c:v".into(),
+                    "av1_nvenc".into(),
+                    "-preset".into(),
+                    "p6".into(),
+                    "-cq".into(),
+                    "20".into(),
+                    "-pix_fmt".into(),
+                    "p010le".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                ]);
+                if map_audio {
+                    args.extend([
+                        "-c:a".into(),
+                        "libopus".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                    ]);
+                }
+            }
+            ExportPreset::Gif => {
+                args.extend(["-loop".into(), "0".into()]);
+            }
         }
     }
 
     args.push(out_path.to_string_lossy().into_owned());
-    args
+    Ok(args)
 }
 
 pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<ExportResult, String> {
@@ -591,16 +729,70 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("reaper-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     let out_path: PathBuf = dir.join(format!("{stem}.{ext}"));
+    let tmp_path: PathBuf = dir.join(format!(".{stem}-{}.{ext}", Uuid::new_v4().simple()));
+
+    // Primary path: short-lived wgpu Vulkan GPU compositor + reaper-audio DSP worker
+    if opts.preset != ExportPreset::Gif {
+        if let Some(worker) = find_gpu_render_worker() {
+            let proj_tmp =
+                std::env::temp_dir().join(format!("reaper-job-{}.json", Uuid::new_v4().simple()));
+            if let Ok(json) = serde_json::to_string(project) {
+                if fs::write(&proj_tmp, json).is_ok() {
+                    let preset_name = match opts.preset {
+                        ExportPreset::Share => "share",
+                        ExportPreset::Showcase => "showcase",
+                        ExportPreset::Sharp => "sharp",
+                        ExportPreset::Gif => "gif",
+                    };
+                    let mut cmd = Command::new(&worker);
+                    cmd.arg(&proj_tmp)
+                        .arg(&tmp_path)
+                        .arg(preset_name)
+                        .arg(opts.fps.clamp(24, 120).to_string());
+                    if let Some(mh) = opts.max_height {
+                        cmd.arg(mh.to_string());
+                    }
+                    let gpu_ok = cmd.status().is_ok_and(|s| s.success());
+                    let _ = fs::remove_file(&proj_tmp);
+                    if gpu_ok && tmp_path.exists() {
+                        fs::rename(&tmp_path, &out_path).map_err(|e| {
+                            let _ = fs::remove_file(&tmp_path);
+                            format!("failed to publish GPU export: {e}")
+                        })?;
+                        let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                        return Ok(ExportResult {
+                            output_path: out_path.to_string_lossy().into_owned(),
+                            size_bytes: size,
+                            preset: opts.preset,
+                        });
+                    }
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
+        }
+    }
 
     let assets = prepare_export_assets(project, opts)?;
     let has_audio = source_has_audio(&project.video_path);
-    let args = build_nvenc_export_args(project, opts, &out_path, &assets, has_audio);
+    let args = build_export_args_with_encoder(project, opts, &tmp_path, &assets, has_audio, false)?;
 
-    let out = Command::new("ffmpeg")
+    let mut out = Command::new("ffmpeg")
         .args(&args)
         .output()
         .map_err(|e| format!("ffmpeg failed: {e}"))?;
+
+    if !out.status.success() && opts.preset != ExportPreset::Gif {
+        let _ = fs::remove_file(&tmp_path);
+        let sw_args =
+            build_export_args_with_encoder(project, opts, &tmp_path, &assets, has_audio, true)?;
+        out = Command::new("ffmpeg")
+            .args(&sw_args)
+            .output()
+            .map_err(|e| format!("ffmpeg fallback failed: {e}"))?;
+    }
+
     if !out.status.success() {
+        let _ = fs::remove_file(&tmp_path);
         let err = String::from_utf8_lossy(&out.stderr);
         let tail = err
             .lines()
@@ -609,12 +801,29 @@ pub fn export_video(project: &VideoProject, opts: &ExportOptions) -> Result<Expo
             .unwrap_or("ffmpeg export failed");
         return Err(tail.to_string());
     }
+
+    fs::rename(&tmp_path, &out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to publish export: {e}")
+    })?;
     let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     Ok(ExportResult {
         output_path: out_path.to_string_lossy().into_owned(),
         size_bytes: size,
         preset: opts.preset,
     })
+}
+
+fn find_gpu_render_worker() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("reaper-render");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -627,19 +836,34 @@ mod tests {
     fn builds_wysiwyg_nvenc_args_with_zoom_gradient_mask_and_atempo() {
         let proj = VideoProject {
             id: "vid-1".into(),
+            revision: 1,
             title: "Demo".into(),
             created_at: "2026-12-01T00:00:00Z".into(),
             video_path: "/tmp/in.mp4".into(),
             proxy_path: None,
+            peaks_path: None,
+            poster_path: None,
             webcam_path: None,
             telemetry_path: None,
+            cursor_baked_in: false,
+            audio_tracks: vec![],
+            first_frame_mono_us: None,
             width: 1280,
             height: 720,
             fps: 60,
             duration_ms: 10_000,
             backdrop: BackdropConfig::default(),
-            frame: FrameStyle { padding: 48.0, radius: 18.0, ..FrameStyle::default() },
-            trim: VideoTrimRange { start_ms: 1000, end_ms: 7000, cuts: vec![], speed: 2.5 },
+            frame: FrameStyle {
+                padding: 48.0,
+                radius: 18.0,
+                ..FrameStyle::default()
+            },
+            trim: VideoTrimRange {
+                start_ms: 1000,
+                end_ms: 7000,
+                cuts: vec![],
+                speed: 2.5,
+            },
             zooms: vec![ZoomKeyframe {
                 id: "z1".into(),
                 start_ms: 2000,
@@ -657,6 +881,11 @@ mod tests {
             show_keystrokes: false,
             cursor_scale: 1.0,
             webcam: WebcamConfig::default(),
+            audio_mix: reaper_audio::AudioMixConfig::default(),
+            preview_audio_path: None,
+            monitor_tracks: vec![],
+            monitor_switches: vec![],
+            monitor_transition_ms: 320,
             telemetry: None,
         };
         let opts = ExportOptions {
@@ -668,8 +897,14 @@ mod tests {
         let assets = prepare_export_assets(&proj, &opts).unwrap();
         assert!(assets.backdrop_ppm.exists());
         assert!(assets.frame_mask_pgm.exists());
-        let args = build_nvenc_export_args(&proj, &opts, Path::new("/tmp/launch.mp4"), &assets, true);
-        let fc = args.iter().skip_while(|a| *a != "-filter_complex").nth(1).unwrap();
+        let args =
+            build_nvenc_export_args(&proj, &opts, Path::new("/tmp/launch.mp4"), &assets, true)
+                .unwrap();
+        let fc = args
+            .iter()
+            .skip_while(|a| *a != "-filter_complex")
+            .nth(1)
+            .unwrap();
         assert!(args.contains(&"hevc_nvenc".to_string()));
         assert!(fc.contains("alphamerge"));
         assert!(fc.contains("overlay=48:48"));
@@ -678,10 +913,76 @@ mod tests {
     }
 
     #[test]
+    fn authoritative_cuts_reject_empty_timeline_and_seek_single_survivor() {
+        let mut proj = VideoProject {
+            id: "vid-cut".into(),
+            revision: 1,
+            title: "Cut Test".into(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            video_path: "/tmp/in.mp4".into(),
+            proxy_path: None,
+            peaks_path: None,
+            poster_path: None,
+            webcam_path: None,
+            telemetry_path: None,
+            cursor_baked_in: false,
+            audio_tracks: vec![],
+            first_frame_mono_us: None,
+            width: 640,
+            height: 360,
+            fps: 30,
+            duration_ms: 3000,
+            backdrop: BackdropConfig::default(),
+            frame: FrameStyle::default(),
+            trim: VideoTrimRange {
+                start_ms: 0,
+                end_ms: 3000,
+                cuts: vec![[0, 3000]],
+                speed: 1.0,
+            },
+            zooms: vec![],
+            chapters: vec![],
+            transition: "cut".into(),
+            smooth_cursor: true,
+            click_ripples: true,
+            show_keystrokes: false,
+            cursor_scale: 1.0,
+            webcam: WebcamConfig::default(),
+            audio_mix: reaper_audio::AudioMixConfig::default(),
+            preview_audio_path: None,
+            monitor_tracks: vec![],
+            monitor_switches: vec![],
+            monitor_transition_ms: 320,
+            telemetry: None,
+        };
+        let opts = ExportOptions {
+            preset: ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            output_name: None,
+        };
+        let assets = prepare_export_assets(&proj, &opts).unwrap();
+        assert!(
+            build_nvenc_export_args(&proj, &opts, Path::new("/tmp/out.mp4"), &assets, false)
+                .is_err()
+        );
+
+        proj.trim.cuts = vec![[0, 1000]];
+        let args = build_nvenc_export_args(&proj, &opts, Path::new("/tmp/out.mp4"), &assets, false)
+            .unwrap();
+        let ss_val = args.iter().skip_while(|a| *a != "-ss").nth(1).unwrap();
+        assert_eq!(ss_val, "1.000");
+        assert_eq!(map_source_s_to_output_s(2.5, &[(1.0, 3.0)], 1.0), Some(1.5));
+    }
+
+    #[test]
     fn builds_gif_palette_and_chains_atempo_safely() {
         assert_eq!(build_atempo_chain(3.0), "atempo=2.0,atempo=1.5000");
         assert_eq!(build_atempo_chain(0.5), "atempo=0.5000");
-        assert_eq!(kept_segments(0, 10_000, &[[2000, 4000]]), vec![(0.0, 2.0), (4.0, 10.0)]);
+        assert_eq!(
+            kept_segments(0, 10_000, &[[2000, 4000]]),
+            vec![(0.0, 2.0), (4.0, 10.0)]
+        );
     }
 
     #[test]
@@ -692,33 +993,63 @@ mod tests {
         let out_mp4 = tmp.join("out.mp4");
         let gen = Command::new("ffmpeg")
             .args([
-                "-y", "-loglevel", "error",
-                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=1",
-                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
             ])
             .arg(&src_mp4)
             .status();
-        if !gen.is_ok_and(|s| s.success()) {
-            let _ = fs::remove_dir_all(&tmp);
-            return;
-        }
+        assert!(
+            gen.is_ok_and(|s| s.success()),
+            "ffmpeg is required to run end-to-end export test (never silently skip)"
+        );
         let proj = VideoProject {
             id: "vid-e2e".into(),
+            revision: 1,
             title: "E2E".into(),
             created_at: "2026-12-01T00:00:00Z".into(),
             video_path: src_mp4.to_string_lossy().into_owned(),
             proxy_path: None,
+            peaks_path: None,
+            poster_path: None,
             webcam_path: None,
             telemetry_path: None,
+            cursor_baked_in: false,
+            audio_tracks: vec![],
+            first_frame_mono_us: None,
             width: 320,
             height: 180,
             fps: 30,
             duration_ms: 1000,
             backdrop: BackdropConfig::default(),
-            frame: FrameStyle { padding: 24.0, radius: 14.0, shadow: 0.6, ..FrameStyle::default() },
-            trim: VideoTrimRange { start_ms: 0, end_ms: 900, cuts: vec![], speed: 1.5 },
+            frame: FrameStyle {
+                padding: 24.0,
+                radius: 14.0,
+                shadow: 0.6,
+                ..FrameStyle::default()
+            },
+            trim: VideoTrimRange {
+                start_ms: 0,
+                end_ms: 900,
+                cuts: vec![],
+                speed: 1.5,
+            },
             zooms: vec![ZoomKeyframe {
                 id: "z1".into(),
                 start_ms: 150,
@@ -736,6 +1067,11 @@ mod tests {
             show_keystrokes: false,
             cursor_scale: 1.0,
             webcam: WebcamConfig::default(),
+            audio_mix: reaper_audio::AudioMixConfig::default(),
+            preview_audio_path: None,
+            monitor_tracks: vec![],
+            monitor_switches: vec![],
+            monitor_transition_ms: 320,
             telemetry: None,
         };
         let opts = ExportOptions {
@@ -745,7 +1081,7 @@ mod tests {
             output_name: None,
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();
-        let args = build_nvenc_export_args(&proj, &opts, &out_mp4, &assets, true);
+        let args = build_nvenc_export_args(&proj, &opts, &out_mp4, &assets, true).unwrap();
         let run = Command::new("ffmpeg").args(&args).output().unwrap();
         assert!(
             run.status.success(),

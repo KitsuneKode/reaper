@@ -1,22 +1,21 @@
-import { useRef } from "react";
-import { motion, AnimatePresence } from "motion/react";
 import {
-  GripVertical,
-  Scan,
   AppWindow,
-  Monitor,
+  Camera,
+  Focus,
   Mic,
   MicOff,
-  Sparkles,
-  Camera,
-  Video,
-  Square,
+  Monitor,
   Pause,
   Play,
-  UserRound,
+  Scan,
+  Video,
+  VideoOff,
+  Webcam,
 } from "lucide-react";
-import type { CaptureMode, CaptureSource, RecordingStatus } from "../lib/types";
+import { AnimatePresence, m, useDragControls } from "motion/react";
+import { type RefObject, useId } from "react";
 import { formatPillTimer } from "../lib/spring";
+import type { CaptureMode, CaptureSource, RecordingStatus } from "../lib/types";
 
 interface FloatingPillProps {
   mode: CaptureMode;
@@ -25,6 +24,7 @@ interface FloatingPillProps {
   webcamEnabled: boolean;
   autoZoom: boolean;
   status: RecordingStatus;
+  busy?: boolean;
   onModeChange: (m: CaptureMode) => void;
   onSourceChange: (s: CaptureSource) => void;
   onToggleMic: () => void;
@@ -33,13 +33,27 @@ interface FloatingPillProps {
   onPrimaryAction: () => void;
   onTogglePause: () => void;
   standalone?: boolean;
+  constraintsRef?: RefObject<HTMLElement | null>;
 }
 
-const SOURCE_OPTIONS: { id: CaptureSource; label: string; Icon: typeof Scan }[] = [
+const SOURCES: { id: CaptureSource; label: string; Icon: typeof Scan }[] = [
   { id: "region", label: "Region", Icon: Scan },
   { id: "window", label: "Window", Icon: AppWindow },
   { id: "screen", label: "Screen", Icon: Monitor },
 ];
+
+const MORPH = { type: "spring", stiffness: 460, damping: 38, mass: 0.9 } as const;
+const SLIDE = { type: "spring", stiffness: 560, damping: 42 } as const;
+
+function GripGlyph() {
+  return (
+    <svg width="8" height="14" viewBox="0 0 8 14" aria-hidden="true">
+      {[2, 7, 12].map((y) =>
+        [2, 6].map((x) => <circle key={`${x}-${y}`} cx={x} cy={y} r="1.1" fill="currentColor" />),
+      )}
+    </svg>
+  );
+}
 
 export function FloatingPill({
   mode,
@@ -48,6 +62,7 @@ export function FloatingPill({
   webcamEnabled,
   autoZoom,
   status,
+  busy = false,
   onModeChange,
   onSourceChange,
   onToggleMic,
@@ -56,219 +71,186 @@ export function FloatingPill({
   onPrimaryAction,
   onTogglePause,
   standalone = false,
+  constraintsRef,
 }: FloatingPillProps) {
-  const dragRef = useRef<HTMLDivElement>(null);
+  const controls = useDragControls();
+  const uid = useId();
+  const recording = status.recording;
+
+  const primaryLabel = recording
+    ? formatPillTimer(status.elapsed_ms)
+    : mode === "video"
+      ? "Record"
+      : "Capture";
 
   return (
-    <motion.div
-      ref={dragRef}
+    <m.div
+      layout
+      initial={false}
       drag={!standalone}
+      dragListener={false}
+      dragControls={controls}
+      dragConstraints={constraintsRef}
       dragMomentum={false}
-      dragElastic={0.08}
-      initial={{ y: 20, opacity: 0, scale: 0.96 }}
-      animate={{ y: 0, opacity: 1, scale: 1 }}
-      transition={{ type: "spring", stiffness: 420, damping: 32 }}
-      className="floating-pill inline-flex items-center gap-1.5 px-2 py-1.5 select-none"
-      style={{
-        cursor: standalone ? "default" : "grab",
-      }}
+      dragElastic={0}
+      transition={MORPH}
+      className="pill"
+      style={{ borderRadius: 999 }}
+      role="toolbar"
+      aria-label="Capture"
       data-testid="floating-capture-pill"
     >
-      <div
-        className="flex h-8 w-5 items-center justify-center rounded-full opacity-55 hover:opacity-100 transition-opacity"
-        title="Drag capture pill anywhere"
-      >
-        <GripVertical className="h-3.5 w-3.5" style={{ color: "var(--text-muted)" }} />
-      </div>
+      {!standalone && (
+        <m.div
+          layout="position"
+          className="pill-grip"
+          title="Move"
+          aria-hidden="true"
+          onPointerDown={(e) => controls.start(e)}
+        >
+          <GripGlyph />
+        </m.div>
+      )}
 
-      <div
-        className="flex items-center gap-0.5 rounded-full p-0.5"
-        style={{ background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}
-      >
-        {SOURCE_OPTIONS.map(({ id, label, Icon }) => {
+      <m.div layout="position" className="pill-group" role="radiogroup" aria-label="Capture area">
+        {SOURCES.map(({ id, label, Icon }) => {
           const active = source === id;
           return (
             <button
               key={id}
               type="button"
+              role="radio"
+              aria-checked={active}
+              aria-label={label}
+              title={label}
+              disabled={recording}
+              className="pill-btn"
               onClick={() => onSourceChange(id)}
-              title={`Capture ${label}`}
-              className="relative flex h-8 w-9 items-center justify-center rounded-full transition-colors cursor-pointer"
-              style={{ color: active ? "var(--accent-fg)" : "var(--text-secondary)" }}
             >
               {active && (
-                <motion.span
-                  layoutId="reaper-pill-source"
-                  transition={{ type: "spring", stiffness: 520, damping: 34 }}
-                  className="absolute inset-0 rounded-full"
-                  style={{
-                    background: "var(--accent)",
-                    boxShadow: "0 4px 12px -2px var(--accent-ring)",
-                  }}
+                <m.span
+                  layoutId={`${uid}-src`}
+                  className="pill-active"
+                  transition={SLIDE}
+                  initial={false}
                 />
               )}
-              <motion.span
-                className="relative z-10 flex items-center justify-center"
-                whileHover={{ scale: 1.12 }}
-                whileTap={{ scale: 0.9 }}
-                transition={{ type: "spring", stiffness: 500, damping: 24 }}
-              >
-                <Icon className="h-4 w-4" strokeWidth={2} />
-              </motion.span>
+              <Icon strokeWidth={1.75} />
             </button>
           );
         })}
-      </div>
+      </m.div>
 
-      <span className="h-5 w-px mx-0.5" style={{ background: "var(--border-subtle)" }} />
+      <m.div layout="position" className="pill-group" role="radiogroup" aria-label="Capture type">
+        {(
+          [
+            ["screenshot", "Screenshot", Camera],
+            ["video", "Recording", Video],
+          ] as const
+        ).map(([id, label, Icon]) => {
+          const active = mode === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              aria-label={label}
+              title={label}
+              disabled={recording}
+              className="pill-btn mode"
+              onClick={() => onModeChange(id)}
+            >
+              {active && (
+                <m.span
+                  layoutId={`${uid}-mode`}
+                  className="pill-active neutral"
+                  transition={SLIDE}
+                  initial={false}
+                />
+              )}
+              <Icon strokeWidth={1.75} />
+            </button>
+          );
+        })}
+      </m.div>
 
-      <div
-        className="flex items-center gap-0.5 rounded-full p-0.5"
-        style={{ background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}
-      >
+      <m.span layout="position" className="pill-sep" aria-hidden="true" />
+
+      <m.div layout="position" className="flex items-center">
         <button
           type="button"
-          onClick={() => onModeChange("screenshot")}
-          title="Screenshot & Annotate"
-          className="relative flex h-8 w-8 items-center justify-center rounded-full cursor-pointer"
-          style={{ color: mode === "screenshot" ? "var(--text-primary)" : "var(--text-muted)" }}
+          className="pill-btn is-solo"
+          aria-pressed={micEnabled}
+          aria-label="Microphone"
+          title={micEnabled ? "Microphone on" : "Microphone off"}
+          onClick={onToggleMic}
         >
-          {mode === "screenshot" && (
-            <motion.span
-              layoutId="reaper-pill-mode"
-              transition={{ type: "spring", stiffness: 520, damping: 34 }}
-              className="absolute inset-0 rounded-full"
-              style={{ background: "var(--bg-card)", border: "1px solid var(--border-strong)" }}
-            />
-          )}
-          <Camera className="relative z-10 h-3.5 w-3.5" />
+          {micEnabled ? <Mic strokeWidth={1.75} /> : <MicOff strokeWidth={1.75} />}
         </button>
         <button
           type="button"
-          onClick={() => onModeChange("video")}
-          title="Launch Video Recording"
-          className="relative flex h-8 w-8 items-center justify-center rounded-full cursor-pointer"
-          style={{ color: mode === "video" ? "var(--text-primary)" : "var(--text-muted)" }}
+          className="pill-btn is-solo"
+          aria-pressed={webcamEnabled}
+          aria-label="Camera"
+          title={webcamEnabled ? "Camera on" : "Camera off"}
+          onClick={onToggleWebcam}
         >
-          {mode === "video" && (
-            <motion.span
-              layoutId="reaper-pill-mode"
-              transition={{ type: "spring", stiffness: 520, damping: 34 }}
-              className="absolute inset-0 rounded-full"
-              style={{ background: "var(--bg-card)", border: "1px solid var(--border-strong)" }}
-            />
-          )}
-          <Video className="relative z-10 h-3.5 w-3.5" />
+          {webcamEnabled ? <Webcam strokeWidth={1.75} /> : <VideoOff strokeWidth={1.75} />}
         </button>
-      </div>
-
-      <button
-        type="button"
-        onClick={onToggleMic}
-        title={micEnabled ? "Microphone On" : "Microphone Muted"}
-        className="flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer"
-        style={{
-          background: micEnabled ? "var(--accent-soft)" : "transparent",
-          color: micEnabled ? "var(--accent)" : "var(--text-muted)",
-        }}
-      >
-        <motion.span
-          key={micEnabled ? "mic-on" : "mic-off"}
-          initial={{ scale: 0.7, rotate: -10 }}
-          animate={{ scale: 1, rotate: 0 }}
-          transition={{ type: "spring", stiffness: 500, damping: 24 }}
+        <button
+          type="button"
+          className="pill-btn is-solo"
+          aria-pressed={autoZoom}
+          aria-label="Auto zoom"
+          title={autoZoom ? "Auto zoom on" : "Auto zoom off"}
+          onClick={onToggleAutoZoom}
         >
-          {micEnabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
-        </motion.span>
-      </button>
+          <Focus strokeWidth={1.75} />
+        </button>
+      </m.div>
 
-      <button
-        type="button"
-        onClick={onToggleWebcam}
-        title={webcamEnabled ? "Webcam Face Bubble On" : "Webcam Face Bubble Off"}
-        className="flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer"
-        style={{
-          background: webcamEnabled ? "var(--accent-soft)" : "transparent",
-          color: webcamEnabled ? "var(--accent)" : "var(--text-muted)",
-        }}
-      >
-        <UserRound className="h-4 w-4" />
-      </button>
-
-      <button
-        type="button"
-        onClick={onToggleAutoZoom}
-        title={autoZoom ? "Auto-Zoom & Smooth Cursor On" : "Auto-Zoom Off"}
-        className="flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer"
-        style={{
-          background: autoZoom ? "var(--accent-soft)" : "transparent",
-          color: autoZoom ? "var(--accent)" : "var(--text-muted)",
-        }}
-      >
-        <motion.span
-          animate={{ rotate: autoZoom ? [0, 12, -8, 0] : 0, scale: autoZoom ? 1 : 0.92 }}
-          transition={{ duration: 0.35 }}
-        >
-          <Sparkles className="h-4 w-4" />
-        </motion.span>
-      </button>
-
-      <span className="h-5 w-px mx-0.5" style={{ background: "var(--border-subtle)" }} />
-
-      <AnimatePresence mode="popLayout">
-        {status.recording && (
-          <motion.button
-            key="pause-btn"
+      <AnimatePresence initial={false} mode="popLayout">
+        {recording && (
+          <m.button
+            key="pause"
+            layout="position"
             type="button"
-            initial={{ scale: 0.7, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            exit={{ scale: 0.7, opacity: 0 }}
+            className="pill-btn is-solo"
+            aria-label={status.paused ? "Resume" : "Pause"}
+            title={status.paused ? "Resume" : "Pause"}
             onClick={onTogglePause}
-            title={status.paused ? "Resume recording" : "Pause recording"}
-            className="flex h-8 w-8 items-center justify-center rounded-full cursor-pointer"
-            style={{ background: "var(--bg-well)", color: "var(--text-primary)" }}
+            initial={{ opacity: 0, scale: 0.6 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.6 }}
+            transition={MORPH}
+            style={{ color: "var(--pill-ink-1)" }}
           >
-            {status.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-          </motion.button>
+            {status.paused ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
+          </m.button>
         )}
       </AnimatePresence>
 
-      <motion.button
+      <m.button
+        layout="position"
         type="button"
-        whileHover={{ scale: 1.03 }}
-        whileTap={{ scale: 0.96 }}
+        disabled={busy}
+        aria-label={recording ? `Stop recording, ${primaryLabel}` : primaryLabel}
+        className={`pill-primary ${recording ? "is-recording" : ""}`}
+        style={{ minWidth: 82 }}
         onClick={onPrimaryAction}
-        className="flex h-8 items-center gap-2 rounded-full px-3.5 text-xs font-semibold tracking-tight cursor-pointer tabular-nums"
-        style={{
-          background: status.recording
-            ? "#ef4444"
-            : mode === "video"
-              ? "var(--text-primary)"
-              : "var(--accent)",
-          color: status.recording
-            ? "#ffffff"
-            : mode === "video"
-              ? "var(--bg-card)"
-              : "var(--accent-fg)",
-        }}
       >
-        {status.recording ? (
-          <>
-            <Square className="h-2.5 w-2.5 fill-current" />
-            <span>{formatPillTimer(status.elapsed_ms)}</span>
-          </>
+        {recording ? (
+          <span className="stop-glyph" aria-hidden="true" />
         ) : mode === "video" ? (
-          <>
-            <span className="h-2 w-2 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" />
-            <span>Record</span>
-          </>
+          <span className="rec-dot" aria-hidden="true" />
         ) : (
-          <>
-            <Camera className="h-3.5 w-3.5" />
-            <span>Snap</span>
-          </>
+          <Camera className="jiggle-icon h-[14px] w-[14px]" strokeWidth={2} aria-hidden="true" />
         )}
-      </motion.button>
-    </motion.div>
+        <span className="tnum" style={{ minWidth: 44, textAlign: "center" }}>
+          {primaryLabel}
+        </span>
+      </m.button>
+    </m.div>
   );
 }

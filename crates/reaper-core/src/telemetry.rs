@@ -1,17 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EasingStyle {
     Quick,
+    #[default]
     Smooth,
     Mellow,
-}
-
-impl Default for EasingStyle {
-    fn default() -> Self {
-        Self::Smooth
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -23,6 +18,8 @@ pub struct CursorSample {
     pub clicked: bool,
     #[serde(default)]
     pub button: Option<String>,
+    #[serde(default)]
+    pub monitor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -82,6 +79,7 @@ pub fn smooth_cursor_samples(samples: &[CursorSample], stiffness: f64) -> Vec<Cu
             y,
             clicked: samples[i].clicked,
             button: samples[i].button.clone(),
+            monitor: samples[i].monitor.clone(),
         });
     }
     out
@@ -92,40 +90,82 @@ pub fn generate_auto_zooms(
     duration_ms: u64,
     default_scale: f64,
 ) -> Vec<ZoomKeyframe> {
-    let clicks: Vec<&CursorSample> = samples.iter().filter(|s| s.clicked).collect();
+    let clicks: Vec<&CursorSample> = samples
+        .iter()
+        .filter(|s| s.clicked && duration_ms.saturating_sub(s.t_ms) >= 1000)
+        .collect();
     if clicks.is_empty() {
         return Vec::new();
     }
-    let scale = default_scale.clamp(1.2, 2.5);
-    let mut blocks: Vec<ZoomKeyframe> = Vec::new();
-    let merge_gap_ms = 2400u64;
-    let pre_ms = 260u64;
-    let post_ms = 1400u64;
+    let scale = default_scale.clamp(1.2, 4.0);
+    let max_end = duration_ms.saturating_sub(800).max(1000);
+    let merge_gap_ms = 2500u64;
+    let pre_ms = 300u64;
+    let post_ms = 2500u64;
+    let min_range_ms = 1000u64;
+    let max_bbox_w = 0.50 / scale;
+    let max_bbox_h = 0.70 / scale;
 
-    for (idx, click) in clicks.iter().enumerate() {
+    struct Cluster {
+        start_ms: u64,
+        end_ms: u64,
+        min_x: f64,
+        max_x: f64,
+        min_y: f64,
+        max_y: f64,
+    }
+
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for click in clicks {
         let start = click.t_ms.saturating_sub(pre_ms);
-        let end = (click.t_ms + post_ms).min(duration_ms.max(click.t_ms + 600));
-        if let Some(last) = blocks.last_mut() {
-            let dist = ((last.target_x - click.x).powi(2) + (last.target_y - click.y).powi(2)).sqrt();
-            if start <= last.end_ms + merge_gap_ms && dist < 0.25 {
+        let end = (click.t_ms + post_ms)
+            .min(max_end)
+            .max((start + min_range_ms).min(duration_ms));
+        if end <= start {
+            continue;
+        }
+        let cx = click.x.clamp(0.05, 0.95);
+        let cy = click.y.clamp(0.05, 0.95);
+        if let Some(last) = clusters.last_mut() {
+            let next_min_x = last.min_x.min(cx);
+            let next_max_x = last.max_x.max(cx);
+            let next_min_y = last.min_y.min(cy);
+            let next_max_y = last.max_y.max(cy);
+            let fits_bbox =
+                (next_max_x - next_min_x) <= max_bbox_w && (next_max_y - next_min_y) <= max_bbox_h;
+            if start <= last.end_ms + merge_gap_ms && fits_bbox {
                 last.end_ms = last.end_ms.max(end);
-                last.target_x = (last.target_x + click.x) * 0.5;
-                last.target_y = (last.target_y + click.y) * 0.5;
+                last.min_x = next_min_x;
+                last.max_x = next_max_x;
+                last.min_y = next_min_y;
+                last.max_y = next_max_y;
                 continue;
             }
         }
-        blocks.push(ZoomKeyframe {
-            id: format!("auto-zoom-{}", idx + 1),
+        clusters.push(Cluster {
             start_ms: start,
             end_ms: end,
-            target_x: click.x.clamp(0.08, 0.92),
-            target_y: click.y.clamp(0.08, 0.92),
+            min_x: cx,
+            max_x: cx,
+            min_y: cy,
+            max_y: cy,
+        });
+    }
+
+    clusters
+        .into_iter()
+        .enumerate()
+        .map(|(idx, c)| ZoomKeyframe {
+            id: format!("auto-zoom-{}", idx + 1),
+            start_ms: c.start_ms,
+            end_ms: c.end_ms,
+            target_x: ((c.min_x + c.max_x) * 0.5).clamp(0.08, 0.92),
+            target_y: ((c.min_y + c.max_y) * 0.5).clamp(0.08, 0.92),
             scale,
             easing: EasingStyle::Smooth,
             auto: true,
-        });
-    }
-    blocks
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -135,9 +175,30 @@ mod tests {
     #[test]
     fn spring_smoothing_damps_cursor_jitter() {
         let raw = vec![
-            CursorSample { t_ms: 0, x: 0.2, y: 0.2, clicked: false, button: None },
-            CursorSample { t_ms: 16, x: 0.8, y: 0.8, clicked: false, button: None },
-            CursorSample { t_ms: 32, x: 0.2, y: 0.2, clicked: false, button: None },
+            CursorSample {
+                t_ms: 0,
+                x: 0.2,
+                y: 0.2,
+                clicked: false,
+                button: None,
+                monitor: None,
+            },
+            CursorSample {
+                t_ms: 16,
+                x: 0.8,
+                y: 0.8,
+                clicked: false,
+                button: None,
+                monitor: None,
+            },
+            CursorSample {
+                t_ms: 32,
+                x: 0.2,
+                y: 0.2,
+                clicked: false,
+                button: None,
+                monitor: None,
+            },
         ];
         let smoothed = smooth_cursor_samples(&raw, 14.0);
         assert_eq!(smoothed.len(), 3);
@@ -148,14 +209,45 @@ mod tests {
     #[test]
     fn auto_zoom_clusters_nearby_clicks_and_splits_distant_ones() {
         let samples = vec![
-            CursorSample { t_ms: 1000, x: 0.30, y: 0.40, clicked: true, button: Some("left".into()) },
-            CursorSample { t_ms: 1900, x: 0.34, y: 0.42, clicked: true, button: Some("left".into()) },
-            CursorSample { t_ms: 6500, x: 0.80, y: 0.70, clicked: true, button: Some("left".into()) },
+            CursorSample {
+                t_ms: 1000,
+                x: 0.30,
+                y: 0.40,
+                clicked: true,
+                button: Some("left".into()),
+                monitor: None,
+            },
+            CursorSample {
+                t_ms: 1900,
+                x: 0.34,
+                y: 0.42,
+                clicked: true,
+                button: Some("left".into()),
+                monitor: None,
+            },
+            CursorSample {
+                t_ms: 6500,
+                x: 0.80,
+                y: 0.70,
+                clicked: true,
+                button: Some("left".into()),
+                monitor: None,
+            },
+            CursorSample {
+                t_ms: 9500,
+                x: 0.50,
+                y: 0.50,
+                clicked: true,
+                button: Some("left".into()),
+                monitor: None,
+            },
         ];
-        let zooms = generate_auto_zooms(&samples, 10_000, 1.75);
+        let zooms = generate_auto_zooms(&samples, 10_000, 2.0);
         assert_eq!(zooms.len(), 2);
-        assert_eq!(zooms[0].start_ms, 740);
-        assert_eq!(zooms[0].end_ms, 3300);
-        assert_eq!(zooms[1].start_ms, 6240);
+        assert_eq!(zooms[0].start_ms, 700);
+        assert_eq!(zooms[0].end_ms, 4400);
+        assert!((zooms[0].target_x - 0.32).abs() < 1e-6);
+        assert_eq!(zooms[1].start_ms, 6200);
+        assert_eq!(zooms[1].end_ms, 9000);
     }
 }

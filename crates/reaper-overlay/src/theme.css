@@ -1,0 +1,1231 @@
+/* Loaded at STYLE_PROVIDER_PRIORITY_USER + 10 so no GTK or Wallbash rule reaches a Reaper surface.
+   Dark is the default; .theme-light rules follow each block and win on equal specificity. */
+
+window.reaper-window,
+window.reaper-window.background,
+window.reaper-window:backdrop {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  outline: none;
+  margin: 0;
+  padding: 0;
+  color: rgba(255, 255, 255, 0.92);
+  font-family: "Inter 18pt", "Inter", "SF Pro Text", "Geist", system-ui, sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+window.reaper-window.theme-light,
+window.reaper-window.theme-light.background {
+  color: rgba(10, 12, 16, 0.88);
+}
+
+.reaper-window button,
+.reaper-window button:focus,
+.reaper-window button:focus-visible,
+.reaper-window button:hover,
+.reaper-window button:active,
+.reaper-window button:checked,
+.reaper-window button:checked:hover,
+.reaper-window button:disabled,
+.reaper-window button:backdrop,
+.reaper-window button:drop(active) {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+  filter: none;
+  opacity: 1;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  min-width: 0;
+  font-weight: 400;
+  color: inherit;
+  transition: none;
+}
+
+.pill-stage,
+.pill-capsule,
+.pill-body {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  margin: 0;
+}
+
+.pill-stage,
+.pill-capsule {
+  padding: 0;
+}
+
+.pill-capsule {
+  min-height: 44px;
+}
+
+/* 5px inset everywhere: the 10px source square sits concentric in the 15px capsule corner,
+   the 34px Record capsule concentric in the 22px semicircle end */
+.pill-body {
+  padding: 5px;
+}
+
+.pill-ear {
+  min-height: 44px;
+  color: rgba(255, 255, 255, 0.56);
+  transition: color 140ms ease-out;
+}
+
+.pill-ear:hover {
+  color: rgba(255, 255, 255, 0.90);
+}
+
+.theme-light .pill-ear {
+  color: rgba(10, 12, 16, 0.50);
+}
+
+.theme-light .pill-ear:hover {
+  color: rgba(10, 12, 16, 0.85);
+}
+
+/* Hover-only micro dismiss × tucked on the top-left of the grip ear */
+.pill-ear-wrap {
+  min-height: 44px;
+}
+
+.reaper-window button.pill-ear-close {
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 999px;
+  background-color: rgba(28, 28, 34, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.92);
+  opacity: 0;
+  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+}
+
+.pill-ear-wrap:hover button.pill-ear-close,
+.reaper-window button.pill-ear-close:focus-visible {
+  opacity: 1;
+}
+
+.reaper-window button.pill-ear-close:hover {
+  background-color: #ff453a;
+  border-color: rgba(255, 255, 255, 0.30);
+  color: #ffffff;
+}
+
+.theme-light button.pill-ear-close {
+  background-color: rgba(250, 251, 253, 0.96);
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  color: rgba(10, 12, 16, 0.86);
+}
+
+.theme-light button.pill-ear-close:hover {
+  background-color: #ff3b30;
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.pill-divider {
+  color: rgba(160, 166, 176, 0.35);
+  margin: 0 6px;
+}
+
+.theme-light .pill-divider {
+  color: rgba(128, 134, 144, 0.35);
+}
+
+.reaper-window button.pill-btn {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 10px;
+  color: rgba(255, 255, 255, 0.92);
+  transition: background-color 140ms ease-out, color 160ms ease-out;
+}
+
+.reaper-window button.pill-btn:hover {
+  background-color: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+
+.reaper-window button.pill-btn:active {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.reaper-window button.pill-btn:focus-visible {
+  box-shadow: inset 0 0 0 2px rgba(10, 132, 255, 0.70);
+}
+
+.reaper-window button.pill-btn.is-muted {
+  color: rgba(255, 255, 255, 0.48);
+}
+
+.reaper-window button.pill-btn.is-on {
+  color: #409cff;
+}
+
+.reaper-window button.pill-btn.pill-source.is-active,
+.reaper-window button.pill-btn.pill-source.is-active:hover,
+.reaper-window button.pill-btn.pill-source.is-active:active {
+  background-color: transparent;
+  color: #ffffff;
+}
+
+.reaper-window button.pill-btn:disabled {
+  color: rgba(255, 255, 255, 0.32);
+}
+
+.theme-light button.pill-btn {
+  color: rgba(10, 12, 16, 0.88);
+}
+
+.theme-light button.pill-btn:hover {
+  background-color: rgba(0, 0, 0, 0.055);
+  color: #050505;
+}
+
+.theme-light button.pill-btn:active {
+  background-color: rgba(0, 0, 0, 0.09);
+}
+
+.theme-light button.pill-btn:focus-visible {
+  box-shadow: inset 0 0 0 2px rgba(0, 122, 255, 0.55);
+}
+
+.theme-light button.pill-btn.is-muted {
+  color: rgba(10, 12, 16, 0.48);
+}
+
+.theme-light button.pill-btn.is-on {
+  color: #007aff;
+}
+
+.theme-light button.pill-btn.pill-source.is-active,
+.theme-light button.pill-btn.pill-source.is-active:hover,
+.theme-light button.pill-btn.pill-source.is-active:active {
+  background-color: transparent;
+  color: #ffffff;
+}
+
+.theme-light button.pill-btn:disabled {
+  color: rgba(10, 12, 16, 0.30);
+}
+
+/* Collapse / expand chevron: quiet until hovered */
+.reaper-window button.pill-btn.pill-fold {
+  min-width: 24px;
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.reaper-window button.pill-btn.pill-fold:hover {
+  color: #ffffff;
+}
+
+.theme-light button.pill-btn.pill-fold {
+  color: rgba(10, 12, 16, 0.44);
+}
+
+.theme-light button.pill-btn.pill-fold:hover {
+  color: #050505;
+}
+
+/* ( ● Record ) — the capsule itself is painted in Cairo */
+.reaper-window button.pill-cta {
+  min-height: 34px;
+  border-radius: 17px;
+  color: rgba(255, 255, 255, 0.96);
+}
+
+.reaper-window button.pill-cta:focus-visible {
+  box-shadow: inset 0 0 0 2px rgba(10, 132, 255, 0.70);
+}
+
+.reaper-window button.pill-cta:disabled {
+  opacity: 0.62;
+}
+
+.theme-light button.pill-cta {
+  color: #050505;
+}
+
+.theme-light button.pill-cta:focus-visible {
+  box-shadow: inset 0 0 0 2px rgba(0, 122, 255, 0.55);
+}
+
+.pill-cta-row {
+  padding: 0 15px 0 13px;
+}
+
+.pill-cta-label {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.pill-rec-dot,
+.pill-live-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 4px;
+  background-color: #ff3b30;
+}
+
+.pill-live-dot.is-paused {
+  background-color: #ff9f0a;
+}
+
+.pill-stop-icon {
+  color: #ff3b30;
+}
+
+.pill-live {
+  padding: 0 6px 0 10px;
+}
+
+.pill-timer {
+  font-family: "JetBrains Mono", "SF Mono", "Geist Mono", monospace;
+  font-size: 13px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  color: inherit;
+}
+
+/* Upward Liquid Glass sheets (Hyprland blur_popups) */
+popover.pill-popover,
+popover.pill-popover.background {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+popover.pill-popover > arrow {
+  background: none;
+  border: none;
+  min-height: 0;
+  min-width: 0;
+}
+
+popover.pill-popover > contents {
+  background-color: rgba(22, 22, 26, 0.82);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.0) 38%, rgba(0, 0, 0, 0.10) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 6px;
+  margin: 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  color: rgba(255, 255, 255, 0.94);
+  min-width: 232px;
+}
+
+.theme-light popover.pill-popover > contents {
+  background-color: rgba(250, 251, 253, 0.90);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.70) 0%, rgba(255, 255, 255, 0.0) 40%);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  color: rgba(10, 12, 16, 0.90);
+}
+
+.pop-heading {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.50);
+  padding: 5px 8px 3px 8px;
+}
+
+.theme-light .pop-heading {
+  color: rgba(10, 12, 16, 0.48);
+}
+
+.pop-sep {
+  min-height: 1px;
+  background-color: rgba(255, 255, 255, 0.09);
+  margin: 5px 4px;
+}
+
+.theme-light .pop-sep {
+  background-color: rgba(0, 0, 0, 0.07);
+}
+
+.reaper-window button.pop-item {
+  border-radius: 9px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.90);
+  transition: background-color 120ms ease-out;
+}
+
+.reaper-window button.pop-item:hover,
+.reaper-window button.pop-item:focus-visible {
+  background-color: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+
+.reaper-window button.pop-item.is-selected {
+  background-color: rgba(10, 132, 255, 0.22);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.theme-light button.pop-item {
+  color: rgba(10, 12, 16, 0.88);
+}
+
+.theme-light button.pop-item:hover,
+.theme-light button.pop-item:focus-visible {
+  background-color: rgba(0, 0, 0, 0.05);
+  color: #050505;
+}
+
+.theme-light button.pop-item.is-selected {
+  background-color: rgba(0, 122, 255, 0.12);
+  color: #050505;
+}
+
+.pop-item-sub {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.50);
+}
+
+.theme-light .pop-item-sub {
+  color: rgba(10, 12, 16, 0.50);
+}
+
+.pop-check {
+  color: #409cff;
+  font-weight: 700;
+}
+
+.theme-light .pop-check {
+  color: #007aff;
+}
+
+.pop-row {
+  padding: 4px 8px;
+}
+
+.reaper-window switch {
+  background-color: rgba(255, 255, 255, 0.16);
+  background-image: none;
+  border: none;
+  border-radius: 999px;
+  box-shadow: none;
+  outline: none;
+  min-width: 36px;
+  min-height: 20px;
+  padding: 2px;
+  margin: 0;
+  transition: background-color 160ms ease-out;
+}
+
+.reaper-window switch:checked {
+  background-color: #0a84ff;
+}
+
+.reaper-window switch > slider {
+  background-color: #ffffff;
+  background-image: none;
+  border: none;
+  border-radius: 999px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+}
+
+.reaper-window switch > image {
+  color: transparent;
+}
+
+.theme-light switch {
+  background-color: rgba(0, 0, 0, 0.12);
+}
+
+.theme-light switch:checked {
+  background-color: #007aff;
+}
+
+/* Tooltips: the node is cleared so only the rounded .reaper-tip paints */
+tooltip,
+tooltip.background {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-radius: 10px;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+
+.reaper-tip {
+  background-color: rgba(18, 18, 22, 0.95);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.0) 50%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  padding: 7px 11px;
+  font-family: "SF Pro Text", "Inter 18pt", "Inter", system-ui, sans-serif;
+  letter-spacing: -0.01em;
+}
+
+.reaper-tip.theme-light {
+  background-color: rgba(252, 252, 254, 0.98);
+  background-image: none;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  box-shadow: inset 0 1px 0 #ffffff;
+}
+
+.reaper-tip-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.96);
+}
+
+.reaper-tip-desc {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.reaper-tip.theme-light .reaper-tip-title {
+  color: #050505;
+}
+
+.reaper-tip.theme-light .reaper-tip-desc {
+  color: rgba(10, 12, 16, 0.68);
+}
+
+/* Corner preview card, chips and floating pins: glass painted in Cairo, zero outer shadow */
+.shot-toast-card {
+  padding: 10px;
+  min-width: 276px;
+}
+
+.shot-pin-body {
+  padding: 8px;
+}
+
+.shot-chip {
+  padding: 8px 15px 8px 12px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.shot-toast-thumb,
+.pin-thumb {
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background-color: rgba(0, 0, 0, 0.35);
+  color: rgba(255, 255, 255, 0.40);
+}
+
+.theme-light .shot-toast-thumb,
+.theme-light .pin-thumb {
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background-color: rgba(220, 225, 232, 0.70);
+  color: rgba(10, 12, 16, 0.35);
+}
+
+.shot-toast-meta {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.theme-light .shot-toast-meta {
+  color: rgba(10, 12, 16, 0.62);
+}
+
+.reaper-window button.shot-action {
+  background-color: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 9px;
+  padding: 5px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  transition: background-color 120ms ease-out;
+}
+
+.reaper-window button.shot-action:hover {
+  background-color: rgba(255, 255, 255, 0.17);
+  color: #ffffff;
+}
+
+.theme-light button.shot-action {
+  background-color: rgba(255, 255, 255, 0.70);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  color: rgba(10, 12, 16, 0.88);
+  box-shadow: inset 0 1px 0 #ffffff;
+}
+
+.theme-light button.shot-action:hover {
+  background-color: #ffffff;
+  color: #050505;
+}
+
+.reaper-window button.pill-close {
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 8px;
+  color: rgba(255, 255, 255, 0.56);
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.reaper-window button.pill-close:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.theme-light button.pill-close {
+  color: rgba(10, 12, 16, 0.50);
+}
+
+.theme-light button.pill-close:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+  color: #050505;
+}
+
+/* Recent Captures tray */
+.tray-body {
+  padding: 12px 14px 14px 14px;
+}
+
+.tray-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tray-subtitle {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.theme-light .tray-subtitle {
+  color: rgba(10, 12, 16, 0.52);
+}
+
+.tray-selection {
+  padding: 2px 0 0 0;
+}
+
+.tray-empty {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.50);
+}
+
+.theme-light .tray-empty {
+  color: rgba(10, 12, 16, 0.48);
+}
+
+.reaper-window button.tray-chip {
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  background-color: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  color: rgba(255, 255, 255, 0.90);
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.reaper-window button.tray-chip:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.reaper-window button.tray-chip.is-on,
+.reaper-window button.tray-chip.is-accent {
+  background-color: #0a84ff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+.theme-light button.tray-chip {
+  background-color: rgba(0, 0, 0, 0.05);
+  box-shadow: none;
+  color: rgba(10, 12, 16, 0.86);
+}
+
+.theme-light button.tray-chip:hover {
+  background-color: rgba(0, 0, 0, 0.09);
+  color: #050505;
+}
+
+.theme-light button.tray-chip.is-on,
+.theme-light button.tray-chip.is-accent {
+  background-color: #007aff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30);
+  color: #ffffff;
+}
+
+.reaper-window button.tray-close {
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.reaper-window button.tray-close:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.theme-light button.tray-close {
+  color: rgba(10, 12, 16, 0.50);
+}
+
+.theme-light button.tray-close:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+  color: #050505;
+}
+
+.tray-scroller,
+.tray-scroller > viewport {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+.tray-scroller > undershoot.left,
+.tray-scroller > undershoot.right,
+.tray-scroller > overshoot.left,
+.tray-scroller > overshoot.right {
+  background: none;
+  box-shadow: none;
+}
+
+.tray-scroller scrollbar {
+  background: none;
+  border: none;
+  margin-top: 4px;
+}
+
+.tray-scroller scrollbar slider {
+  min-height: 3px;
+  min-width: 24px;
+  border-radius: 999px;
+  border: none;
+  background-color: rgba(255, 255, 255, 0.26);
+}
+
+.theme-light .tray-scroller scrollbar slider {
+  background-color: rgba(0, 0, 0, 0.20);
+}
+
+.pin-card {
+  border-radius: 10px;
+  outline: none;
+}
+
+.pin-card:focus-visible .pin-thumb {
+  border-color: #0a84ff;
+}
+
+.theme-light .pin-card:focus-visible .pin-thumb {
+  border-color: #007aff;
+}
+
+.pin-badge,
+.pin-stamp {
+  margin: 5px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #ffffff;
+  background-color: rgba(0, 0, 0, 0.52);
+}
+
+.pin-stamp {
+  font-weight: 600;
+  letter-spacing: 0;
+  font-feature-settings: "tnum";
+}
+
+.reaper-window button.pin-annotate {
+  margin: 4px;
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 7px;
+  background-color: rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+  opacity: 0;
+  transition: opacity 140ms ease-out, background-color 120ms ease-out;
+}
+
+.reaper-window .pin-card:hover button.pin-annotate,
+.reaper-window .pin-card:focus-within button.pin-annotate {
+  opacity: 1;
+}
+
+.reaper-window button.pin-annotate:hover {
+  background-color: #0a84ff;
+}
+
+.pin-flash {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #ffffff;
+  background-color: rgba(10, 132, 255, 0.94);
+  transition: opacity 180ms ease-out;
+}
+
+.theme-light .pin-flash {
+  background-color: rgba(0, 122, 255, 0.94);
+}
+
+.pin-ring {
+  border: 2px solid #0a84ff;
+  border-radius: 10px;
+}
+
+.theme-light .pin-ring {
+  border-color: #007aff;
+}
+
+.pin-count {
+  margin: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+  background-color: #0a84ff;
+}
+
+.pin-drag .pin-thumb {
+  border: 1px solid rgba(255, 255, 255, 0.30);
+}
+
+/* Quick-Annotate: one glass frame, a preview well painted in Cairo, a bottom toolbar */
+.qa-body {
+  padding: 12px;
+}
+
+.qa-canvas {
+  border-radius: 12px;
+}
+
+.qa-toolbar {
+  padding: 2px 2px 0 2px;
+}
+
+.reaper-window button.pill-btn.qa-tool.is-active,
+.reaper-window button.pill-btn.qa-tool.is-active:hover {
+  background-color: #0a84ff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+.theme-light button.pill-btn.qa-tool.is-active,
+.theme-light button.pill-btn.qa-tool.is-active:hover {
+  background-color: #007aff;
+  color: #ffffff;
+}
+
+.reaper-window button.qa-swatch {
+  min-width: 24px;
+  min-height: 34px;
+  border-radius: 999px;
+}
+
+.reaper-window button.qa-swatch:focus-visible {
+  box-shadow: inset 0 0 0 2px rgba(10, 132, 255, 0.70);
+}
+
+.reaper-window button.pill-btn.qa-size {
+  font-family: "JetBrains Mono", "SF Mono", "Geist Mono", monospace;
+  font-size: 12px;
+  font-weight: 700;
+  min-width: 30px;
+}
+
+.qa-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.62);
+  margin: 0 8px;
+}
+
+.theme-light .qa-status {
+  color: rgba(10, 12, 16, 0.56);
+}
+
+.qa-dims {
+  font-family: "JetBrains Mono", "SF Mono", "Geist Mono", monospace;
+  font-size: 11px;
+  font-weight: 500;
+  font-feature-settings: "tnum";
+  color: rgba(255, 255, 255, 0.48);
+}
+
+.theme-light .qa-dims {
+  color: rgba(10, 12, 16, 0.44);
+}
+
+.reaper-window button.qa-copy {
+  min-height: 34px;
+  border-radius: 999px;
+  padding: 0 16px 0 13px;
+  font-size: 13px;
+  font-weight: 600;
+  background-color: #007aff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30);
+  color: #ffffff;
+  transition: background-color 120ms ease-out;
+}
+
+.reaper-window button.qa-copy:hover {
+  background-color: #1a88ff;
+}
+
+.reaper-window button.qa-copy:active {
+  background-color: #006ee6;
+}
+
+.reaper-window button.qa-copy:focus-visible {
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.75);
+}
+
+.reaper-window button.qa-save {
+  min-height: 34px;
+  border-radius: 999px;
+  padding: 0 14px 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  background-color: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.94);
+  transition: background-color 120ms ease-out;
+}
+
+.reaper-window button.qa-save:hover {
+  background-color: rgba(255, 255, 255, 0.18);
+}
+
+.reaper-window button.qa-save:focus-visible {
+  box-shadow: inset 0 0 0 2px rgba(10, 132, 255, 0.70);
+}
+
+.theme-light button.qa-save {
+  background-color: rgba(0, 0, 0, 0.06);
+  box-shadow: none;
+  color: rgba(10, 12, 16, 0.92);
+}
+
+.theme-light button.qa-save:hover {
+  background-color: rgba(0, 0, 0, 0.10);
+}
+
+.reaper-window button.tray-chip.qa-chip {
+  min-height: 26px;
+  padding: 0 11px;
+}
+
+.qa-text-pop entry {
+  min-width: 240px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background-color: rgba(255, 255, 255, 0.08);
+  background-image: none;
+  box-shadow: none;
+  outline: none;
+  color: #ffffff;
+  caret-color: #0a84ff;
+  font-size: 13px;
+}
+
+.qa-text-pop entry:focus-within {
+  border-color: rgba(10, 132, 255, 0.80);
+}
+
+.theme-light .qa-text-pop entry {
+  border: 1px solid rgba(0, 0, 0, 0.10);
+  background-color: rgba(255, 255, 255, 0.80);
+  color: #050505;
+  caret-color: #007aff;
+}
+
+/* Freeze-shot live selection size badge */
+.shot-selection-badge {
+  background-color: rgba(16, 16, 20, 0.90);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 9px;
+  padding: 4px 10px;
+  font-family: "SF Mono", "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  color: rgba(255, 255, 255, 0.96);
+}
+
+/* Quick-Annotate floating window chrome: top bar, cancel, zoom, expand, 4 fonts */
+.qa-topbar {
+  min-height: 34px;
+  padding: 0 2px 4px 2px;
+}
+
+.qa-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+  letter-spacing: -0.01em;
+}
+
+.theme-light .qa-title {
+  color: rgba(10, 12, 16, 0.92);
+}
+
+.reaper-window button.qa-cancel,
+.reaper-window button.qa-expand {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.90);
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.reaper-window button.qa-cancel:hover {
+  background-color: rgba(255, 69, 58, 0.88);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.reaper-window button.qa-expand:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.theme-light button.qa-cancel,
+.theme-light button.qa-expand {
+  background-color: rgba(0, 0, 0, 0.05);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  color: rgba(10, 12, 16, 0.84);
+}
+
+.theme-light button.qa-cancel:hover {
+  background-color: #ff3b30;
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.theme-light button.qa-expand:hover {
+  background-color: rgba(0, 0, 0, 0.10);
+  color: #050505;
+}
+
+.qa-zoom {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  padding: 2px 4px;
+}
+
+.theme-light .qa-zoom {
+  background-color: rgba(0, 0, 0, 0.04);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.reaper-window button.qa-zoom-btn {
+  min-width: 24px;
+  min-height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.reaper-window button.qa-zoom-btn:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.theme-light button.qa-zoom-btn {
+  color: rgba(10, 12, 16, 0.80);
+}
+
+.theme-light button.qa-zoom-btn:hover {
+  background-color: rgba(0, 0, 0, 0.07);
+  color: #050505;
+}
+
+.qa-zoom-label {
+  font-family: "SF Mono", "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  color: rgba(255, 255, 255, 0.86);
+  padding: 0 6px;
+}
+
+.theme-light .qa-zoom-label {
+  color: rgba(10, 12, 16, 0.80);
+}
+
+.qa-fonts {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  padding: 2px;
+}
+
+.theme-light .qa-fonts {
+  background-color: rgba(0, 0, 0, 0.04);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.reaper-window button.qa-font {
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.reaper-window button.qa-font:hover {
+  color: #ffffff;
+  background-color: rgba(255, 255, 255, 0.10);
+}
+
+.reaper-window button.qa-font.is-active {
+  background-color: #0a84ff;
+  color: #ffffff;
+}
+
+.theme-light button.qa-font {
+  color: rgba(10, 12, 16, 0.72);
+}
+
+.theme-light button.qa-font.is-active {
+  background-color: #007aff;
+  color: #ffffff;
+}
+
+.qa-font-display { font-family: "SF Pro Display", "Inter", sans-serif; }
+.qa-font-rounded { font-family: "SF Pro Rounded", "SF Pro Display", sans-serif; }
+.qa-font-mono { font-family: "SF Mono", "JetBrains Mono", monospace; }
+.qa-font-serif { font-family: Georgia, serif; }
+
+.qa-resize {
+  background-color: transparent;
+}
+
+/* CleanShot X progressive-disclosure draggable corner thumbnail: the capture itself is the
+   surface (a Cairo squircle with its own hairline rim), so the frame paints nothing */
+.ct-root {
+  padding: 0;
+}
+
+.ct-frame {
+  background-color: transparent;
+  border: none;
+}
+
+.ct-controls {
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+}
+
+.ct-root.is-hovered .ct-controls {
+  opacity: 1;
+}
+
+.reaper-window button.ct-corner {
+  min-width: 22px;
+  min-height: 22px;
+  margin: 7px;
+  border-radius: 999px;
+  background-color: rgba(248, 249, 252, 0.94);
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  color: #111216;
+  transition: background-color 120ms ease-out;
+}
+
+.reaper-window button.ct-corner:hover {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+.reaper-window button.ct-pill {
+  min-height: 28px;
+  min-width: 52px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background-color: rgba(248, 249, 252, 0.94);
+  border: 1px solid rgba(0, 0, 0, 0.10);
+  color: #111216;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background-color 120ms ease-out;
+}
+
+.reaper-window button.ct-pill:hover {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+.ct-flash {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background-color: rgba(10, 132, 255, 0.94);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0;
+  transition: opacity 140ms ease-out;
+}
+
+.ct-flash.is-shown {
+  opacity: 1;
+}
+
+/* Delayed shot centered 3 · 2 · 1 glass countdown */
+.count-body {
+  padding: 20px 32px;
+}
+
+.count-number {
+  font-family: "SF Pro Display", "Inter", sans-serif;
+  font-size: 54px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  color: #ffffff;
+}
+
+.theme-light .count-number {
+  color: #0a0c10;
+}
+
+.count-trail {
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.theme-light .count-trail {
+  color: rgba(10, 12, 16, 0.64);
+}

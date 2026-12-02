@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+cd "$ROOT"
+
+step() {
+  printf '\n\033[1;34m==> %s\033[0m\n' "$1"
+}
+
+step "Rust format check"
+cargo fmt --all -- --check
+
+step "Rust clippy (-D warnings)"
+cargo clippy --workspace --all-targets -- -D warnings
+
+step "Rust tests"
+cargo test --workspace
+
+step "TypeScript typecheck"
+bunx tsc --noEmit
+
+step "Oxc format check (oxfmt)"
+bunx oxfmt --check src tests
+
+step "Oxc lint (oxlint)"
+bunx oxlint --deny-warnings src tests
+
+step "Bun unit tests"
+bun test
+
+step "Frontend production build"
+bun run build
+
+step "Shell script lint (shellcheck)"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -x bin/reaper bin/reaper-gate
+else
+  echo "shellcheck not installed; skipping"
+fi
+
+step "Pill syntax & check"
+python3 -m py_compile bin/reaper-pill
+./bin/reaper-pill --check
+
+printf '\n\033[1;32m✓ All reaper-gate checks passed\033[0m\n'

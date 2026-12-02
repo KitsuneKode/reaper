@@ -1,0 +1,22 @@
+[package]
+name = "reaper-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+reaper-audio = { path = "../reaper-audio" }
+reaper-core = { path = "../reaper-core" }
+reaper-scene = { path = "../reaper-scene" }
+serde.workspace = true
+serde_json.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl", "parking_lot"] }
+
+[dev-dependencies]
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }

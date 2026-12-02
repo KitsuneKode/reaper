@@ -1,10 +1,18 @@
 export type ThemeMode = "dark" | "light";
-export type AccentId = "cobalt" | "ultraviolet" | "emerald" | "amber" | "rose";
+export type AccentId = "amber" | "mono" | "lime" | "coral" | "iris";
 export type CaptureMode = "screenshot" | "video";
 export type CaptureSource = "region" | "window" | "screen";
 export type EasingStyle = "quick" | "smooth" | "mellow";
 export type ExportPreset = "share" | "sharp" | "showcase" | "gif";
-export type AnnotationTool = "select" | "arrow" | "rect" | "highlight" | "blur" | "step" | "text";
+export type AnnotationTool =
+  | "select"
+  | "arrow"
+  | "rect"
+  | "highlight"
+  | "spotlight"
+  | "blur"
+  | "step"
+  | "text";
 export type WebcamShape = "circle" | "squircle" | "rounded";
 export type TransitionStyle = "cut" | "fade" | "dissolve" | "zoom-punch";
 
@@ -49,6 +57,13 @@ export interface BackdropConfig {
   color_c: string;
   angle: number;
   noise?: number;
+  halftone?: boolean;
+}
+
+export interface CropFrame {
+  zoom: number;
+  x: number;
+  y: number;
 }
 
 export interface FrameStyle {
@@ -69,6 +84,9 @@ export interface WebcamConfig {
   mirror: boolean;
   auto_shrink_on_zoom: boolean;
   border: boolean;
+  crop_zoom?: number;
+  crop_x?: number;
+  crop_y?: number;
 }
 
 export interface AnnotationItem {
@@ -90,6 +108,23 @@ export interface CursorSample {
   y: number;
   clicked: boolean;
   button?: string | null;
+  monitor?: string | null;
+}
+
+export interface MonitorTrack {
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  video_path: string;
+  proxy_path?: string | null;
+}
+
+export interface MonitorSwitch {
+  t_ms: number;
+  from_monitor: string;
+  to_monitor: string;
 }
 
 export interface KeystrokeEvent {
@@ -121,6 +156,7 @@ export interface TelemetrySidecar {
 export interface ScreenshotProject {
   kind: "screenshot";
   id: string;
+  revision?: number;
   title: string;
   created_at: string;
   image_path: string;
@@ -129,7 +165,10 @@ export interface ScreenshotProject {
   backdrop: BackdropConfig;
   frame: FrameStyle;
   annotations: AnnotationItem[];
+  crop?: CropFrame | null;
   demo_seed?: "dashboard" | "code";
+  picture_path?: string | null;
+  ocr_text?: string | null;
 }
 
 export interface VideoTrimRange {
@@ -139,15 +178,45 @@ export interface VideoTrimRange {
   speed: number;
 }
 
+export interface AudioMixConfig {
+  denoise_mic: boolean;
+  highpass_mic: boolean;
+  normalize_lufs: boolean;
+  target_lufs: number;
+  mic_gain: number;
+  system_gain: number;
+  music_path?: string | null;
+  music_gain: number;
+  auto_duck_music: boolean;
+}
+
+export const DEFAULT_AUDIO_MIX: AudioMixConfig = {
+  denoise_mic: true,
+  highpass_mic: true,
+  normalize_lufs: true,
+  target_lufs: -16,
+  mic_gain: 1,
+  system_gain: 1,
+  music_path: null,
+  music_gain: 0.25,
+  auto_duck_music: true,
+};
+
 export interface VideoProject {
   kind: "video";
   id: string;
+  revision?: number;
   title: string;
   created_at: string;
   video_path: string;
   proxy_path?: string | null;
+  peaks_path?: string | null;
+  poster_path?: string | null;
   webcam_path?: string | null;
   telemetry_path?: string | null;
+  cursor_baked_in?: boolean;
+  audio_tracks?: string[];
+  first_frame_mono_us?: number | null;
   width: number;
   height: number;
   fps: number;
@@ -163,8 +232,13 @@ export interface VideoProject {
   show_keystrokes: boolean;
   cursor_scale: number;
   webcam?: WebcamConfig;
+  audio_mix?: AudioMixConfig;
+  preview_audio_path?: string | null;
   telemetry?: TelemetrySidecar | null;
   demo_mode?: boolean;
+  monitor_tracks?: MonitorTrack[];
+  monitor_switches?: MonitorSwitch[];
+  monitor_transition_ms?: number;
 }
 
 export type ReaperProject = ScreenshotProject | VideoProject;
@@ -212,4 +286,7 @@ export const DEFAULT_WEBCAM: WebcamConfig = {
   mirror: true,
   auto_shrink_on_zoom: true,
   border: true,
+  crop_zoom: 1,
+  crop_x: 0,
+  crop_y: 0,
 };
