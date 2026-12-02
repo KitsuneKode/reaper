@@ -1,0 +1,152 @@
+import { editSegments } from "../../lib/spring";
+import type { VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
+import type { OutputGeometry } from "../composite";
+
+export const MIN_TRIM_MS = 400;
+const ZOOM_LENGTH_MS = 2400;
+const MIN_ZOOM_MS = 600;
+const PAUSE_CUT_MS = 600;
+const MIN_CUT_MS = 200;
+
+type Cut = [number, number];
+
+function sameSegments(a: VideoTrimRange, b: VideoTrimRange): boolean {
+  return JSON.stringify(editSegments(a)) === JSON.stringify(editSegments(b));
+}
+
+export function applyVideoPatch(cur: VideoProject, patch: Partial<VideoProject>): VideoProject {
+  const next = { ...cur, ...patch };
+  if (patch.trim && next.preview_audio_path && !sameSegments(patch.trim, cur.trim)) {
+    next.preview_audio_path = null;
+  }
+  return next;
+}
+
+export function patchKey(patch: Partial<VideoProject>): string {
+  return Object.keys(patch).toSorted().join(",");
+}
+
+export function shouldCoalesce(prevKey: string, key: string, elapsedMs: number, windowMs: number) {
+  return prevKey !== "" && prevKey === key && elapsedMs <= windowMs;
+}
+
+export function zoomAtPlayhead(
+  playheadMs: number,
+  trim: VideoTrimRange,
+  id: string,
+): ZoomKeyframe | null {
+  const start = Math.max(trim.start_ms, Math.round(playheadMs));
+  const end = Math.min(trim.end_ms, start + ZOOM_LENGTH_MS);
+  if (end - start < MIN_ZOOM_MS) return null;
+  return {
+    id,
+    start_ms: start,
+    end_ms: end,
+    target_x: 0.5,
+    target_y: 0.5,
+    scale: 1.6,
+    easing: "smooth",
+    auto: false,
+  };
+}
+
+export function insertZoom(zooms: ZoomKeyframe[], zoom: ZoomKeyframe): ZoomKeyframe[] {
+  return [...zooms, zoom].toSorted((a, b) => a.start_ms - b.start_ms);
+}
+
+export function cutsWithPauseAt(trim: VideoTrimRange, playheadMs: number): Cut[] | null {
+  const t = Math.round(playheadMs);
+  const end = Math.min(trim.end_ms, t + PAUSE_CUT_MS);
+  if (end - t < MIN_CUT_MS) return null;
+  if (trim.cuts.some(([a, b]) => a === t && b === end)) return null;
+  return uniqueCuts([...trim.cuts, [t, end]]);
+}
+
+export function uniqueCuts(cuts: readonly Cut[]): Cut[] {
+  const sorted = cuts.toSorted((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return sorted.filter((c, i) => {
+    const prev = sorted[i - 1];
+    return !prev || prev[0] !== c[0] || prev[1] !== c[1];
+  });
+}
+
+export function trimAtPlayhead(
+  side: "in" | "out",
+  playheadMs: number,
+  trim: VideoTrimRange,
+): VideoTrimRange | null {
+  const t = Math.round(playheadMs);
+  if (side === "in") return t < trim.end_ms - MIN_TRIM_MS ? { ...trim, start_ms: t } : null;
+  return t > trim.start_ms + MIN_TRIM_MS ? { ...trim, end_ms: t } : null;
+}
+
+export function trimEdgeAt(
+  side: "start" | "end",
+  ms: number,
+  trim: VideoTrimRange,
+  durationMs: number,
+): VideoTrimRange | null {
+  const t = Math.round(ms);
+  if (side === "start") {
+    const v = Math.max(0, Math.min(trim.end_ms - MIN_TRIM_MS, t));
+    return v === trim.start_ms ? null : { ...trim, start_ms: v };
+  }
+  const v = Math.min(durationMs, Math.max(trim.start_ms + MIN_TRIM_MS, t));
+  return v === trim.end_ms ? null : { ...trim, end_ms: v };
+}
+
+export function resetTrim(trim: VideoTrimRange, durationMs: number): VideoTrimRange {
+  return { ...trim, start_ms: 0, end_ms: durationMs, cuts: [] };
+}
+
+export function zoomFocusAt(ox: number, oy: number, geo: OutputGeometry) {
+  return {
+    target_x: Math.max(0, Math.min(1, (ox - geo.pad) / geo.frameW)),
+    target_y: Math.max(0, Math.min(1, (oy - geo.pad) / geo.frameH)),
+  };
+}
+
+export interface BubbleRectLike {
+  x: number;
+  y: number;
+  size: number;
+}
+
+export function bubbleGrabOffset(
+  rect: BubbleRectLike | null,
+  ox: number,
+  oy: number,
+): { dx: number; dy: number } | null {
+  if (!rect) return null;
+  const inside =
+    ox >= rect.x && ox <= rect.x + rect.size && oy >= rect.y && oy <= rect.y + rect.size;
+  if (!inside) return null;
+  return { dx: ox - (rect.x + rect.size / 2), dy: oy - (rect.y + rect.size / 2) };
+}
+
+export function bubblePositionAt(
+  ox: number,
+  oy: number,
+  grab: { dx: number; dy: number },
+  geo: OutputGeometry,
+) {
+  return {
+    x: Math.max(0.05, Math.min(0.95, (ox - grab.dx) / geo.outW)),
+    y: Math.max(0.05, Math.min(0.95, (oy - grab.dy) / geo.outH)),
+  };
+}
+
+export function initialPlayheadFrom(
+  raw: string | null,
+  trim: VideoTrimRange,
+  demo: boolean,
+): number {
+  const parsed = raw === null ? Number.NaN : Number(raw);
+  if (Number.isFinite(parsed) && parsed >= trim.start_ms && parsed < trim.end_ms) return parsed;
+  const fallback = demo ? 1200 : trim.start_ms;
+  return Math.max(trim.start_ms, Math.min(trim.end_ms, fallback));
+}
+
+export function shouldForgetPlayhead(ms: number, durationMs: number): boolean {
+  return ms > durationMs * 0.96 || ms < 500;
+}

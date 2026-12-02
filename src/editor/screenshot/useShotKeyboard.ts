@@ -1,0 +1,68 @@
+import { useEffect, useRef } from "react";
+import { isActivatable, isTyping } from "../../lib/dom";
+import type { AnnotationTool } from "../../lib/types";
+import { toolForKey } from "./constants";
+
+export interface ShotKeyActions {
+  undo: () => void;
+  redo: () => void;
+  copyAndClose: () => void;
+  deleteSelected: () => boolean;
+  escape: () => void;
+  selectTool: (tool: AnnotationTool) => void;
+}
+
+function handleModifierKey(e: KeyboardEvent, a: ShotKeyActions): boolean {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return Boolean(e.ctrlKey || e.metaKey || e.altKey);
+  const key = e.key.toLowerCase();
+  if (key === "z") {
+    e.preventDefault();
+    if (e.shiftKey) a.redo();
+    else a.undo();
+  } else if (key === "y") {
+    e.preventDefault();
+    a.redo();
+  }
+  return true;
+}
+
+function handlePlainKey(e: KeyboardEvent, a: ShotKeyActions) {
+  if (e.key === "Enter") {
+    if (e.repeat || isActivatable(e.target)) return;
+    e.preventDefault();
+    a.copyAndClose();
+    return;
+  }
+  if (e.key === "Delete" || e.key === "Backspace") {
+    if (a.deleteSelected()) e.preventDefault();
+    return;
+  }
+  if (e.key === "Escape") {
+    a.escape();
+    return;
+  }
+  const tool = toolForKey(e.key);
+  if (tool && !e.repeat) {
+    e.preventDefault();
+    a.selectTool(tool);
+  }
+}
+
+export function useShotKeyboard(actions: ShotKeyActions) {
+  const actionsRef = useRef(actions);
+
+  useEffect(() => {
+    actionsRef.current = actions;
+  });
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isTyping(e.target)) return;
+      const a = actionsRef.current;
+      if (handleModifierKey(e, a)) return;
+      handlePlainKey(e, a);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+}

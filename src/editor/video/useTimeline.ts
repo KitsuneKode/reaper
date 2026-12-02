@@ -1,0 +1,172 @@
+import {
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { chapterTitleAt, formatTimecode } from "../../lib/spring";
+import { drawVideoComposite, outputGeometry } from "../composite";
+import { HOVER_W } from "./constants";
+import { clampTimelineZoom } from "./timeline";
+import type { VideoPlayer } from "./useVideoPlayer";
+
+export function useTrackLayout(player: VideoPlayer) {
+  const { trackWidthRef, tlScrollRef, tlZoomRef, playheadRef, projectRef, syncUi } = player;
+  const tracksRef = useRef<HTMLDivElement>(null);
+  const recenterRef = useRef(false);
+  const [trackWidth, setTrackWidth] = useState(800);
+  const [tlZoom, setTlZoom] = useState(1);
+
+  useLayoutEffect(() => {
+    const el = tracksRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      if (w <= 0) return;
+      trackWidthRef.current = w;
+      setTrackWidth(w);
+      const sc = tlScrollRef.current;
+      if (recenterRef.current && sc) {
+        recenterRef.current = false;
+        const x = (playheadRef.current / Math.max(1, projectRef.current.duration_ms)) * w;
+        sc.scrollLeft = Math.max(0, x - sc.clientWidth / 2);
+      }
+      syncUi(playheadRef.current);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncUi, trackWidthRef, tlScrollRef, playheadRef, projectRef]);
+
+  const setTimelineZoom = useCallback(
+    (z: number) => {
+      const next = clampTimelineZoom(z);
+      if (next === tlZoomRef.current) return;
+      tlZoomRef.current = next;
+      recenterRef.current = true;
+      setTlZoom(next);
+    },
+    [tlZoomRef],
+  );
+
+  const msAtClientX = useCallback(
+    (clientX: number) => {
+      const el = tracksRef.current;
+      if (!el) return 0;
+      const r = el.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+      return frac * Math.max(1, projectRef.current.duration_ms);
+    },
+    [projectRef],
+  );
+
+  return { tracksRef, trackWidth, tlZoom, setTimelineZoom, msAtClientX };
+}
+
+export function useTimelineHover(player: VideoPlayer, msAtClientX: (clientX: number) => number) {
+  const { projectRef, webcamVideoRef } = player;
+  const panelRef = useRef<HTMLElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const timeRef = useRef<HTMLSpanElement>(null);
+  const titleRef = useRef<HTMLSpanElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const rafRef = useRef(0);
+  const msRef = useRef(0);
+
+  const draw = useCallback(() => {
+    rafRef.current = 0;
+    const c = canvasRef.current;
+    if (!c) return;
+    const p = projectRef.current;
+    const g = outputGeometry(p);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.round((HOVER_W - 8) * dpr);
+    const h = Math.round((w * g.outH) / g.outW);
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+      c.style.width = `${HOVER_W - 8}px`;
+      c.style.height = `${Math.round(h / dpr)}px`;
+    }
+    const hv = videoRef.current;
+    const target = msRef.current / 1000;
+    if (hv && !p.demo_mode && Math.abs(hv.currentTime - target) > 0.05) {
+      hv.currentTime = target;
+      return;
+    }
+    drawVideoComposite(c, p, msRef.current, { video: hv, webcam: webcamVideoRef.current });
+  }, [projectRef, webcamVideoRef]);
+
+  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
+
+  const schedule = useCallback(() => {
+    if (!rafRef.current) rafRef.current = requestAnimationFrame(draw);
+  }, [draw]);
+
+  const show = useCallback(
+    (clientX: number) => {
+      const panel = panelRef.current;
+      const card = cardRef.current;
+      if (!panel || !card) return;
+      const pr = panel.getBoundingClientRect();
+      const ms = msAtClientX(clientX);
+      msRef.current = ms;
+      const left = Math.max(6, Math.min(pr.width - HOVER_W - 6, clientX - pr.left - HOVER_W / 2));
+      card.style.transform = `translate3d(${left}px,0,0)`;
+      card.classList.add("is-visible");
+      if (timeRef.current) timeRef.current.textContent = formatTimecode(ms);
+      if (titleRef.current)
+        titleRef.current.textContent = chapterTitleAt(ms, projectRef.current.chapters, []) ?? "";
+      schedule();
+    },
+    [msAtClientX, projectRef, schedule],
+  );
+
+  const hide = useCallback(() => cardRef.current?.classList.remove("is-visible"), []);
+
+  const onVideoSeeked = useCallback(() => {
+    if (cardRef.current?.classList.contains("is-visible")) schedule();
+  }, [schedule]);
+
+  return { panelRef, cardRef, canvasRef, timeRef, titleRef, videoRef, show, hide, onVideoSeeked };
+}
+
+type TrackPointer = ReactPointerEvent<HTMLDivElement>;
+
+export function useTimelineScrub(
+  player: VideoPlayer,
+  msAtClientX: (clientX: number) => number,
+  hover: { show: (clientX: number) => void; hide: () => void },
+) {
+  const { scrubRef, playingRef, setPlayingBoth, seekTo } = player;
+
+  const onPointerDown = (e: TrackPointer) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    scrubRef.current = { id: e.pointerId, wasPlaying: playingRef.current };
+    if (playingRef.current) setPlayingBoth(false);
+    hover.hide();
+    seekTo(msAtClientX(e.clientX));
+  };
+
+  const onPointerMove = (e: TrackPointer) => {
+    if (scrubRef.current?.id === e.pointerId) {
+      seekTo(msAtClientX(e.clientX));
+      return;
+    }
+    if (e.pointerType === "mouse") hover.show(e.clientX);
+  };
+
+  const onPointerUp = (e: TrackPointer) => {
+    const s = scrubRef.current;
+    if (!s || s.id !== e.pointerId) return;
+    scrubRef.current = null;
+    if (s.wasPlaying) setPlayingBoth(true);
+  };
+
+  return { onPointerDown, onPointerMove, onPointerUp };
+}

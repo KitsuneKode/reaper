@@ -1,0 +1,224 @@
+import { Trash2 } from "lucide-react";
+import { RulerCropper } from "../../components/RulerCropper";
+import { Section, Segmented, Slider, SwitchRow } from "../../components/ui";
+import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../lib/presets";
+import type { AnnotationItem, FrameStyle, ScreenshotProject } from "../../lib/types";
+import { type RedactStyle, redactStyleOf } from "../annotations";
+import { COLORS, REDACT_OPTIONS, SHOT_SHORTCUTS, STROKES } from "./constants";
+import { cropOrNull } from "./geometry";
+
+export interface MarkStyle {
+  color: string;
+  strokeWidth: number;
+  redactStyle: RedactStyle;
+  setColor: (c: string) => void;
+  setStrokeWidth: (w: number) => void;
+  setRedactStyle: (s: RedactStyle) => void;
+}
+
+interface ShotInspectorProps {
+  project: ScreenshotProject;
+  selected: AnnotationItem | null;
+  style: MarkStyle;
+  onChange: (next: ScreenshotProject) => void;
+  onPatchSelected: (patch: Partial<AnnotationItem>) => void;
+  onDeleteSelected: () => void;
+}
+
+function MarksSection({
+  selected,
+  style,
+  onPatchSelected,
+  onDeleteSelected,
+}: Pick<ShotInspectorProps, "selected" | "style" | "onPatchSelected" | "onDeleteSelected">) {
+  const redactValue = selected?.kind === "blur" ? redactStyleOf(selected) : style.redactStyle;
+  const activeColor = selected && selected.kind !== "blur" ? selected.color : style.color;
+  const activeStroke = selected ? selected.stroke_width : style.strokeWidth;
+  return (
+    <Section
+      title="Marks"
+      aside={
+        <button
+          type="button"
+          className={`btn btn-danger btn-icon btn-sm pressable ${selected ? "" : "invisible pointer-events-none"}`}
+          tabIndex={selected ? 0 : -1}
+          aria-hidden={!selected}
+          aria-label="Delete mark"
+          title="Delete  ⌫"
+          onClick={onDeleteSelected}
+        >
+          <Trash2 strokeWidth={1.75} />
+        </button>
+      }
+    >
+      <div className="row">
+        <span>Color</span>
+        <div className="flex items-center gap-2" role="radiogroup" aria-label="Color">
+          {COLORS.map((c) => (
+            <button
+              key={c.value}
+              type="button"
+              role="radio"
+              aria-checked={activeColor === c.value}
+              aria-label={c.label}
+              title={c.label}
+              className="dot-swatch"
+              style={{
+                background: c.value,
+                width: 16,
+                height: 16,
+                boxShadow:
+                  activeColor === c.value ? undefined : "0 0 0 1px var(--line-strong) inset",
+              }}
+              onClick={() => {
+                style.setColor(c.value);
+                if (selected && selected.kind !== "blur") onPatchSelected({ color: c.value });
+              }}
+            />
+          ))}
+        </div>
+      </div>
+      <div className="row">
+        <span>Stroke</span>
+        <Segmented
+          label="Stroke"
+          size="sm"
+          value={activeStroke}
+          onChange={(v) => {
+            style.setStrokeWidth(v);
+            if (selected) onPatchSelected({ stroke_width: v });
+          }}
+          options={STROKES}
+        />
+      </div>
+      <div className="row">
+        <span>Redact</span>
+        <Segmented<RedactStyle>
+          label="Redaction"
+          size="sm"
+          value={redactValue}
+          onChange={(v) => {
+            style.setRedactStyle(v);
+            if (selected?.kind === "blur") onPatchSelected({ text: v });
+          }}
+          options={REDACT_OPTIONS}
+        />
+      </div>
+    </Section>
+  );
+}
+
+function AppearanceSection({
+  project,
+  onChange,
+}: Pick<ShotInspectorProps, "project" | "onChange">) {
+  const updateFrame = (patch: Partial<FrameStyle>) =>
+    onChange({ ...project, frame: { ...project.frame, ...patch } });
+  return (
+    <Section title="Appearance">
+      <div className="grid grid-cols-4 gap-2" role="radiogroup" aria-label="Background">
+        {BACKDROP_PRESETS.map((b) => (
+          <button
+            key={b.preset_id}
+            type="button"
+            role="radio"
+            aria-checked={project.backdrop.preset_id === b.preset_id}
+            aria-label={b.label}
+            title={b.label}
+            className="swatch"
+            style={{ background: backdropCss(b) }}
+            onClick={() =>
+              onChange({ ...project, backdrop: backdropOf(b, project.backdrop.halftone) })
+            }
+          />
+        ))}
+      </div>
+      <SwitchRow
+        label="Halftone texture"
+        checked={Boolean(project.backdrop.halftone)}
+        onChange={(v) => onChange({ ...project, backdrop: { ...project.backdrop, halftone: v } })}
+      />
+      <Slider
+        label="Padding"
+        min={0}
+        max={240}
+        step={2}
+        value={project.frame.padding}
+        onChange={(v) => updateFrame({ padding: v })}
+        format={(v) => `${v}px`}
+      />
+      <Slider
+        label="Corners"
+        min={0}
+        max={48}
+        value={project.frame.radius}
+        onChange={(v) => updateFrame({ radius: v })}
+        format={(v) => `${v}px`}
+      />
+      <Slider
+        label="Shadow"
+        min={0}
+        max={1}
+        step={0.01}
+        value={project.frame.shadow}
+        onChange={(v) => updateFrame({ shadow: v })}
+        format={(v) => `${Math.round(v * 100)}%`}
+      />
+    </Section>
+  );
+}
+
+function ShortcutsSection() {
+  return (
+    <Section title="Shortcuts">
+      <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+        {SHOT_SHORTCUTS.map(([label, keys]) => (
+          <li key={label} className="row">
+            <span>{label}</span>
+            <span className="flex flex-wrap justify-end gap-1">
+              {keys.map((k) => (
+                <kbd key={k} className="kbd">
+                  {k}
+                </kbd>
+              ))}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+}
+
+export function ShotInspector({
+  project,
+  selected,
+  style,
+  onChange,
+  onPatchSelected,
+  onDeleteSelected,
+}: ShotInspectorProps) {
+  const crop = project.crop;
+  return (
+    <aside
+      className="card scroll-y flex min-h-0 w-full flex-1 flex-col lg:w-[280px] lg:flex-none lg:shrink-0"
+      aria-label="Inspector"
+    >
+      <MarksSection
+        selected={selected}
+        style={style}
+        onPatchSelected={onPatchSelected}
+        onDeleteSelected={onDeleteSelected}
+      />
+      <Section title="Crop">
+        <RulerCropper
+          label="Framing"
+          shape="rect"
+          value={{ zoom: crop?.zoom ?? 1, x: crop?.x ?? 0, y: crop?.y ?? 0 }}
+          onChange={(c) => onChange({ ...project, crop: cropOrNull(c) })}
+        />
+      </Section>
+      <AppearanceSection project={project} onChange={onChange} />
+      <ShortcutsSection />
+    </aside>
+  );
+}

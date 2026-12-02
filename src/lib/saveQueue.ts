@@ -46,24 +46,31 @@ export function createSaveQueue<P extends Revisioned>(deps: SaveQueueDeps<P>): S
     timers.delete(id);
   };
 
+  const saveLatest = async (id: string, project: P): Promise<void> => {
+    try {
+      const saved = await deps.save(project, {
+        keepalive: keepalive.has(id),
+        expectedRevision: revisions.get(id) ?? project.revision,
+      });
+      if (typeof saved.revision === "number") revisions.set(id, saved.revision);
+      deps.onSaved?.(id, saved.revision, project);
+    } catch (err) {
+      if (!pending.has(id)) pending.set(id, project);
+      throw err;
+    }
+  };
+
+  const saveUntilClean = async (id: string): Promise<number | undefined> => {
+    const project = pending.get(id);
+    if (!project) return revisions.get(id);
+    pending.delete(id);
+    await saveLatest(id, project);
+    return saveUntilClean(id);
+  };
+
   const drain = async (id: string): Promise<number | undefined> => {
     try {
-      for (;;) {
-        const project = pending.get(id);
-        if (!project) return revisions.get(id);
-        pending.delete(id);
-        try {
-          const saved = await deps.save(project, {
-            keepalive: keepalive.has(id),
-            expectedRevision: revisions.get(id) ?? project.revision,
-          });
-          if (typeof saved.revision === "number") revisions.set(id, saved.revision);
-          deps.onSaved?.(id, saved.revision, project);
-        } catch (err) {
-          if (!pending.has(id)) pending.set(id, project);
-          throw err;
-        }
-      }
+      return await saveUntilClean(id);
     } finally {
       runs.delete(id);
       keepalive.delete(id);

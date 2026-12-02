@@ -1324,6 +1324,35 @@
     color: var(--ink-3);
     white-space: nowrap;
   }
+  .lib-path.is-button,
+  .row-value.is-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    margin: 0 -6px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    cursor: pointer;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+  .lib-path.is-button:hover,
+  .lib-path.is-button:focus-visible,
+  .row-value.is-button:hover,
+  .row-value.is-button:focus-visible {
+    background: var(--well);
+    color: var(--ink-1);
+  }
+  .lib-path.is-button svg,
+  .row-value.is-button svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }
   .lib-actions {
     display: flex;
     min-width: 0;
@@ -1416,6 +1445,10 @@
     font-size: 12px;
   }
 
+  .capture-menu:focus,
+  .sheet:focus {
+    outline: none;
+  }
   .capture {
     position: relative;
     display: flex;
@@ -1950,6 +1983,29 @@
   }
   .ve-note.is-error {
     color: var(--danger-ink);
+  }
+  .ve-note.is-visible .note-action {
+    pointer-events: auto;
+  }
+  .shot-banner {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 260px;
+    color: var(--ink-2);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .shot-banner.is-error {
+    color: var(--danger-ink);
+  }
+  .shot-banner:not(.is-visible) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   .ve-sep {
     flex-shrink: 0;
@@ -2790,6 +2846,26 @@
   }
   .capture-main {
     padding: 0 10px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .shot-banner.is-visible {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    z-index: 50;
+    max-width: calc(100vw - 32px);
+    min-height: 36px;
+    padding: 4px 6px 4px 12px;
+    border-radius: 12px;
+    background: var(--elevated);
+    color: var(--ink-1);
+    box-shadow: var(--shadow-pop);
+    transform: translateX(-50%);
+  }
+  .shot-banner.is-visible.is-error {
+    color: var(--danger-ink);
   }
 }
 

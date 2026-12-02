@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -416,8 +417,9 @@ pub fn upright(pixels: &[u8], w: u32, h: u32, t: wl_output::Transform) -> (u32, 
     (ow, oh, apply_transform(pixels, w, h, inv))
 }
 
-/// Dispatches `queue` until `done(state)` holds or `deadline` passes, never blocking in a
-/// read: the socket is drained without waiting and the thread naps briefly between tries.
+/// Drives `queue` until `done(state)` holds or `deadline` passes.
+/// Uses kernel `poll(2)` on the Wayland socket fd with the exact remaining deadline so
+/// frames wake up in sub-millisecond time without busy-waiting and can never hang past `deadline`.
 fn dispatch_until(
     conn: &Connection,
     queue: &mut EventQueue<CaptureState>,
@@ -426,7 +428,6 @@ fn dispatch_until(
     what: &str,
     done: impl Fn(&CaptureState) -> bool,
 ) -> Result<()> {
-    let mut nap = Duration::from_micros(250);
     loop {
         queue
             .dispatch_pending(state)
@@ -434,29 +435,59 @@ fn dispatch_until(
         if done(state) {
             return Ok(());
         }
-        match conn.flush() {
-            Ok(()) => {}
-            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+        let want_out = match conn.flush() {
+            Ok(()) => false,
+            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => true,
             Err(e) => bail!("flush Wayland requests: {e}"),
-        }
-        let mut read_any = false;
-        if let Some(guard) = queue.prepare_read() {
-            match guard.read() {
-                Ok(n) => read_any = n > 0,
-                Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => bail!("read Wayland events: {e}"),
-            }
-        }
-        if read_any {
-            nap = Duration::from_micros(250);
+        };
+        let Some(guard) = queue.prepare_read() else {
             continue;
-        }
+        };
         let now = Instant::now();
         if now >= deadline {
+            drop(guard);
             bail!("Wayland capture timed out waiting for {what}");
         }
-        std::thread::sleep(nap.min(deadline - now));
-        nap = (nap * 2).min(Duration::from_millis(4));
+        let remaining = deadline.saturating_duration_since(now);
+        let ts = Timespec::try_from(remaining).unwrap_or(Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        });
+        let fd = guard.connection_fd();
+        let events = if want_out {
+            PollFlags::IN | PollFlags::OUT
+        } else {
+            PollFlags::IN
+        };
+        let mut fds = [PollFd::new(&fd, events)];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => {
+                drop(guard);
+                bail!("Wayland capture timed out waiting for {what}");
+            }
+            Ok(_) => {
+                let revents = fds[0].revents();
+                if revents.contains(PollFlags::IN) {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e) => bail!("read Wayland events: {e}"),
+                    }
+                } else {
+                    drop(guard);
+                    if revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
+                        bail!("Wayland socket closed while waiting for {what}");
+                    }
+                }
+            }
+            Err(rustix::io::Errno::INTR) => {
+                drop(guard);
+            }
+            Err(e) => {
+                drop(guard);
+                bail!("poll Wayland socket while waiting for {what}: {e}");
+            }
+        }
     }
 }
 
@@ -586,7 +617,7 @@ pub fn capture_output_rgba_within(
     frame.capture();
 
     let captured = dispatch_until(&conn, &mut queue, &mut state, deadline, "the frame", |s| {
-        s.frame_ready || s.frame_failed.is_some()
+        s.frame_ready || s.frame_failed.is_some() || s.session_stopped
     });
 
     frame.destroy();
@@ -597,6 +628,9 @@ pub fn capture_output_rgba_within(
     captured?;
     if let Some(reason) = state.frame_failed {
         bail!("Wayland capture frame failed: {reason}");
+    }
+    if state.session_stopped && !state.frame_ready {
+        bail!("Wayland capture session stopped before frame arrived");
     }
 
     let mut raw = vec![0u8; byte_len];

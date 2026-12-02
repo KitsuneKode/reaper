@@ -830,6 +830,12 @@ fn show_corner_screenshot_toast(
 
 fn reaper_command() -> Command {
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("reaper-studio");
+            if sibling.exists() {
+                return Command::new(sibling);
+            }
+        }
         if let Some(root) = exe
             .parent()
             .and_then(|p| p.parent())
@@ -841,7 +847,7 @@ fn reaper_command() -> Command {
             }
         }
     }
-    Command::new("reaper")
+    Command::new("reaper-studio")
 }
 
 pub(crate) fn open_studio_window() {
@@ -2966,7 +2972,16 @@ fn build_ui(
                     let start = Rc::clone(&start_shot);
                     toast::countdown(&app, secs, move || start(shot));
                 }
-                IpcCommand::Stop => stop_record(),
+                IpcCommand::Stop => {
+                    if state.borrow().stop != StopState::Pending {
+                        let mut cli = client.borrow_mut();
+                        cli.refresh_token();
+                        if let Ok(status) = cli.status() {
+                            state.borrow_mut().sync_recording_status(status);
+                        }
+                    }
+                    stop_record();
+                }
                 IpcCommand::Pins => tray.toggle(),
                 IpcCommand::LastShot => open_last_shot(&app),
                 IpcCommand::Show => {
@@ -3171,6 +3186,18 @@ fn main() {
     let action = args_command(&args);
     if let Some(command) = action {
         if send_ipc_command(&command.line()).is_ok() {
+            return;
+        }
+        if matches!(command, IpcCommand::Stop) {
+            let mut cli = BridgeClient::from_env();
+            cli.refresh_token();
+            match cli.stop_recording() {
+                Ok(project) => {
+                    sfx::play(Sound::RecordStop);
+                    open_studio_project(project.as_deref());
+                }
+                Err(e) => eprintln!("reaper-overlay: stop failed: {e}"),
+            }
             return;
         }
     }

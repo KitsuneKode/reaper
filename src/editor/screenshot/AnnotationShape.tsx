@@ -1,0 +1,239 @@
+import type { PointerEvent, ReactElement } from "react";
+import type { AnnotationItem } from "../../lib/types";
+import {
+  arrowGeometry,
+  inkOn,
+  rectOf,
+  stepRadius,
+  strokeOf,
+  textBox,
+  textFont,
+} from "../annotations";
+import { selectionRect, spotlightPath } from "./geometry";
+
+interface ShapeProps {
+  a: AnnotationItem;
+  W: number;
+  H: number;
+  u: number;
+  isDraft: boolean;
+  cursor: string;
+  onPointerDown: (e: PointerEvent<SVGElement>) => void;
+  onEditText: (a: AnnotationItem) => void;
+}
+
+function ArrowShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  const g = arrowGeometry(a, W, H, u);
+  return (
+    <g onPointerDown={onPointerDown} style={{ cursor }}>
+      <line
+        x1={g.x1}
+        y1={g.y1}
+        x2={g.shaftEndX}
+        y2={g.shaftEndY}
+        stroke="transparent"
+        strokeWidth={Math.max(g.sw * 4, 18 * u)}
+        strokeLinecap="round"
+      />
+      <line
+        x1={g.x1}
+        y1={g.y1}
+        x2={g.shaftEndX}
+        y2={g.shaftEndY}
+        stroke={a.color}
+        strokeWidth={g.sw}
+        strokeLinecap="round"
+      />
+      <polygon
+        points={g.head.map((pt) => pt.join(",")).join(" ")}
+        fill={a.color}
+        stroke={a.color}
+        strokeWidth={g.sw * 0.5}
+        strokeLinejoin="round"
+      />
+    </g>
+  );
+}
+
+function BoxShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  const r = rectOf(a, W, H);
+  const sw = strokeOf(a, u);
+  return (
+    <g onPointerDown={onPointerDown} style={{ cursor }}>
+      <rect
+        x={r.x}
+        y={r.y}
+        width={r.w}
+        height={r.h}
+        rx={8 * u}
+        fill="none"
+        stroke="transparent"
+        strokeWidth={Math.max(sw * 4, 16 * u)}
+      />
+      <rect
+        x={r.x}
+        y={r.y}
+        width={r.w}
+        height={r.h}
+        rx={8 * u}
+        fill="none"
+        stroke={a.color}
+        strokeWidth={sw}
+      />
+    </g>
+  );
+}
+
+function HighlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  const r = rectOf(a, W, H);
+  return (
+    <rect
+      onPointerDown={onPointerDown}
+      style={{ cursor }}
+      x={r.x}
+      y={r.y}
+      width={r.w}
+      height={r.h}
+      rx={4 * u}
+      fill={a.color}
+      fillOpacity={0.32}
+    />
+  );
+}
+
+function RedactShape({ a, W, H, u, isDraft, cursor, onPointerDown }: ShapeProps) {
+  const r = rectOf(a, W, H);
+  return (
+    <rect
+      onPointerDown={onPointerDown}
+      style={{ cursor }}
+      x={r.x}
+      y={r.y}
+      width={r.w}
+      height={r.h}
+      rx={6 * u}
+      fill={isDraft ? "rgba(127,127,127,0.25)" : "transparent"}
+      stroke={isDraft ? "rgba(255,255,255,0.9)" : "none"}
+      strokeDasharray={`${6 * u} ${4 * u}`}
+      strokeWidth={1.5 * u}
+    />
+  );
+}
+
+function StepShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  return (
+    <g onPointerDown={onPointerDown} style={{ cursor }}>
+      <circle
+        cx={a.x1 * W}
+        cy={a.y1 * H}
+        r={stepRadius(u)}
+        fill={a.color}
+        stroke="#FFFFFF"
+        strokeWidth={2.5 * u}
+      />
+      <text
+        x={a.x1 * W}
+        y={a.y1 * H + u}
+        textAnchor="middle"
+        dominantBaseline="central"
+        fill={inkOn(a.color)}
+        style={{
+          font: `700 ${Math.round(17 * u)}px "Inter", ui-sans-serif, system-ui, sans-serif`,
+          pointerEvents: "none",
+        }}
+      >
+        {a.step_number ?? 1}
+      </text>
+    </g>
+  );
+}
+
+function TextShape({ a, W, H, u, cursor, onPointerDown, onEditText }: ShapeProps) {
+  if (!a.text) return null;
+  const b = textBox(a, W, H, u);
+  return (
+    <g
+      onPointerDown={onPointerDown}
+      style={{ cursor }}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onEditText(a);
+      }}
+    >
+      <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={b.r} fill={a.color} />
+      <text
+        x={b.x + b.padX}
+        y={b.y + b.h / 2 + u}
+        dominantBaseline="central"
+        fill={inkOn(a.color)}
+        style={{ font: textFont(u), pointerEvents: "none" }}
+      >
+        {a.text}
+      </text>
+    </g>
+  );
+}
+
+function SpotlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  const r = rectOf(a, W, H);
+  const rad = 10 * u;
+  return (
+    <g onPointerDown={onPointerDown} style={{ cursor }}>
+      <path d={spotlightPath(r, W, H, rad)} fill="rgba(8, 8, 12, 0.56)" fillRule="evenodd" />
+      <rect
+        x={r.x}
+        y={r.y}
+        width={r.w}
+        height={r.h}
+        rx={rad}
+        fill="none"
+        stroke="rgba(255,255,255,0.28)"
+        strokeWidth={1.5 * u}
+      />
+    </g>
+  );
+}
+
+const SHAPES: Record<AnnotationItem["kind"], (props: ShapeProps) => ReactElement | null> = {
+  arrow: ArrowShape,
+  rect: BoxShape,
+  highlight: HighlightShape,
+  blur: RedactShape,
+  step: StepShape,
+  text: TextShape,
+  spotlight: SpotlightShape,
+};
+
+export function AnnotationShape(props: ShapeProps) {
+  const Shape = SHAPES[props.a.kind];
+  return <Shape {...props} />;
+}
+
+export function SelectionOutline({
+  a,
+  W,
+  H,
+  u,
+}: {
+  a: AnnotationItem;
+  W: number;
+  H: number;
+  u: number;
+}) {
+  const r = selectionRect(a, W, H, u);
+  const pad = 6 * u;
+  return (
+    <rect
+      x={r.x - pad}
+      y={r.y - pad}
+      width={r.w + pad * 2}
+      height={r.h + pad * 2}
+      rx={6 * u}
+      fill="none"
+      stroke="#FFFFFF"
+      strokeWidth={1.5 * u}
+      strokeDasharray={`${5 * u} ${4 * u}`}
+      style={{ mixBlendMode: "difference", pointerEvents: "none" }}
+    />
+  );
+}

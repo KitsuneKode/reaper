@@ -1,3 +1,4 @@
+pub mod dmabuf_probe;
 pub mod shm_capture;
 pub mod wayland_probe;
 

@@ -1481,6 +1481,7 @@ version = "0.0.4-alpha.1"
 dependencies = [
  "anyhow",
  "reaper-core",
+ "rustix",
  "serde",
  "serde_json",
  "wayland-client",
