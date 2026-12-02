@@ -438,9 +438,11 @@ fn render_video_gpu(
     let camera_path = CameraPath::new(&zooms);
 
     let stored_telemetry = match (proj.telemetry.as_ref(), proj.telemetry_path.as_deref()) {
-        (None, Some(path)) => {
-            let data =
-                fs::read(path).with_context(|| format!("reading cursor telemetry {path}"))?;
+        (None, Some(raw)) => {
+            let path = reaper_core::owned_media_path(raw)
+                .with_context(|| format!("cursor telemetry {raw} is not a Reaper media file"))?;
+            let data = fs::read(&path)
+                .with_context(|| format!("reading cursor telemetry {}", path.display()))?;
             Some(serde_json::from_slice(&data).context("parsing cursor telemetry")?)
         }
         _ => None,

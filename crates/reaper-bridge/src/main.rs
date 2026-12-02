@@ -326,9 +326,25 @@ struct BridgeState {
     session_secret: String,
     pending_codes: Mutex<HashMap<String, Instant>>,
     last_activity_secs: AtomicU64,
+    in_flight: AtomicUsize,
     catalog_seq: AtomicU64,
     open_state: Mutex<OpenState>,
     status_events: Mutex<StatusEvents>,
+}
+
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl BridgeState {
@@ -1041,6 +1057,7 @@ fn audio_mix(
 
 fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     state.touch();
+    let _in_flight = InFlight::enter(&state.in_flight);
 
     if let Some(host) = header_value(&req, "Host") {
         if !is_valid_host(host, state.port) {
@@ -1269,6 +1286,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                     if let Some(raw) = vp
                         .peaks_path
                         .as_deref()
+                        .and_then(reaper_core::owned_media_path)
                         .and_then(|pp| fs::read_to_string(pp).ok())
                     {
                         json_response(200, raw, origin_ref)
@@ -1867,6 +1885,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_secret,
         pending_codes: Mutex::new(HashMap::new()),
         last_activity_secs: AtomicU64::new(epoch_secs()),
+        in_flight: AtomicUsize::new(0),
         catalog_seq: AtomicU64::new(1),
         open_state: Mutex::new(OpenState::default()),
         status_events: Mutex::new(StatusEvents::default()),
@@ -1879,7 +1898,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .set_on_catalog_change(Arc::new(move || st_cb.bump_catalog()));
     }
 
-    let recovered = state.ctrl.recover_orphaned_recordings();
+    let recovered = state.ctrl.reclaim_orphaned_recordings();
     if !recovered.is_empty() {
         eprintln!(
             "reaper-bridge: recovered {} interrupted take(s)",
@@ -1896,7 +1915,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(15));
             let st = watch.ctrl.status();
-            if st.recording || st.replay_active {
+            if st.recording
+                || st.replay_active
+                || watch.in_flight.load(Ordering::SeqCst) > 0
+                || reaper_core::background_jobs_running() > 0
+            {
                 watch.touch();
                 continue;
             }
@@ -1975,6 +1998,7 @@ mod tests {
             session_secret: "test-session".into(),
             pending_codes: Mutex::new(HashMap::new()),
             last_activity_secs: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
             catalog_seq: AtomicU64::new(1),
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
@@ -2180,6 +2204,7 @@ mod tests {
             session_secret: "sess".into(),
             pending_codes: Mutex::new(HashMap::new()),
             last_activity_secs: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
             catalog_seq: AtomicU64::new(1),
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),

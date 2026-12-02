@@ -279,7 +279,18 @@ fn decode_audio_stream_f32(input_path: &Path, stream_index: usize) -> Result<Vec
         .args(["-loglevel", "error", "-i"])
         .arg(input_path)
         .args([
-            "-map", &map, "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
+            "-map",
+            &map,
+            "-vn",
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "pipe:1",
         ])
         .stdin(Stdio::null())
         .output()
@@ -543,6 +554,52 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn decode_keeps_a_late_starting_track_in_place() -> Result<()> {
+        let fixture = AudioFixture::new()?;
+        let input = fixture.0.join("late.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=30:duration=2",
+                "-itsoffset",
+                "0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.5",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&input)
+            .status()?;
+        if !status.success() {
+            bail!("ffmpeg fixture generation failed ({status})");
+        }
+        let samples = decode_audio_stream_f32(&input, 0)?;
+        let frames = samples.len() / 2;
+        assert!(
+            frames >= 48_000 * 19 / 10,
+            "decoded {frames} frames; the 0.5 s lead-in was dropped"
+        );
+        let lead_in = &samples[..2 * 48_000 * 4 / 10];
+        let peak = lead_in.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(peak < 0.01, "lead-in should be silent, peak {peak}");
+        Ok(())
     }
 
     #[test]
