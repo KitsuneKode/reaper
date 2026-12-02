@@ -59,6 +59,13 @@ bridge_healthy() {
 
 reap_stale_bridge() {
     local ver_json stale_pid cmdline
+    if [ -e "$RT_DIR/recording.active" ]; then
+        for _ in $(seq 50); do
+            bridge_healthy && return 0
+            sleep 0.1
+        done
+        return 0
+    fi
     ver_json=$(curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true)
     stale_pid=$(printf '%s' "$ver_json" | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
     if [ -n "$stale_pid" ] && [ -r "/proc/$stale_pid/cmdline" ]; then

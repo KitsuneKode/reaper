@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -948,6 +948,49 @@ fn spawn_hypr_event_listener(
     });
 }
 
+static BACKGROUND_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+struct BackgroundJob;
+
+impl BackgroundJob {
+    fn start() -> Self {
+        BACKGROUND_JOBS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for BackgroundJob {
+    fn drop(&mut self) {
+        BACKGROUND_JOBS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn background_jobs_running() -> usize {
+    BACKGROUND_JOBS.load(Ordering::SeqCst)
+}
+
+fn stop_orphaned_recorder(pid: u32) {
+    let signal = |sig: &str| {
+        let _ = Command::new("kill")
+            .args([sig, &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    signal("-INT");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_gsr_pid_alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    if is_gsr_pid_alive(pid) {
+        signal("-KILL");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_gsr_pid_alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 fn is_gsr_pid_alive(pid: u32) -> bool {
     let cmdline_path = PathBuf::from(format!("/proc/{pid}/cmdline"));
     let Ok(bytes) = fs::read(&cmdline_path) else {
@@ -970,6 +1013,7 @@ fn recover_orphaned_recordings_in(
     pdir: &Path,
     marker_path: &Path,
     spawn_jobs: bool,
+    reclaim_live: bool,
 ) -> Vec<String> {
     let mut recovered = Vec::new();
     let Ok(entries) = fs::read_dir(mdir) else {
@@ -992,7 +1036,13 @@ fn recover_orphaned_recordings_in(
             continue;
         };
         if is_gsr_pid_alive(meta.pid) {
-            continue;
+            if !reclaim_live {
+                continue;
+            }
+            stop_orphaned_recorder(meta.pid);
+            if is_gsr_pid_alive(meta.pid) {
+                continue;
+            }
         }
         let _ = fs::remove_file(&meta.ipc_socket);
         let ts_path = first_frame_path(&meta.video_path);
@@ -1020,7 +1070,10 @@ fn recover_orphaned_recordings_in(
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
-            telemetry_path: None,
+            telemetry_path: meta
+                .telemetry_path
+                .is_file()
+                .then(|| meta.telemetry_path.to_string_lossy().into_owned()),
             cursor_baked_in: meta.cursor_baked_in,
             audio_tracks: meta.audio_tracks,
             first_frame_mono_us: parse_first_frame_ts(&ts_path).map(|(mono, _)| mono),
@@ -1110,6 +1163,20 @@ impl RecorderController {
             &media_dir(),
             &projects_dir(),
             &recording_marker_path(),
+            true,
+            false,
+        )
+    }
+
+    pub fn reclaim_orphaned_recordings(&self) -> Vec<String> {
+        if lock_unpoison(&self.active).is_some() {
+            return self.recover_orphaned_recordings();
+        }
+        recover_orphaned_recordings_in(
+            &media_dir(),
+            &projects_dir(),
+            &recording_marker_path(),
+            true,
             true,
         )
     }
@@ -2355,7 +2422,9 @@ fn spawn_post_capture_jobs(
     video_path: PathBuf,
     on_change: Option<CatalogCallback>,
 ) {
+    let job = BackgroundJob::start();
     thread::spawn(move || {
+        let _job = job;
         // Publish fast poster first so Library cards render immediately
         let poster = generate_poster_frame(&video_path, &project_id);
         patch_project_derivatives(&project_id, None, None, poster.as_ref(), &on_change);
@@ -2931,7 +3000,7 @@ mod tests {
         let timestamp = first_frame_path(&video_path);
         fs::write(&timestamp, "1000 2000\n").unwrap();
 
-        let recovered = recover_orphaned_recordings_in(&mdir, &pdir, &marker, false);
+        let recovered = recover_orphaned_recordings_in(&mdir, &pdir, &marker, false, false);
         assert_eq!(recovered, vec!["vid-crash-1".to_string()]);
         assert!(
             !sidecar_path.exists(),
@@ -2949,6 +3018,85 @@ mod tests {
                 assert_eq!(v.audio_tracks, vec!["system".to_string()]);
                 assert_eq!(v.first_frame_mono_us, Some(1000));
                 assert!(!timestamp.exists());
+            }
+            _ => unreachable!("expected recovered video project"),
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_reclaim_stops_a_live_orphaned_recorder_and_salvages_it() {
+        let base =
+            std::env::temp_dir().join(format!("reaper-orphan-{}", uuid::Uuid::new_v4().simple()));
+        let mdir = base.join("media");
+        let pdir = base.join("projects");
+        let marker = base.join("recording.active");
+        fs::create_dir_all(&mdir).unwrap();
+        fs::create_dir_all(&pdir).unwrap();
+        let video_path = mdir.join("vid-orphan-1.mp4");
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video_path)
+            .status();
+        assert!(gen.is_ok_and(|s| s.success()));
+        let telemetry_path = mdir.join("vid-orphan-1.kcap.json");
+        fs::write(&telemetry_path, "{}").unwrap();
+
+        let mut fake = Command::new("bash")
+            .args(["-c", "exec -a gpu-screen-recorder sleep 30"])
+            .spawn()
+            .unwrap();
+        let pid = fake.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !is_gsr_pid_alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(is_gsr_pid_alive(pid));
+
+        let sidecar_path = mdir.join("vid-orphan-1.active.json");
+        let sidecar = ActiveRecordingSidecar {
+            project_id: "vid-orphan-1".into(),
+            video_path: video_path.clone(),
+            telemetry_path: telemetry_path.clone(),
+            ipc_socket: base.join("gsr-vid-orphan-1.sock"),
+            pid,
+            fps: 30,
+            width: 320,
+            height: 180,
+            cursor_baked_in: false,
+            audio_tracks: vec!["system".into()],
+            created_at: now_iso(),
+        };
+        fs::write(&sidecar_path, serde_json::to_string(&sidecar).unwrap()).unwrap();
+
+        let untouched = recover_orphaned_recordings_in(&mdir, &pdir, &marker, false, false);
+        assert!(untouched.is_empty());
+        assert!(is_gsr_pid_alive(pid));
+
+        let recovered = recover_orphaned_recordings_in(&mdir, &pdir, &marker, false, true);
+        let _ = fake.wait();
+        assert_eq!(recovered, vec!["vid-orphan-1".to_string()]);
+        assert!(!sidecar_path.exists());
+        match crate::project::load_project(&pdir, "vid-orphan-1").unwrap() {
+            ReaperProject::Video(v) => {
+                assert_eq!(
+                    v.telemetry_path.as_deref(),
+                    Some(telemetry_path.to_string_lossy().as_ref())
+                );
             }
             _ => unreachable!("expected recovered video project"),
         }
