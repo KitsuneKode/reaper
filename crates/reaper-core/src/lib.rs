@@ -4,23 +4,29 @@ pub mod capture;
 pub mod export;
 pub mod hypr;
 pub mod project;
+pub mod scroll;
 pub mod telemetry;
 
 pub use ai_cut::{
-    analyze_video_project, apply_agent_patch, AgentVideoPatch, AnalysisReport, AnalyzeOptions,
-    CutSuggestion, TranscriptWord,
+    analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,
+    AnalysisReport, AnalyzeOptions, CutSuggestion, TranscriptWord,
 };
 pub use cameras::{list_cameras, CameraDevice, CameraInventory};
 pub use capture::{
     CaptureCapabilities, CaptureMode, CaptureSource, RecordStartOptions, RecorderController,
     RecordingStatus, ReplayOptions, ScreenshotOptions,
 };
-pub use export::{build_nvenc_export_args, ExportOptions, ExportPreset, ExportResult};
+pub use export::{
+    build_nvenc_export_args, export_video, export_video_with_progress, ExportOptions, ExportPreset,
+    ExportProgress, ExportResult,
+};
 pub use hypr::{HyprClient, HyprMonitor, Rect};
 pub use project::{
-    AnnotationItem, BackdropConfig, ChapterMarker, FrameStyle, ProjectKind, ProjectSummary,
-    ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
+    AnnotationItem, BackdropConfig, CaptionCue, CaptionWord, ChapterMarker, FrameStyle,
+    ProjectKind, ProjectSummary, ReaperProject, ScreenshotProject, SpeedRamp, VideoProject,
+    VideoTrimRange, WebcamConfig, WebcamKeyframe,
 };
+pub use scroll::{find_vertical_overlap, stitch_png_files, stitch_vertical_frames, RgbaImage};
 pub use telemetry::{
     generate_auto_zooms, smooth_cursor_samples, CursorSample, EasingStyle, KeystrokeEvent,
     TelemetrySidecar, ZoomKeyframe,

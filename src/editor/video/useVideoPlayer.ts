@@ -6,6 +6,7 @@ import {
   formatTimecode,
   skipCutAt,
   sourceToMixMs,
+  speedAtSourceMs,
 } from "../../lib/spring";
 import type { VideoProject } from "../../lib/types";
 import { drawVideoComposite } from "../composite";
@@ -278,8 +279,10 @@ export function useVideoPlayer({
     reverseStopRef.current = null;
   }, []);
 
-  const playbackRate = useCallback((speed = projectRef.current.trim.speed) => {
-    const base = holdRef.current.active ? HOLD_RATE : speed;
+  const playbackRate = useCallback((speed?: number) => {
+    const p = projectRef.current;
+    const baseSpeed = speed ?? speedAtSourceMs(playheadRef.current, p.trim);
+    const base = holdRef.current.active ? HOLD_RATE : baseSpeed;
     const s = shuttleRef.current;
     return s.dir > 0 ? base * s.rate : base;
   }, []);
@@ -570,15 +573,13 @@ export function useVideoPlayer({
     let last = performance.now();
     const tick: FrameTick = (now, presentedMs) => {
       const p = projectRef.current;
-      const rate = playbackRate(p.trim.speed);
-      const next = nextFrameMs(
-        p,
-        videoRef.current,
-        playheadRef.current,
-        now - last,
-        rate,
-        presentedMs,
-      );
+      const segSpeed = speedAtSourceMs(playheadRef.current, p.trim);
+      const rate = playbackRate(segSpeed);
+      const vidEl = videoRef.current;
+      if (vidEl && Math.abs(vidEl.playbackRate - rate) > 0.01) {
+        vidEl.playbackRate = rate;
+      }
+      const next = nextFrameMs(p, vidEl, playheadRef.current, now - last, rate, presentedMs);
       last = now;
       if (next >= p.trim.end_ms) {
         stopAtEnd(p.trim.end_ms);

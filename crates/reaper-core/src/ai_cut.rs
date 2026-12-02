@@ -1,4 +1,7 @@
-use crate::project::{BackdropConfig, ChapterMarker, FrameStyle, VideoProject, WebcamConfig};
+use crate::project::{
+    BackdropConfig, CaptionCue, CaptionWord, ChapterMarker, FrameStyle, SpeedRamp, VideoProject,
+    WebcamConfig,
+};
 use crate::telemetry::ZoomKeyframe;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -81,6 +84,10 @@ pub struct AgentVideoPatch {
     pub smooth_cursor: Option<bool>,
     pub click_ripples: Option<bool>,
     pub show_keystrokes: Option<bool>,
+    pub cursor_style: Option<String>,
+    pub speed_ramps: Option<Vec<SpeedRamp>>,
+    pub captions: Option<Vec<CaptionCue>>,
+    pub show_captions: Option<bool>,
 }
 
 const FILLER_WORDS: &[&str] = &["um", "uh", "uhh", "umm", "erm", "hmm", "ah", "ahh"];
@@ -331,6 +338,232 @@ pub fn apply_agent_patch(project: &mut VideoProject, patch: AgentVideoPatch) {
     if let Some(sk) = patch.show_keystrokes {
         project.show_keystrokes = sk;
     }
+    if let Some(cs) = patch.cursor_style {
+        if matches!(cs.as_str(), "default" | "pointer" | "ibeam" | "dot") {
+            project.cursor_style = cs;
+        }
+    }
+    if let Some(ramps) = patch.speed_ramps {
+        project.trim.speed_ramps = ramps
+            .into_iter()
+            .filter(|r| r.end_ms > r.start_ms && r.speed.is_finite())
+            .collect();
+    }
+    if let Some(captions) = patch.captions {
+        project.captions = captions;
+    }
+    if let Some(sc) = patch.show_captions {
+        project.show_captions = sc;
+    }
+}
+
+/// Splits a transcribed phrase over `[start_ms, end_ms]` into readable multi-word cues
+/// with proportional per-word timing for animated highlight captions.
+pub fn build_caption_cues_for_span(
+    start_ms: u64,
+    end_ms: u64,
+    text: &str,
+    max_words_per_cue: usize,
+    id_offset: usize,
+) -> Vec<CaptionCue> {
+    let words: Vec<&str> = text.split_whitespace().filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || end_ms <= start_ms {
+        return Vec::new();
+    }
+    let chunk_size = max_words_per_cue.max(1);
+    let total_chars: usize = words.iter().map(|w| w.chars().count().max(1)).sum();
+    let total_dur = (end_ms - start_ms) as f64;
+    let mut timed_words = Vec::with_capacity(words.len());
+    let mut cursor_chars = 0usize;
+    for w in &words {
+        let len = w.chars().count().max(1);
+        let ws = start_ms + ((cursor_chars as f64 / total_chars as f64) * total_dur).round() as u64;
+        cursor_chars += len;
+        let we = start_ms + ((cursor_chars as f64 / total_chars as f64) * total_dur).round() as u64;
+        timed_words.push(CaptionWord {
+            word: (*w).to_string(),
+            start_ms: ws.min(end_ms),
+            end_ms: we.max(ws + 40).min(end_ms),
+        });
+    }
+    timed_words
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let cue_start = chunk.first().map_or(start_ms, |w| w.start_ms);
+            let cue_end = chunk.last().map_or(end_ms, |w| w.end_ms);
+            let cue_text = chunk
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            CaptionCue {
+                id: format!("cap-{}", id_offset + i + 1),
+                start_ms: cue_start,
+                end_ms: cue_end.max(cue_start + 120),
+                text: cue_text,
+                words: chunk.to_vec(),
+            }
+        })
+        .collect()
+}
+
+/// Converts detected silence spans into voiced speech spans within `[0, duration_ms]`.
+pub fn voiced_spans_from_silences(silences: &[CutSuggestion], duration_ms: u64) -> Vec<(u64, u64)> {
+    if duration_ms == 0 {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0u64;
+    for s in silences {
+        let a = s.start_ms.min(duration_ms);
+        let b = s.end_ms.min(duration_ms);
+        if a > cursor + 180 {
+            spans.push((cursor, a));
+        }
+        cursor = cursor.max(b);
+    }
+    if duration_ms > cursor + 180 {
+        spans.push((cursor, duration_ms));
+    }
+    if spans.is_empty() && duration_ms >= 200 {
+        spans.push((0, duration_ms));
+    }
+    // Split spans longer than 8s into comfortable chunks for local STT models.
+    let mut chunked = Vec::new();
+    for (a, b) in spans {
+        let mut s = a;
+        while s < b {
+            let e = (s + 8_000).min(b);
+            if e > s + 180 {
+                chunked.push((s, e));
+            }
+            s = e;
+        }
+    }
+    chunked
+}
+
+fn find_stt_engine() -> Option<(&'static str, std::path::PathBuf)> {
+    for name in ["voxtype", "whisper-cli", "whisper"] {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some((name, cand));
+                }
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let local = home.join(".local/bin").join(name);
+            if local.is_file() {
+                return Some((name, local));
+            }
+        }
+    }
+    None
+}
+
+fn transcribe_wav_slice(engine: &str, bin: &Path, wav_path: &Path) -> Result<String, String> {
+    let mut cmd = crate::capture::pdeathsig_command(&bin.to_string_lossy());
+    match engine {
+        "voxtype" => {
+            cmd.args(["transcribe"]).arg(wav_path);
+        }
+        "whisper-cli" => {
+            cmd.args(["-nt", "-np", "-f"]).arg(wav_path);
+        }
+        _ => {
+            cmd.arg(wav_path).args(["--output_format", "txt"]);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed running {engine}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{engine} failed: {}", stderr.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('['))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(text)
+}
+
+/// Runs local speech-to-text (`voxtype` / `whisper-cli`) across voiced spans to produce
+/// timed caption cues with per-word highlight timing.
+pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue>, String> {
+    if project.video_path.is_empty() || !Path::new(&project.video_path).exists() {
+        return Err("source video file does not exist for transcription".into());
+    }
+    let Some((engine, bin)) = find_stt_engine() else {
+        return Err("No local speech-to-text tool found (install voxtype or whisper-cli)".into());
+    };
+    let silences = analyze_video_project(
+        project,
+        &AnalyzeOptions {
+            noise_db: -36.0,
+            min_silence_s: 0.45,
+            keep_margin_ms: 80,
+            apply: false,
+            transcript: Vec::new(),
+        },
+    )
+    .map(|r| r.cuts)
+    .unwrap_or_default();
+    let spans = voiced_spans_from_silences(&silences, project.duration_ms);
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tmp_dir =
+        std::env::temp_dir().join(format!("reaper-stt-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create STT tmpdir: {e}"))?;
+    struct TmpCleanup(std::path::PathBuf);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TmpCleanup(tmp_dir.clone());
+
+    let mut cues = Vec::new();
+    for (idx, (start_ms, end_ms)) in spans.into_iter().enumerate() {
+        let wav = tmp_dir.join(format!("seg-{idx}.wav"));
+        let dur_s = (end_ms - start_ms) as f64 / 1000.0;
+        let status = crate::capture::pdeathsig_command("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-ss",
+                &format!("{:.3}", start_ms as f64 / 1000.0),
+                "-t",
+                &format!("{dur_s:.3}"),
+                "-i",
+                &project.video_path,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&wav)
+            .status()
+            .map_err(|e| format!("ffmpeg audio extract failed: {e}"))?;
+        if !status.success() || !wav.exists() {
+            continue;
+        }
+        if let Ok(text) = transcribe_wav_slice(engine, &bin, &wav) {
+            let span_cues = build_caption_cues_for_span(start_ms, end_ms, &text, 7, cues.len());
+            cues.extend(span_cues);
+        }
+    }
+    Ok(cues)
 }
 
 #[cfg(test)]
@@ -403,6 +636,7 @@ mod tests {
                 end_ms: 20_000,
                 cuts: vec![[2000, 3200], [8000, 9400]],
                 speed: 1.0,
+                speed_ramps: vec![],
             },
             zooms: vec![],
             chapters: vec![],
@@ -411,6 +645,9 @@ mod tests {
             click_ripples: true,
             show_keystrokes: false,
             cursor_scale: 1.0,
+            cursor_style: "default".into(),
+            captions: vec![],
+            show_captions: false,
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -429,5 +666,38 @@ mod tests {
         );
         assert_eq!(proj.transition, "dissolve");
         assert_eq!(proj.trim.cuts, vec![[2000, 3200]]);
+    }
+
+    #[test]
+    fn builds_word_timed_caption_cues_and_voiced_spans() {
+        let cues = build_caption_cues_for_span(
+            1_000,
+            4_000,
+            "Reaper renders crisp ten bit demos on Linux",
+            4,
+            0,
+        );
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Reaper renders crisp ten");
+        assert_eq!(cues[1].text, "bit demos on Linux");
+        assert_eq!(cues[0].words.len(), 4);
+        assert!(cues[0].start_ms == 1_000 && cues[1].end_ms <= 4_000);
+
+        let silences = vec![
+            CutSuggestion {
+                start_ms: 0,
+                end_ms: 800,
+                reason: "dead_intro".into(),
+                label: "Intro".into(),
+            },
+            CutSuggestion {
+                start_ms: 3_000,
+                end_ms: 4_000,
+                reason: "silence".into(),
+                label: "Pause".into(),
+            },
+        ];
+        let spans = voiced_spans_from_silences(&silences, 6_500);
+        assert_eq!(spans, vec![(800, 3_000), (4_000, 6_500)]);
     }
 }

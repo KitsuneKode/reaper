@@ -1,13 +1,18 @@
-import { Upload } from "lucide-react";
+import { Copy, Upload, X } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Hint } from "../../components/hint";
 import type { EditorNote } from "../../hooks/useEditorNote";
-import { exportVideoRemote } from "../../lib/bridge";
+import {
+  cancelVideoExport,
+  copyExportedFile,
+  exportVideoRemote,
+  subscribeExportProgress,
+} from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { exportSummary } from "../../lib/files";
-import type { ExportPreset, VideoProject } from "../../lib/types";
+import type { ExportPreset, ExportProgress, VideoProject } from "../../lib/types";
 import { EXPORT_PRESETS, exportOptionsFor, type SocialPreset } from "./constants";
 
 export type { EditorNote } from "../../hooks/useEditorNote";
@@ -26,6 +31,27 @@ function isPreset(v: string): v is ExportPreset {
   return EXPORT_PRESETS.some((p) => p.value === v);
 }
 
+function progressLabel(p: ExportProgress | null): string {
+  if (!p) return "Exporting";
+  if (p.stage === "audio") return "Audio…";
+  if (p.stage === "gif") return "GIF…";
+  if (p.stage === "finalizing") return "Saving…";
+  const pct = Math.round(p.percent);
+  if (typeof p.eta_ms === "number" && p.eta_ms >= 1000 && p.frame > 0) {
+    const secs = Math.ceil(p.eta_ms / 1000);
+    return `${pct}% · ${secs}s`;
+  }
+  return pct > 0 ? `${pct}%` : "Exporting";
+}
+
+async function handleCancel() {
+  try {
+    await cancelVideoExport();
+  } catch {
+    // ignore if already finished
+  }
+}
+
 export function ExportControls({
   project,
   preset,
@@ -36,6 +62,8 @@ export function ExportControls({
   onExported,
 }: ExportControlsProps) {
   const [exporting, setExporting] = useState(false);
+  const [progress, setProgress] = useState<ExportProgress | null>(null);
+  const [lastExportPath, setLastExportPath] = useState<string | null>(null);
   const hint = social?.hint ?? EXPORT_PRESETS.find((p) => p.value === preset)?.hint ?? "";
 
   const runExport = async () => {
@@ -44,6 +72,8 @@ export function ExportControls({
       return;
     }
     setExporting(true);
+    setProgress(null);
+    const unsub = subscribeExportProgress(project.id, setProgress);
     try {
       const rev = onFlushSave ? await onFlushSave(project.id) : project.revision;
       const res = await exportVideoRemote(
@@ -51,12 +81,26 @@ export function ExportControls({
         exportOptionsFor(preset, project.fps, social),
         rev,
       );
+      setLastExportPath(res.output_path);
       onExported?.(res.output_path);
       onNote({ text: exportSummary(res), revealPath: res.output_path });
     } catch (err) {
-      onNote({ text: errorText(err, "Export failed"), error: true });
+      const msg = errorText(err, "Export failed");
+      onNote({ text: msg, error: msg !== "Export cancelled" });
     } finally {
+      unsub();
       setExporting(false);
+      setProgress(null);
+    }
+  };
+
+  const handleCopyLast = async () => {
+    if (!lastExportPath) return;
+    try {
+      await copyExportedFile(lastExportPath);
+      onNote({ text: "Copied exported file to clipboard" });
+    } catch (err) {
+      onNote({ text: errorText(err, "Couldn’t copy file"), error: true });
     }
   };
 
@@ -82,6 +126,18 @@ export function ExportControls({
           ))}
         </select>
       </Hint>
+      {lastExportPath && !exporting && (
+        <Hint label="Copy exported file to clipboard" side="bottom">
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Copy exported file"
+            onClick={() => void handleCopyLast()}
+          >
+            <Copy strokeWidth={1.75} />
+          </Button>
+        </Hint>
+      )}
       <Button
         className="ve-cta"
         disabled={exporting}
@@ -93,8 +149,20 @@ export function ExportControls({
         ) : (
           <Upload data-icon="inline-start" strokeWidth={2} />
         )}
-        <span>{exporting ? "Exporting" : "Export"}</span>
+        <span className="tnum">{exporting ? progressLabel(progress) : "Export"}</span>
       </Button>
+      {exporting && (
+        <Hint label="Cancel export" side="bottom">
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Cancel export"
+            onClick={() => void handleCancel()}
+          >
+            <X strokeWidth={2} />
+          </Button>
+        </Hint>
+      )}
     </>
   );
 }

@@ -1,15 +1,19 @@
 import { drawCameraPlaceholder, drawDemoStudioFrame } from "../lib/artwork";
+import { mediaUrl } from "../lib/bridge";
 import { monitorTransitionAt } from "../lib/monitorTransition";
 import {
+  activeCaptionAt,
   anchoredBubbleRect,
   type BubbleRect,
   computeWebcamBubbleScale,
   evaluateCamera,
   gradientVector,
   transitionOpacityAt,
+  webcamLayoutAt,
 } from "../lib/spring";
 import {
   type BackdropConfig,
+  type CursorStyle,
   DEFAULT_WEBCAM,
   type FrameAspect,
   type VideoProject,
@@ -194,8 +198,49 @@ function getHalftoneTile(): HTMLCanvasElement | null {
   return tile;
 }
 
+const backdropImages = new Map<string, { img: HTMLImageElement; ready: boolean }>();
+
+function getBackdropImage(path: string | null | undefined): HTMLImageElement | null {
+  if (!path || typeof Image === "undefined") return null;
+  const url = mediaUrl(path);
+  if (!url) return null;
+  let entry = backdropImages.get(url);
+  if (!entry) {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    entry = { img, ready: false };
+    img.addEventListener(
+      "load",
+      () => {
+        if (entry) entry.ready = true;
+      },
+      { once: true },
+    );
+    img.src = url;
+    backdropImages.set(url, entry);
+  }
+  return entry.ready && entry.img.naturalWidth > 0 ? entry.img : null;
+}
+
 export function paintBackdrop(ctx: Ctx2D, w: number, h: number, b: BackdropConfig) {
-  if (b.kind === "solid" || b.kind === "transparent") {
+  if (b.kind === "image") {
+    const img = getBackdropImage(b.image_path);
+    if (img) {
+      const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+      const dw = img.naturalWidth * scale;
+      const dh = img.naturalHeight * scale;
+      ctx.save();
+      const blurPx = Math.round(Math.max(0, Math.min(1, b.image_blur ?? 0)) * 28);
+      if (blurPx > 0 && "filter" in ctx) {
+        ctx.filter = `blur(${blurPx}px)`;
+      }
+      ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = b.color_a || "#18181B";
+      ctx.fillRect(0, 0, w, h);
+    }
+  } else if (b.kind === "solid" || b.kind === "transparent") {
     ctx.fillStyle = b.kind === "solid" ? b.color_a : "#111113";
     ctx.fillRect(0, 0, w, h);
   } else {
@@ -231,22 +276,69 @@ export function webcamRectAt(project: VideoProject, tMs: number): BubbleRect | n
   return anchoredBubbleRect(geo.outW, geo.outH, wc, shrink);
 }
 
-function drawCursor(ctx: CanvasRenderingContext2D, x: number, y: number, s: number) {
+function drawCursor(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  s: number,
+  style: CursorStyle = "default",
+) {
   ctx.save();
   ctx.translate(x, y);
   ctx.scale(s, s);
+  if (style === "dot") {
+    ctx.beginPath();
+    ctx.arc(0, 0, 9, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(20,20,26,0.42)";
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, 2.6, 0, Math.PI * 2);
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
   ctx.shadowColor = "rgba(0,0,0,0.35)";
   ctx.shadowBlur = 6 * s;
   ctx.shadowOffsetY = 1.5 * s;
   ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(0, 20);
-  ctx.lineTo(5.2, 15.2);
-  ctx.lineTo(8.8, 23);
-  ctx.lineTo(12.2, 21.5);
-  ctx.lineTo(8.6, 13.8);
-  ctx.lineTo(15.2, 13.8);
-  ctx.closePath();
+  if (style === "ibeam") {
+    ctx.moveTo(-4.2, -9.5);
+    ctx.lineTo(4.2, -9.5);
+    ctx.moveTo(0, -9.5);
+    ctx.lineTo(0, 9.5);
+    ctx.moveTo(-4.2, 9.5);
+    ctx.lineTo(4.2, 9.5);
+    ctx.lineCap = "round";
+    ctx.lineWidth = 3.2;
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.stroke();
+    ctx.shadowColor = "transparent";
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = "#0A0A0A";
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+  if (style === "pointer") {
+    ctx.roundRect(-2.1, 0.2, 4.2, 13, 2.1);
+    ctx.roundRect(2.3, 6.2, 3.8, 7.6, 1.9);
+    ctx.roundRect(6.1, 7.2, 3.6, 7.2, 1.8);
+    ctx.roundRect(9.7, 8.8, 3.2, 6.6, 1.6);
+    ctx.roundRect(-2.8, 10.6, 14.4, 10.8, 4.2);
+  } else {
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 20);
+    ctx.lineTo(5.2, 15.2);
+    ctx.lineTo(8.8, 23);
+    ctx.lineTo(12.2, 21.5);
+    ctx.lineTo(8.6, 13.8);
+    ctx.lineTo(15.2, 13.8);
+    ctx.closePath();
+  }
   ctx.fillStyle = "#0A0A0A";
   ctx.fill();
   ctx.shadowColor = "transparent";
@@ -324,10 +416,14 @@ export function staticLayerKey(
     b.color_c,
     b.angle,
     b.halftone ? 1 : 0,
+    b.image_path ?? "",
+    b.image_blur ?? 0,
+    b.kind === "image" && getBackdropImage(b.image_path) ? 1 : 0,
     f.aspect,
     f.padding,
     f.radius,
     f.shadow,
+    f.tilt ?? 0,
     f.browser_bar ? 1 : 0,
   ].join("|");
 }
@@ -488,7 +584,13 @@ export function drawVideoComposite(
     if (!project.cursor_baked_in && cam.cursorOpacity > 0.01) {
       ctx.save();
       ctx.globalAlpha = alpha * cam.cursorOpacity;
-      drawCursor(ctx, cx, cy, unit * 1.45 * project.cursor_scale * cam.cursorClickScale);
+      drawCursor(
+        ctx,
+        cx,
+        cy,
+        unit * 1.45 * project.cursor_scale * cam.cursorClickScale,
+        project.cursor_style ?? "default",
+      );
       ctx.restore();
     }
   }
@@ -496,63 +598,69 @@ export function drawVideoComposite(
 
   const wc = project.webcam ?? DEFAULT_WEBCAM;
   if (wc.enabled) {
-    const shrink = computeWebcamBubbleScale(cam.scale, wc.auto_shrink_on_zoom);
-    const r = anchoredBubbleRect(outW, outH, wc, shrink);
-    const corner =
-      wc.shape === "circle" ? r.size / 2 : wc.shape === "squircle" ? r.size * 0.28 : r.size * 0.14;
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.shadowColor = "rgba(0,0,0,0.4)";
-    ctx.shadowBlur = 24 * k;
-    ctx.shadowOffsetY = 8 * k;
-    ctx.beginPath();
-    ctx.roundRect(r.x, r.y, r.size, r.size, corner);
-    ctx.fillStyle = "#151517";
-    ctx.fill();
-    ctx.restore();
-
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.beginPath();
-    ctx.roundRect(r.x, r.y, r.size, r.size, corner);
-    ctx.clip();
-    const cropZoom = Math.max(1, Math.min(2.5, wc.crop_zoom ?? 1));
-    const cropX = Math.max(-0.5, Math.min(0.5, wc.crop_x ?? 0));
-    const cropY = Math.max(-0.5, Math.min(0.5, wc.crop_y ?? 0));
-    const cx = r.x + r.size / 2;
-    const cy = r.y + r.size / 2;
-    ctx.translate(cx + cropX * r.size * (cropZoom - 1), cy + cropY * r.size * (cropZoom - 1));
-    ctx.scale(cropZoom, cropZoom);
-    ctx.translate(-cx, -cy);
-    const wv = media.webcam;
-    if (wv && wv.readyState >= 2 && wv.videoWidth > 0) {
-      const side = Math.min(wv.videoWidth, wv.videoHeight);
-      const sx = (wv.videoWidth - side) / 2;
-      const sy = (wv.videoHeight - side) / 2;
-      if (wc.mirror) {
-        ctx.translate(r.x + r.size, r.y);
-        ctx.scale(-1, 1);
-        ctx.drawImage(wv, sx, sy, side, side, 0, 0, r.size, r.size);
-      } else {
-        ctx.drawImage(wv, sx, sy, side, side, r.x, r.y, r.size, r.size);
-      }
-    } else {
-      drawCameraPlaceholder(ctx, r.x, r.y, r.size);
-    }
-    ctx.restore();
-
-    if (wc.border) {
+    const wl = webcamLayoutAt(outW, outH, wc, tMs, cam.scale);
+    if (wl.opacity > 0.005) {
+      const corner = Math.min(wl.radius, wl.w / 2, wl.h / 2);
       ctx.save();
-      ctx.globalAlpha = alpha;
+      ctx.globalAlpha = alpha * wl.opacity;
+      ctx.shadowColor = "rgba(0,0,0,0.4)";
+      ctx.shadowBlur = 24 * k;
+      ctx.shadowOffsetY = 8 * k;
       ctx.beginPath();
-      ctx.roundRect(r.x + 0.75, r.y + 0.75, r.size - 1.5, r.size - 1.5, Math.max(0, corner - 0.75));
-      ctx.strokeStyle = "rgba(255,255,255,0.22)";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+      ctx.roundRect(wl.x, wl.y, wl.w, wl.h, corner);
+      ctx.fillStyle = "#151517";
+      ctx.fill();
       ctx.restore();
+
+      ctx.save();
+      ctx.globalAlpha = alpha * wl.opacity;
+      ctx.beginPath();
+      ctx.roundRect(wl.x, wl.y, wl.w, wl.h, corner);
+      ctx.clip();
+      const cropZoom = Math.max(1, Math.min(2.5, wc.crop_zoom ?? 1));
+      const cropX = Math.max(-0.5, Math.min(0.5, wc.crop_x ?? 0));
+      const cropY = Math.max(-0.5, Math.min(0.5, wc.crop_y ?? 0));
+      const cx = wl.x + wl.w / 2;
+      const cy = wl.y + wl.h / 2;
+      ctx.translate(cx + cropX * wl.w * (cropZoom - 1), cy + cropY * wl.h * (cropZoom - 1));
+      ctx.scale(cropZoom, cropZoom);
+      ctx.translate(-cx, -cy);
+      const wv = media.webcam;
+      if (wv && wv.readyState >= 2 && wv.videoWidth > 0) {
+        const boxAspect = wl.w / Math.max(1, wl.h);
+        const vidAspect = wv.videoWidth / Math.max(1, wv.videoHeight);
+        let sw = wv.videoWidth;
+        let sh = wv.videoHeight;
+        if (vidAspect > boxAspect) sw = wv.videoHeight * boxAspect;
+        else sh = wv.videoWidth / boxAspect;
+        const sx = (wv.videoWidth - sw) / 2;
+        const sy = (wv.videoHeight - sh) / 2;
+        if (wc.mirror) {
+          ctx.translate(wl.x + wl.w, wl.y);
+          ctx.scale(-1, 1);
+          ctx.drawImage(wv, sx, sy, sw, sh, 0, 0, wl.w, wl.h);
+        } else {
+          ctx.drawImage(wv, sx, sy, sw, sh, wl.x, wl.y, wl.w, wl.h);
+        }
+      } else {
+        drawCameraPlaceholder(ctx, wl.x, wl.y, Math.max(wl.w, wl.h));
+      }
+      ctx.restore();
+
+      if (wc.border) {
+        ctx.save();
+        ctx.globalAlpha = alpha * wl.opacity;
+        ctx.beginPath();
+        ctx.roundRect(wl.x + 0.75, wl.y + 0.75, wl.w - 1.5, wl.h - 1.5, Math.max(0, corner - 0.75));
+        ctx.strokeStyle = "rgba(255,255,255,0.22)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
     }
   }
 
+  let hudBottomPad = 0;
   if (project.show_keystrokes && cam.activeKeystroke && cam.keystrokeAlpha > 0.005) {
     const unit = H / 1080;
     const fs = Math.round(22 * unit);
@@ -563,6 +671,7 @@ export function drawVideoComposite(
     const th = fs * 2;
     const kx = fx + (W - tw) / 2;
     const ky = fy + H - th - 36 * unit;
+    hudBottomPad = th + 14 * unit;
     ctx.fillStyle = "rgba(12,12,14,0.88)";
     ctx.beginPath();
     ctx.roundRect(kx, ky, tw, th, th / 2);
@@ -575,5 +684,52 @@ export function drawVideoComposite(
     ctx.textBaseline = "middle";
     ctx.fillText(cam.activeKeystroke, kx + tw / 2, ky + th / 2 + 1);
     ctx.restore();
+  }
+
+  if (project.show_captions) {
+    const cap = activeCaptionAt(tMs, project.captions);
+    if (cap && cap.alpha > 0.005) {
+      const unit = H / 1080;
+      const fs = Math.round(28 * unit);
+      ctx.save();
+      ctx.globalAlpha = alpha * cap.alpha;
+      ctx.font = `600 ${fs}px "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif`;
+      const words = cap.cue.words?.length
+        ? cap.cue.words.map((w) => w.word)
+        : cap.cue.text.split(/\s+/).filter(Boolean);
+      const spaceW = ctx.measureText(" ").width;
+      const widths = words.map((w) => ctx.measureText(w).width);
+      const textW = widths.reduce((acc, w) => acc + w, 0) + Math.max(0, words.length - 1) * spaceW;
+      const padX = fs * 1.1;
+      const boxW = Math.min(W * 0.9, textW + padX * 2);
+      const boxH = fs * 2.15;
+      const bx = fx + (W - boxW) / 2;
+      const by = fy + H - boxH - 40 * unit - hudBottomPad;
+      ctx.fillStyle = "rgba(10,11,15,0.86)";
+      ctx.beginPath();
+      ctx.roundRect(bx, by, boxW, boxH, fs * 0.62);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.16)";
+      ctx.lineWidth = Math.max(1, unit);
+      ctx.stroke();
+      let wx = bx + (boxW - textW) / 2;
+      const midY = by + boxH / 2 + 1;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (let i = 0; i < words.length; i++) {
+        const w = words[i] ?? "";
+        const ww = widths[i] ?? 0;
+        if (i === cap.activeWord) {
+          ctx.fillStyle = "rgba(10,132,255,0.92)";
+          ctx.beginPath();
+          ctx.roundRect(wx - fs * 0.24, by + boxH * 0.16, ww + fs * 0.48, boxH * 0.68, fs * 0.32);
+          ctx.fill();
+        }
+        ctx.fillStyle = i === cap.activeWord ? "#FFFFFF" : "#ECEEF4";
+        ctx.fillText(w, wx, midY);
+        wx += ww + spaceW;
+      }
+      ctx.restore();
+    }
   }
 }

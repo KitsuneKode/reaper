@@ -1,5 +1,5 @@
 import { type RefObject, useCallback, useMemo, useState } from "react";
-import { analyzeVideoRemote, renderAudioMixRemote } from "../../lib/bridge";
+import { analyzeVideoRemote, renderAudioMixRemote, transcribeVideoRemote } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { DEMO_SILENCES } from "../../lib/presets";
 import { DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
@@ -18,6 +18,7 @@ const isRecorded = (p: VideoProject) => !p.demo_mode && Boolean(p.video_path);
 export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: TaskDeps) {
   const [analyzing, setAnalyzing] = useState(false);
   const [mixing, setMixing] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
 
   const detectSilences = useCallback(async () => {
     const p = projectRef.current;
@@ -66,9 +67,70 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     }
   }, [bumpMix, projectRef, showNote, updateProject]);
 
+  const generateCaptions = useCallback(async () => {
+    const p = projectRef.current;
+    if (!isRecorded(p)) {
+      updateProject({
+        show_captions: true,
+        captions: [
+          {
+            id: "demo-cap-1",
+            start_ms: 400,
+            end_ms: 4200,
+            text: "Reaper renders ten-bit demos with zero bloat",
+            words: [
+              { word: "Reaper", start_ms: 400, end_ms: 950 },
+              { word: "renders", start_ms: 950, end_ms: 1550 },
+              { word: "ten-bit", start_ms: 1550, end_ms: 2150 },
+              { word: "demos", start_ms: 2150, end_ms: 2700 },
+              { word: "with", start_ms: 2700, end_ms: 3100 },
+              { word: "zero", start_ms: 3100, end_ms: 3650 },
+              { word: "bloat", start_ms: 3650, end_ms: 4200 },
+            ],
+          },
+          {
+            id: "demo-cap-2",
+            start_ms: 6800,
+            end_ms: 10600,
+            text: "Local AI captions stay completely private",
+            words: [
+              { word: "Local", start_ms: 6800, end_ms: 7400 },
+              { word: "AI", start_ms: 7400, end_ms: 7850 },
+              { word: "captions", start_ms: 7850, end_ms: 8600 },
+              { word: "stay", start_ms: 8600, end_ms: 9100 },
+              { word: "completely", start_ms: 9100, end_ms: 9900 },
+              { word: "private", start_ms: 9900, end_ms: 10600 },
+            ],
+          },
+        ],
+      });
+      showNote({ text: "Sample captions added" });
+      return;
+    }
+    setTranscribing(true);
+    try {
+      const res = await transcribeVideoRemote(p.id);
+      updateProject({
+        captions: res.captions,
+        show_captions: res.captions.length > 0,
+        ...(typeof res.revision === "number" ? { revision: res.revision } : {}),
+      });
+      showNote({
+        text:
+          res.captions.length > 0
+            ? `Generated ${res.captions.length} caption cues`
+            : "No speech detected in audio",
+      });
+    } catch (err) {
+      showNote({ text: errorText(err, "Transcription failed"), error: true });
+    } finally {
+      setTranscribing(false);
+    }
+  }, [projectRef, showNote, updateProject]);
+
   return useMemo(
-    () => ({ analyzing, mixing, detectSilences, masterMix }),
-    [analyzing, mixing, detectSilences, masterMix],
+    () => ({ analyzing, mixing, transcribing, detectSilences, masterMix, generateCaptions }),
+    [analyzing, mixing, transcribing, detectSilences, masterMix, generateCaptions],
   );
 }
 

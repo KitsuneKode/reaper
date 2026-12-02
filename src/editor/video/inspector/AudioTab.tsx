@@ -1,4 +1,4 @@
-import { FolderOpen, Music, Wand2, X } from "lucide-react";
+import { Captions, FolderOpen, Music, Trash2, Wand2, X } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -6,6 +6,7 @@ import { SliderField, SwitchRow } from "../../../components/fields";
 import { Hint } from "../../../components/hint";
 import { pickAudioFile } from "../../../lib/bridge";
 import { fileName } from "../../../lib/files";
+import { formatTimecode } from "../../../lib/spring";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 const percent = (v: number) => `${Math.round(v * 100)}%`;
@@ -243,6 +244,87 @@ function PreviewGroup({ player }: InspectorContext) {
   );
 }
 
+function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
+  const cues = project.captions ?? [];
+  const updateCueText = (id: string, text: string) => {
+    edits.updateProject({
+      captions: cues.map((c) => {
+        if (c.id !== id) return c;
+        const parts = text.split(/\s+/).filter(Boolean);
+        const dur = Math.max(120, c.end_ms - c.start_ms);
+        const words = parts.map((word, idx) => ({
+          word,
+          start_ms: Math.round(c.start_ms + (idx / Math.max(1, parts.length)) * dur),
+          end_ms: Math.round(c.start_ms + ((idx + 1) / Math.max(1, parts.length)) * dur),
+        }));
+        return { ...c, text, words };
+      }),
+    });
+  };
+  const removeCue = (id: string) => {
+    edits.updateProject({ captions: cues.filter((c) => c.id !== id) });
+  };
+  return (
+    <InspectorGroup
+      title="Captions"
+      aside={cues.length > 0 ? <InspNum>{cues.length}</InspNum> : undefined}
+    >
+      <SwitchRow
+        label="Show captions"
+        hint="Burned-in word-highlighted Geist captions"
+        checked={Boolean(project.show_captions)}
+        onChange={(v) => edits.updateProject({ show_captions: v })}
+      />
+      <Button
+        variant="secondary"
+        className="w-full"
+        disabled={tasks.transcribing}
+        onClick={() => void tasks.generateCaptions()}
+      >
+        {tasks.transcribing ? (
+          <Spinner data-icon="inline-start" />
+        ) : (
+          <Captions data-icon="inline-start" strokeWidth={1.75} />
+        )}
+        {tasks.transcribing
+          ? "Transcribing…"
+          : cues.length > 0
+            ? "Regenerate captions"
+            : "Generate local captions"}
+      </Button>
+      {cues.length > 0 && (
+        <ul className="insp-list">
+          {cues.slice(0, 12).map((cue) => (
+            <li key={cue.id} className="flex items-center gap-1">
+              <button
+                type="button"
+                className="shrink-0 text-xs ink-3 mono tnum"
+                onClick={() => player.seekTo(cue.start_ms)}
+              >
+                {formatTimecode(cue.start_ms)}
+              </button>
+              <input
+                aria-label={`Caption at ${formatTimecode(cue.start_ms)}`}
+                value={cue.text}
+                onChange={(e) => updateCueText(cue.id, e.target.value)}
+                className="h-7 min-w-0 flex-1 rounded-md bg-well px-2 text-xs text-ink-1 inset-ring inset-ring-line outline-none focus-visible:inset-ring-line-strong"
+              />
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Remove caption"
+                onClick={() => removeCue(cue.id)}
+              >
+                <Trash2 strokeWidth={1.75} />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </InspectorGroup>
+  );
+}
+
 export function AudioTab(ctx: InspectorContext) {
   return (
     <>
@@ -250,6 +332,7 @@ export function AudioTab(ctx: InspectorContext) {
       <LevelsGroup {...ctx} />
       <MusicGroup {...ctx} />
       <StudioMixGroup {...ctx} />
+      <CaptionsGroup {...ctx} />
       <PreviewGroup {...ctx} />
     </>
   );

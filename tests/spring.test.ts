@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  activeCaptionAt,
   chapterTitleAt,
   computeWebcamBubbleScale,
   cursorClickScaleAndOpacity,
@@ -12,9 +13,16 @@ import {
   isRealClick,
   sampleCursorAt,
   skipCutAt,
+  speedAtSourceMs,
   transitionOpacityAt,
+  webcamLayoutAt,
 } from "../src/lib/spring";
-import type { CursorSample, ZoomKeyframe } from "../src/lib/types";
+import {
+  type CursorSample,
+  DEFAULT_WEBCAM,
+  type VideoTrimRange,
+  type ZoomKeyframe,
+} from "../src/lib/types";
 
 describe("Reaper spring & camera motion", () => {
   test("evaluateZoomAt smoothly ramps in, holds at peak, and eases out", () => {
@@ -126,5 +134,49 @@ describe("Reaper spring & camera motion", () => {
     expect(cursorTrackOf(mixed).clicksMs).toEqual([400]);
     expect(sampleCursorAt(620, mixed, false).ripple).toBeCloseTo(220 / 550, 5);
     expect(cursorClickScaleAndOpacity(420, mixed).clickScale).toBeLessThan(1);
+  });
+
+  test("speed ramps, webcam layout keyframes, and active captions match shader logic", () => {
+    const trim: VideoTrimRange = {
+      start_ms: 0,
+      end_ms: 10000,
+      cuts: [],
+      speed: 1,
+      speed_ramps: [{ id: "r1", start_ms: 2000, end_ms: 5000, speed: 4 }],
+    };
+    expect(speedAtSourceMs(1000, trim)).toBe(1);
+    expect(speedAtSourceMs(3000, trim)).toBe(4);
+    expect(speedAtSourceMs(6000, trim)).toBe(1);
+
+    const wc = {
+      ...DEFAULT_WEBCAM,
+      enabled: true,
+      keyframes: [
+        { id: "k1", start_ms: 0, end_ms: 2000, mode: "fullscreen" as const },
+        { id: "k2", start_ms: 4000, end_ms: 6000, mode: "hidden" as const },
+      ],
+    };
+    const fs = webcamLayoutAt(1920, 1080, wc, 1000, 1);
+    expect(fs.w).toBeGreaterThan(1800);
+    expect(fs.h).toBeGreaterThan(1000);
+    const hidden = webcamLayoutAt(1920, 1080, wc, 5000, 1);
+    expect(hidden.opacity).toBeLessThan(0.01);
+
+    const cues = [
+      {
+        id: "c1",
+        start_ms: 500,
+        end_ms: 2500,
+        text: "Hello Reaper",
+        words: [
+          { word: "Hello", start_ms: 500, end_ms: 1400 },
+          { word: "Reaper", start_ms: 1400, end_ms: 2500 },
+        ],
+      },
+    ];
+    expect(activeCaptionAt(200, cues)).toBeNull();
+    const active = activeCaptionAt(1800, cues);
+    expect(active?.activeWord).toBe(1);
+    expect(active?.alpha).toBeCloseTo(1, 3);
   });
 });

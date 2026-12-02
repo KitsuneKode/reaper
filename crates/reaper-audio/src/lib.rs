@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use ebur128::{EbuR128, Mode};
 use nnnoiseless::DenoiseState;
-pub use reaper_scene::EditDecisionList;
+pub use reaper_scene::{EditDecisionList, SpeedRamp};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
@@ -393,9 +393,39 @@ fn encode_opus_from_f32(
         "-i",
         "pipe:0",
     ]);
-    if let Some(tempo) = atempo_filter(edl.speed)? {
+    let duration = edl.output_duration_ms as f64 / 1000.0;
+    if edl.has_variable_speed() {
+        let timed = edl.effective_timed_segments();
+        let mut fc = Vec::new();
+        let mut labels = String::new();
+        let mut offset_ms = 0u64;
+        for (i, &(a, b, seg_speed)) in timed.iter().enumerate() {
+            let len_ms = b.saturating_sub(a);
+            if len_ms == 0 {
+                continue;
+            }
+            let s0 = offset_ms as f64 / 1000.0;
+            let s1 = (offset_ms + len_ms) as f64 / 1000.0;
+            offset_ms += len_ms;
+            let tempo = atempo_filter(seg_speed)?;
+            let tempo_clause = tempo
+                .as_deref()
+                .map(|t| format!(",{t}"))
+                .unwrap_or_default();
+            fc.push(format!(
+                "[0:a]atrim=start={s0:.6}:end={s1:.6},asetpts=PTS-STARTPTS{tempo_clause}[s{i}]"
+            ));
+            labels.push_str(&format!("[s{i}]"));
+        }
+        let seg_count = fc.len();
+        if seg_count > 0 {
+            fc.push(format!(
+                "{labels}concat=n={seg_count}:v=0:a=1,apad,atrim=duration={duration:.3}[aout]"
+            ));
+            cmd.args(["-filter_complex", &fc.join(";"), "-map", "[aout]"]);
+        }
+    } else if let Some(tempo) = atempo_filter(edl.speed)? {
         // atempo can leave a partial window at the end. Keep the EDL's output boundary.
-        let duration = edl.output_duration_ms as f64 / 1000.0;
         let filter = format!("{tempo},apad,atrim=duration={duration:.3}");
         cmd.args(["-af", &filter]);
     }

@@ -1,4 +1,5 @@
 import type {
+  CaptionCue,
   CursorSample,
   EasingStyle,
   KeystrokeEvent,
@@ -431,6 +432,119 @@ export function evaluateCamera(
     activeKeystroke,
     keystrokeAlpha,
   };
+}
+
+export function speedAtSourceMs(tMs: number, trim: VideoTrimRange): number {
+  const ramps = trim.speed_ramps;
+  if (ramps && ramps.length > 0) {
+    for (let i = ramps.length - 1; i >= 0; i--) {
+      const r = ramps[i];
+      if (r && r.end_ms > r.start_ms && tMs >= r.start_ms && tMs < r.end_ms) {
+        return Math.max(0.25, Math.min(8, r.speed));
+      }
+    }
+  }
+  return Math.max(0.25, Math.min(4, trim.speed));
+}
+
+export interface WebcamLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  radius: number;
+  opacity: number;
+}
+
+export function webcamLayoutAt(
+  outW: number,
+  outH: number,
+  wc: WebcamConfig,
+  tMs: number,
+  zoomScale: number,
+): WebcamLayout {
+  const shrink = computeWebcamBubbleScale(zoomScale, wc.auto_shrink_on_zoom);
+  const r = anchoredBubbleRect(outW, outH, wc, shrink);
+  const baseRadius =
+    wc.shape === "circle" ? r.size / 2 : wc.shape === "squircle" ? r.size * 0.28 : r.size * 0.14;
+  const kfs = wc.keyframes;
+  if (!kfs || kfs.length === 0) {
+    return { x: r.x, y: r.y, w: r.size, h: r.size, radius: baseRadius, opacity: 1 };
+  }
+  let bestMode: string | null = null;
+  let bestW = 0;
+  for (const kf of kfs) {
+    if (tMs < kf.start_ms || tMs > kf.end_ms || kf.end_ms <= kf.start_ms) continue;
+    const dur = Math.max(160, kf.end_ms - kf.start_ms);
+    const ramp = Math.min(480, dur * 0.3);
+    let w = 1;
+    if (tMs < kf.start_ms + ramp) w = springProgress((tMs - kf.start_ms) / ramp, "smooth");
+    else if (tMs > kf.end_ms - ramp) w = springProgress((kf.end_ms - tMs) / ramp, "smooth");
+    if (w > bestW) {
+      bestW = w;
+      bestMode = kf.mode;
+    }
+  }
+  if (!bestMode) {
+    return { x: r.x, y: r.y, w: r.size, h: r.size, radius: baseRadius, opacity: 1 };
+  }
+  const lerp = (a: number, b: number) => a + (b - a) * bestW;
+  const margin = Math.max(12, Math.min(36, Math.min(outW, outH) * 0.035));
+  if (bestMode === "fullscreen") {
+    return {
+      x: lerp(r.x, margin),
+      y: lerp(r.y, margin),
+      w: lerp(r.size, Math.max(2, outW - margin * 2)),
+      h: lerp(r.size, Math.max(2, outH - margin * 2)),
+      radius: lerp(baseRadius, 20),
+      opacity: 1,
+    };
+  }
+  if (bestMode === "split") {
+    const panelW = Math.max(2, outW * 0.38 - margin);
+    return {
+      x: lerp(r.x, outW - panelW - margin),
+      y: lerp(r.y, margin),
+      w: lerp(r.size, panelW),
+      h: lerp(r.size, Math.max(2, outH - margin * 2)),
+      radius: lerp(baseRadius, 18),
+      opacity: 1,
+    };
+  }
+  if (bestMode === "hidden") {
+    return {
+      x: r.x,
+      y: r.y,
+      w: r.size,
+      h: r.size,
+      radius: baseRadius,
+      opacity: Math.max(0, Math.min(1, 1 - bestW)),
+    };
+  }
+  return { x: r.x, y: r.y, w: r.size, h: r.size, radius: baseRadius, opacity: 1 };
+}
+
+export interface ActiveCaption {
+  cue: CaptionCue;
+  activeWord: number;
+  alpha: number;
+}
+
+export function activeCaptionAt(
+  tMs: number,
+  captions: readonly CaptionCue[] | undefined,
+): ActiveCaption | null {
+  if (!captions || captions.length === 0) return null;
+  const cue = captions.find(
+    (c) => c.text.trim().length > 0 && tMs >= c.start_ms && tMs <= c.end_ms,
+  );
+  if (!cue) return null;
+  const fadeIn = Math.max(0, Math.min(1, (tMs - cue.start_ms) / 90));
+  const fadeOut = Math.max(0, Math.min(1, (cue.end_ms - tMs) / 90));
+  const f = Math.min(fadeIn, fadeOut);
+  const words = cue.words ?? [];
+  const activeWord = words.findIndex((w) => tMs >= w.start_ms && tMs <= w.end_ms);
+  return { cue, activeWord, alpha: f * f * (3 - 2 * f) };
 }
 
 export function formatTimecode(ms: number): string {

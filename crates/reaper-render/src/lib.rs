@@ -1,7 +1,11 @@
 use ab_glyph::{point, Font, FontRef, InvalidFont, ScaleFont, VariableFont};
 use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use reaper_core::{project::WebcamConfig, telemetry::KeystrokeEvent};
+use reaper_core::{
+    project::{CaptionCue, WebcamConfig},
+    telemetry::KeystrokeEvent,
+};
+use reaper_scene::critically_damped_progress;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::{mpsc, OnceLock};
@@ -16,6 +20,7 @@ pub struct CompositorUniforms {
     pub vel_params: [f32; 4],
     pub cursor_params: [f32; 4],
     pub cursor_fx: [f32; 4],
+    pub cursor_vel: [f32; 4],
     pub backdrop_params: [f32; 4],
     pub shadow_params: [f32; 4],
     pub color_a: [f32; 4],
@@ -24,11 +29,43 @@ pub struct CompositorUniforms {
     pub webcam_rect: [f32; 4],
     pub webcam_flags: [f32; 4],
     pub webcam_crop: [f32; 4],
+    pub webcam_fx: [f32; 4],
     pub hud_rect: [f32; 4],
+    pub caption_rect: [f32; 4],
     pub hud_alpha: f32,
     pub scene_alpha: f32,
     pub browser_bar_height: f32,
-    pub _pad1: f32,
+    pub caption_alpha: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputBitDepth {
+    #[default]
+    Eight,
+    Ten,
+}
+
+impl OutputBitDepth {
+    /// Bytes per pixel written by `read_frame_rgba` (`rgba` = 4, `rgba64le` = 8).
+    pub fn output_bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::Eight => 4,
+            Self::Ten => 8,
+        }
+    }
+
+    fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Eight => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Ten => wgpu::TextureFormat::Rgb10a2Unorm,
+        }
+    }
+}
+
+#[inline]
+fn expand_10bit_to_16bit(v: u32) -> u16 {
+    let v = v & 0x3ff;
+    ((v << 6) | (v >> 4)) as u16
 }
 
 /// How the area around the frame is painted, as `paintBackdrop` in `src/editor/composite.ts`.
@@ -38,15 +75,17 @@ pub enum BackdropKind {
     Gradient,
     Solid,
     Transparent,
+    Image,
 }
 
 impl BackdropKind {
-    /// `"solid"` and `"transparent"` are their own kinds; `"gradient"`, `"mesh"` and
+    /// `"solid"`, `"transparent"`, and `"image"` are their own kinds; `"gradient"`, `"mesh"` and
     /// anything else paint the three-stop gradient, as the preview does.
     pub fn parse(kind: &str) -> Self {
         match kind {
             "solid" => Self::Solid,
             "transparent" => Self::Transparent,
+            "image" => Self::Image,
             _ => Self::Gradient,
         }
     }
@@ -56,6 +95,7 @@ impl BackdropKind {
             Self::Gradient => 0.0,
             Self::Solid => 1.0,
             Self::Transparent => 2.0,
+            Self::Image => 3.0,
         }
     }
 }
@@ -74,7 +114,10 @@ pub struct FrameRenderParams<'a> {
     pub radius: f32,
     /// Frame shadow strength (0 is none): opacity `0.18 + 0.5 s`, blur `64 s` px, drop `22 s` px.
     pub shadow: f32,
+    pub frame_tilt: f32,
     pub backdrop_kind: BackdropKind,
+    pub backdrop_image: Option<RgbaFrame<'a>>,
+    pub backdrop_blur: f32,
     pub halftone: bool,
     pub grad_angle_deg: f32,
     pub color_a: [f32; 3],
@@ -89,6 +132,9 @@ pub struct FrameRenderParams<'a> {
     pub vel_scale: f32,
     pub cursor_x: f32,
     pub cursor_y: f32,
+    pub cursor_vel_x_uv: f32,
+    pub cursor_vel_y_uv: f32,
+    pub cursor_shape: u8,
     pub cursor_scale: f32,
     pub cursor_click_scale: f32,
     pub cursor_opacity: f32,
@@ -96,8 +142,10 @@ pub struct FrameRenderParams<'a> {
     pub ripple_progress: Option<f32>,
     pub frame_index: u32,
     pub scene_alpha: f32,
+    pub source_t_ms: f64,
     pub webcam: Option<WebcamFrame<'a>>,
     pub hud: Option<ActiveKeystroke<'a>>,
+    pub caption: Option<ActiveCaption<'a>>,
 }
 
 pub const BROWSER_BAR_RATIO: f32 = 0.026;
@@ -119,7 +167,20 @@ pub struct WebcamFrame<'a> {
     pub config: &'a WebcamConfig,
 }
 
-fn webcam_rect(config: &WebcamConfig, width: f32, height: f32, zoom: f32) -> [f32; 4] {
+#[derive(Debug, Clone, Copy)]
+pub struct WebcamLayout {
+    pub rect: [f32; 4],
+    pub radius: f32,
+    pub opacity: f32,
+}
+
+pub fn webcam_layout_at(
+    config: &WebcamConfig,
+    source_t_ms: f64,
+    width: f32,
+    height: f32,
+    zoom: f32,
+) -> WebcamLayout {
     let full = (height * config.size.clamp(0.1, 0.36) as f32).round();
     let size = if config.auto_shrink_on_zoom && zoom > 1.02 {
         full * (1.0 - 0.32 * ((zoom - 1.0) / 0.85).min(1.0))
@@ -136,17 +197,124 @@ fn webcam_rect(config: &WebcamConfig, width: f32, height: f32, zoom: f32) -> [f3
             start
         }
     };
-    let radius = match config.shape.as_str() {
+    let radius_frac = match config.shape.as_str() {
         "circle" => 0.5,
         "squircle" => 0.28,
         _ => 0.14,
     };
-    [
+    let base_rect = [
         anchor(config.x, width),
         anchor(config.y, height),
         size,
-        size * radius,
-    ]
+        size,
+    ];
+    let base_radius = size * radius_frac;
+
+    let mut best: Option<(&str, f32)> = None;
+    for kf in &config.keyframes {
+        let s = kf.start_ms as f64;
+        let e = kf.end_ms as f64;
+        if source_t_ms < s || source_t_ms > e || e <= s {
+            continue;
+        }
+        let dur = (e - s).max(160.0);
+        let ramp = 480.0f64.min(dur * 0.30);
+        let w = if source_t_ms < s + ramp {
+            critically_damped_progress((source_t_ms - s) / ramp, 8.0)
+        } else if source_t_ms > e - ramp {
+            critically_damped_progress((e - source_t_ms) / ramp, 8.0)
+        } else {
+            1.0
+        } as f32;
+        if best.is_none_or(|(_, bw)| w > bw) {
+            best = Some((kf.mode.as_str(), w));
+        }
+    }
+
+    let Some((mode, w)) = best else {
+        return WebcamLayout {
+            rect: base_rect,
+            radius: base_radius,
+            opacity: 1.0,
+        };
+    };
+
+    let lerp = |a: f32, b: f32| a + (b - a) * w;
+    let margin = (width.min(height) * 0.035).clamp(12.0, 36.0);
+    match mode {
+        "fullscreen" => {
+            let target = [
+                margin,
+                margin,
+                (width - margin * 2.0).max(2.0),
+                (height - margin * 2.0).max(2.0),
+            ];
+            WebcamLayout {
+                rect: [
+                    lerp(base_rect[0], target[0]),
+                    lerp(base_rect[1], target[1]),
+                    lerp(base_rect[2], target[2]),
+                    lerp(base_rect[3], target[3]),
+                ],
+                radius: lerp(base_radius, 20.0),
+                opacity: 1.0,
+            }
+        }
+        "split" => {
+            let panel_w = (width * 0.38 - margin).max(2.0);
+            let target = [
+                width - panel_w - margin,
+                margin,
+                panel_w,
+                (height - margin * 2.0).max(2.0),
+            ];
+            WebcamLayout {
+                rect: [
+                    lerp(base_rect[0], target[0]),
+                    lerp(base_rect[1], target[1]),
+                    lerp(base_rect[2], target[2]),
+                    lerp(base_rect[3], target[3]),
+                ],
+                radius: lerp(base_radius, 18.0),
+                opacity: 1.0,
+            }
+        }
+        "hidden" => WebcamLayout {
+            rect: base_rect,
+            radius: base_radius,
+            opacity: (1.0 - w).clamp(0.0, 1.0),
+        },
+        _ => WebcamLayout {
+            rect: base_rect,
+            radius: base_radius,
+            opacity: 1.0,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveCaption<'a> {
+    pub cue: &'a CaptionCue,
+    pub active_word: Option<usize>,
+    pub alpha: f32,
+}
+
+pub fn active_caption(cues: &[CaptionCue], source_ms: f64) -> Option<ActiveCaption<'_>> {
+    let cue = cues.iter().find(|c| {
+        !c.text.trim().is_empty() && source_ms >= c.start_ms as f64 && source_ms <= c.end_ms as f64
+    })?;
+    let fade_in = ((source_ms - cue.start_ms as f64) / 90.0).clamp(0.0, 1.0);
+    let fade_out = ((cue.end_ms as f64 - source_ms) / 90.0).clamp(0.0, 1.0);
+    let fade = fade_in.min(fade_out);
+    let active_word = cue
+        .words
+        .iter()
+        .position(|w| source_ms >= w.start_ms as f64 && source_ms <= w.end_ms as f64);
+    Some(ActiveCaption {
+        cue,
+        active_word,
+        alpha: (fade * fade * (3.0 - 2.0 * fade)) as f32,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -259,6 +427,161 @@ fn rasterize_pill(label: &str, font_px: u32, max_width: u32) -> Result<(u32, u32
     Ok((width, height, pixels))
 }
 
+fn rasterize_caption_pill(
+    cue: &CaptionCue,
+    active_word: Option<usize>,
+    font_px: u32,
+    max_width: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    const GEIST: &[u8] = include_bytes!("../../../assets/fonts/Geist.ttf");
+    static CAP_FONT: OnceLock<Result<FontRef<'static>, InvalidFont>> = OnceLock::new();
+    let font = CAP_FONT
+        .get_or_init(|| {
+            let mut font = FontRef::try_from_slice(GEIST)?;
+            font.set_variation(b"wght", 650.0);
+            Ok(font)
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("loading Geist caption font: {e}"))?;
+    let size = font_px.max(1) as f32;
+    let max_width = max_width.max(1);
+    let scale =
+        font.as_scaled(size * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0));
+    let pad_x = size * 1.1;
+    let text_limit = (max_width as f32 - pad_x * 2.0).max(size);
+
+    let words: Vec<&str> = if cue.words.is_empty() {
+        cue.text.split_whitespace().collect()
+    } else {
+        cue.words.iter().map(|w| w.word.as_str()).collect()
+    };
+    let space_w = scale.h_advance(scale.glyph_id(' '));
+
+    struct LaidWord {
+        glyphs: Vec<(ab_glyph::GlyphId, f32)>,
+        x0: f32,
+        x1: f32,
+        highlighted: bool,
+    }
+    let mut laid = Vec::new();
+    let mut cursor_x = 0.0f32;
+    for (idx, word) in words.iter().enumerate() {
+        if idx > 0 {
+            cursor_x += space_w;
+        }
+        let word_start = cursor_x;
+        let mut glyphs = Vec::new();
+        let mut prev = None;
+        for ch in word.chars() {
+            let id = scale.glyph_id(ch);
+            let gx = cursor_x + prev.map_or(0.0, |p| scale.kern(p, id));
+            let end = gx + scale.h_advance(id);
+            if end > text_limit && !laid.is_empty() {
+                break;
+            }
+            glyphs.push((id, gx));
+            cursor_x = end;
+            prev = Some(id);
+        }
+        if !glyphs.is_empty() {
+            laid.push(LaidWord {
+                glyphs,
+                x0: word_start,
+                x1: cursor_x,
+                highlighted: active_word == Some(idx),
+            });
+        }
+        if cursor_x >= text_limit {
+            break;
+        }
+    }
+
+    let total_text_w = laid.last().map_or(0.0, |w| w.x1);
+    let width = ((total_text_w + pad_x * 2.0).ceil() as u32).clamp(1, max_width);
+    let height = ((size * 2.15).ceil() as u32).max(2);
+    let cx = width as f32 * 0.5;
+    let cy = height as f32 * 0.5;
+    let radius = (size * 0.62).min(cx.min(cy));
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+
+    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = (i % width as usize) as f32 + 0.5;
+        let y = (i / width as usize) as f32 + 0.5;
+        let dx = ((x - cx).abs() - (cx - radius)).max(0.0);
+        let dy = ((y - cy).abs() - (cy - radius)).max(0.0);
+        let dist = dx.hypot(dy) - radius;
+        let coverage = (0.5 - dist).clamp(0.0, 1.0);
+        let fill = coverage * 0.86;
+        let border = (coverage - (-0.5 - dist).clamp(0.0, 1.0)) * 0.16;
+        for (dst, channel) in pixel.iter_mut().zip([10.0, 11.0, 15.0, 255.0]) {
+            *dst = (channel * fill * (1.0 - border) + 255.0 * border).round() as u8;
+        }
+    }
+
+    let left = (width as f32 - total_text_w) * 0.5;
+    let baseline = cy + 1.0 + (scale.ascent() + scale.descent()) * 0.5;
+
+    // Draw subtle iOS-blue highlight capsule behind the active spoken word
+    for word in &laid {
+        if !word.highlighted {
+            continue;
+        }
+        let hx0 = (left + word.x0 - size * 0.26).max(2.0);
+        let hx1 = (left + word.x1 + size * 0.26).min(width as f32 - 2.0);
+        let hy0 = (cy - size * 0.72).max(2.0);
+        let hy1 = (cy + size * 0.72).min(height as f32 - 2.0);
+        let hcx = (hx0 + hx1) * 0.5;
+        let hcy = (hy0 + hy1) * 0.5;
+        let hrx = ((hx1 - hx0) * 0.5).max(1.0);
+        let hry = ((hy1 - hy0) * 0.5).max(1.0);
+        let hr = (size * 0.34).min(hrx.min(hry));
+        for y in (hy0.floor() as usize)..=(hy1.ceil() as usize).min(height as usize - 1) {
+            for x in (hx0.floor() as usize)..=(hx1.ceil() as usize).min(width as usize - 1) {
+                let dx = ((x as f32 + 0.5 - hcx).abs() - (hrx - hr)).max(0.0);
+                let dy = ((y as f32 + 0.5 - hcy).abs() - (hry - hr)).max(0.0);
+                let dist = dx.hypot(dy) - hr;
+                let a = (0.5 - dist).clamp(0.0, 1.0) * 0.92;
+                if a > 0.001 {
+                    let off = (y * width as usize + x) * 4;
+                    for (dst, channel) in pixels[off..off + 4]
+                        .iter_mut()
+                        .zip([10.0, 132.0, 255.0, 255.0])
+                    {
+                        *dst = (f32::from(*dst) * (1.0 - a) + channel * a).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    for word in laid {
+        let ink = if word.highlighted {
+            [255.0, 255.0, 255.0, 255.0]
+        } else {
+            [236.0, 238.0, 244.0, 255.0]
+        };
+        for (id, x) in word.glyphs {
+            let glyph = id.with_scale_and_position(scale.scale(), point(left + x, baseline));
+            let Some(outline) = font.outline_glyph(glyph) else {
+                continue;
+            };
+            let bounds = outline.px_bounds();
+            outline.draw(|gx, gy, coverage| {
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                if (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
+                    let offset = (py as usize * width as usize + px as usize) * 4;
+                    let alpha = coverage.clamp(0.0, 1.0);
+                    for (dst, channel) in pixels[offset..offset + 4].iter_mut().zip(ink) {
+                        *dst = (f32::from(*dst) * (1.0 - alpha) + channel * alpha).round() as u8;
+                    }
+                }
+            });
+        }
+    }
+    Ok((width, height, pixels))
+}
+
 fn sampled_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
@@ -324,6 +647,8 @@ struct FrameBindings {
     screen: wgpu::TextureView,
     webcam: wgpu::TextureView,
     hud: wgpu::TextureView,
+    backdrop: wgpu::TextureView,
+    caption: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
 }
 
@@ -338,6 +663,7 @@ pub struct GpuCompositor {
     uniform_buf: wgpu::Buffer,
     out_width: u32,
     out_height: u32,
+    bit_depth: OutputBitDepth,
     target_tex: wgpu::Texture,
     target_view: wgpu::TextureView,
     readback_bufs: [wgpu::Buffer; 2],
@@ -349,16 +675,32 @@ pub struct GpuCompositor {
     dummy: wgpu::TextureView,
     screen: wgpu::TextureView,
     webcam: wgpu::TextureView,
+    backdrop: wgpu::TextureView,
+    backdrop_uploaded: bool,
     hud_font_px: u32,
     hud_cache: HashMap<String, wgpu::TextureView>,
+    caption_font_px: u32,
+    caption_cache: HashMap<(String, Option<usize>), wgpu::TextureView>,
 }
 
 impl GpuCompositor {
     pub fn new(out_width: u32, out_height: u32) -> Result<Self> {
-        pollster::block_on(Self::new_async(out_width, out_height))
+        Self::new_with_depth(out_width, out_height, OutputBitDepth::Eight)
     }
 
-    async fn new_async(out_width: u32, out_height: u32) -> Result<Self> {
+    pub fn new_with_depth(
+        out_width: u32,
+        out_height: u32,
+        requested_depth: OutputBitDepth,
+    ) -> Result<Self> {
+        pollster::block_on(Self::new_async(out_width, out_height, requested_depth))
+    }
+
+    async fn new_async(
+        out_width: u32,
+        out_height: u32,
+        requested_depth: OutputBitDepth,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -370,6 +712,8 @@ impl GpuCompositor {
             .await
             .map_err(|e| anyhow!("no Vulkan GPU adapter found: {e}"))?;
         let adapter_name = adapter.get_info().name.clone();
+
+        let bit_depth = requested_depth;
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -410,6 +754,8 @@ impl GpuCompositor {
                 texture_binding(1),
                 texture_binding(3),
                 texture_binding(4),
+                texture_binding(5),
+                texture_binding(6),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -425,6 +771,7 @@ impl GpuCompositor {
             immediate_size: 0,
         });
 
+        let target_format = bit_depth.texture_format();
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("reaper-compositor-pipeline"),
             layout: Some(&pipeline_layout),
@@ -439,7 +786,7 @@ impl GpuCompositor {
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: target_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -477,11 +824,12 @@ impl GpuCompositor {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: target_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
 
+        // Both Rgba8Unorm and Rgb10a2Unorm are 4 bytes per pixel in GPU memory.
         let unpadded = out_width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded.div_ceil(align) * align;
@@ -499,9 +847,13 @@ impl GpuCompositor {
         Ok(Self {
             screen: sampled_texture(&device, 1, 1),
             webcam: sampled_texture(&device, 1, 1),
+            backdrop: sampled_texture(&device, 1, 1),
+            backdrop_uploaded: false,
             dummy,
             hud_font_px: 0,
             hud_cache: HashMap::new(),
+            caption_font_px: 0,
+            caption_cache: HashMap::new(),
             device,
             queue,
             pipeline,
@@ -510,6 +862,7 @@ impl GpuCompositor {
             uniform_buf,
             out_width,
             out_height,
+            bit_depth,
             target_tex,
             target_view,
             readback_bufs,
@@ -525,6 +878,16 @@ impl GpuCompositor {
         &self.adapter_name
     }
 
+    pub fn output_bit_depth(&self) -> OutputBitDepth {
+        self.bit_depth
+    }
+
+    pub fn set_backdrop_image(&mut self, frame: RgbaFrame<'_>) -> Result<()> {
+        upload_frame(&self.device, &self.queue, &mut self.backdrop, frame)?;
+        self.backdrop_uploaded = true;
+        Ok(())
+    }
+
     pub fn render_frame_rgba(
         &mut self,
         src_rgba: &[u8],
@@ -537,7 +900,8 @@ impl GpuCompositor {
             "GPU readback queue already has pending frames"
         );
         self.submit_frame_rgba(src_rgba, src_width, src_height, params)?;
-        let mut out = Vec::with_capacity(self.out_width as usize * self.out_height as usize * 4);
+        let bpp = self.bit_depth.output_bytes_per_pixel() as usize;
+        let mut out = Vec::with_capacity(self.out_width as usize * self.out_height as usize * bpp);
         self.read_frame_rgba(&mut out)?;
         Ok(out)
     }
@@ -563,19 +927,26 @@ impl GpuCompositor {
                 height: src_height,
             },
         )?;
+        if let Some(bg_img) = params.backdrop_image {
+            upload_frame(&self.device, &self.queue, &mut self.backdrop, bg_img)?;
+            self.backdrop_uploaded = true;
+        }
         let webcam = params.webcam.filter(|cam| cam.config.enabled);
         let mut rect = [0.0; 4];
         let mut flags = [0.0; 4];
         let mut crop = [0.0; 4];
+        let mut wc_fx = [0.0; 4];
         if let Some(camera) = webcam {
             upload_frame(&self.device, &self.queue, &mut self.webcam, camera.image)?;
             let cfg = camera.config;
-            rect = webcam_rect(
+            let layout = webcam_layout_at(
                 cfg,
+                params.source_t_ms,
                 self.out_width as f32,
                 self.out_height as f32,
                 params.scale,
             );
+            rect = layout.rect;
             flags = [
                 1.0,
                 u8::from(cfg.mirror) as f32,
@@ -586,8 +957,9 @@ impl GpuCompositor {
                 cfg.crop_x.clamp(-0.5, 0.5) as f32,
                 cfg.crop_y.clamp(-0.5, 0.5) as f32,
                 0.4,
-                0.0,
+                layout.radius,
             ];
+            wc_fx = [layout.opacity, cfg.bg_blur.clamp(0.0, 1.0) as f32, 0.0, 0.0];
         }
         let pad = params.padding.max(0.0);
         let [fw, mut fh] = params.content_size.unwrap_or([
@@ -637,17 +1009,73 @@ impl GpuCompositor {
                 hud_alpha = hud.alpha.clamp(0.0, 1.0);
             }
         }
+
+        let cap_font_px = (28.0 * unit).round().max(1.0) as u32;
+        if cap_font_px != self.caption_font_px {
+            self.caption_font_px = cap_font_px;
+            self.caption_cache.clear();
+        }
+        let mut caption_view = &self.dummy;
+        let mut caption_rect = [0.0; 4];
+        let mut caption_alpha = 0.0;
+        if let Some(cap) = params
+            .caption
+            .filter(|c| c.alpha > 0.0 && !c.cue.text.trim().is_empty())
+        {
+            let key = (cap.cue.id.clone(), cap.active_word);
+            if !self.caption_cache.contains_key(&key) {
+                if self.caption_cache.len() > 64 {
+                    self.caption_cache.clear();
+                }
+                let max_cap_w = ((fw * 0.88).round() as u32).clamp(64, self.out_width);
+                let (w, h, pixels) =
+                    rasterize_caption_pill(cap.cue, cap.active_word, cap_font_px, max_cap_w)?;
+                let mut view = self.dummy.clone();
+                upload_frame(
+                    &self.device,
+                    &self.queue,
+                    &mut view,
+                    RgbaFrame {
+                        pixels: &pixels,
+                        width: w,
+                        height: h,
+                    },
+                )?;
+                self.caption_cache.insert(key.clone(), view);
+            }
+            if let Some(view) = self.caption_cache.get(&key) {
+                let w = view.texture().width() as f32;
+                let h = view.texture().height() as f32;
+                let bottom_offset = if hud_alpha > 0.01 {
+                    hud_rect[3] + 50.0 * unit
+                } else {
+                    40.0 * unit
+                };
+                caption_view = view;
+                caption_rect = [fx + (fw - w) * 0.5, fy + fh - h - bottom_offset, w, h];
+                caption_alpha = cap.alpha.clamp(0.0, 1.0);
+            }
+        }
+
+        let effective_backdrop_kind =
+            if params.backdrop_kind == BackdropKind::Image && !self.backdrop_uploaded {
+                BackdropKind::Gradient
+            } else {
+                params.backdrop_kind
+            };
         let uniforms = CompositorUniforms {
             out_size: [self.out_width as f32, self.out_height as f32],
             _pad0: [0.0, 0.0],
             webcam_rect: rect,
             webcam_flags: flags,
             webcam_crop: crop,
+            webcam_fx: wc_fx,
             hud_rect,
+            caption_rect,
             hud_alpha,
             scene_alpha: params.scene_alpha.clamp(0.0, 1.0),
             browser_bar_height: bar,
-            _pad1: 0.0,
+            caption_alpha,
             frame_rect: [fx, fy, fw, fh],
             cam_params: [
                 params.scale,
@@ -655,7 +1083,12 @@ impl GpuCompositor {
                 params.center_y,
                 params.radius.max(0.0).min(fw.min(fh) / 2.0),
             ],
-            vel_params: [params.vel_x_uv, params.vel_y_uv, params.vel_scale, 0.0],
+            vel_params: [
+                params.vel_x_uv,
+                params.vel_y_uv,
+                params.vel_scale,
+                params.frame_tilt.clamp(0.0, 1.0),
+            ],
             cursor_params: [
                 params.cursor_x,
                 params.cursor_y,
@@ -666,10 +1099,20 @@ impl GpuCompositor {
                 params.cursor_click_scale.max(0.0),
                 params.cursor_opacity.clamp(0.0, 1.0),
                 params.ripple_progress.unwrap_or(-1.0),
-                0.0,
+                f32::from(params.cursor_shape),
+            ],
+            cursor_vel: [
+                params.cursor_vel_x_uv,
+                params.cursor_vel_y_uv,
+                if self.bit_depth == OutputBitDepth::Ten {
+                    1.0
+                } else {
+                    0.0
+                },
+                params.backdrop_blur.clamp(0.0, 1.0),
             ],
             backdrop_params: [
-                params.backdrop_kind.uniform(),
+                effective_backdrop_kind.uniform(),
                 if params.halftone { 1.0 } else { 0.0 },
                 (params.grad_angle_deg - 90.0).to_radians(),
                 params.frame_index as f32,
@@ -694,10 +1137,17 @@ impl GpuCompositor {
         } else {
             &self.dummy
         };
+        let backdrop_view = if self.backdrop_uploaded {
+            &self.backdrop
+        } else {
+            &self.dummy
+        };
         if self.bindings.as_ref().is_none_or(|bindings| {
             bindings.screen != self.screen
                 || bindings.webcam != *webcam_view
                 || bindings.hud != *hud_view
+                || bindings.backdrop != *backdrop_view
+                || bindings.caption != *caption_view
         }) {
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("reaper-compositor-bg"),
@@ -720,6 +1170,14 @@ impl GpuCompositor {
                         resource: wgpu::BindingResource::TextureView(hud_view),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(backdrop_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(caption_view),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
@@ -730,6 +1188,8 @@ impl GpuCompositor {
                 screen: self.screen.clone(),
                 webcam: webcam_view.clone(),
                 hud: hud_view.clone(),
+                backdrop: backdrop_view.clone(),
+                caption: caption_view.clone(),
                 bind_group,
             });
         }
@@ -826,11 +1286,39 @@ impl GpuCompositor {
                 .map_err(|e| anyhow!("gpu get_mapped_range failed: {e:?}"))?;
             let row_bytes = self.out_width as usize * 4;
             let stride = self.padded_bytes_per_row as usize;
-            if stride == row_bytes {
-                out.write_all(&mapped)?;
-            } else {
-                for row in mapped.chunks_exact(stride) {
-                    out.write_all(&row[..row_bytes])?;
+            match self.bit_depth {
+                OutputBitDepth::Eight => {
+                    if stride == row_bytes {
+                        out.write_all(&mapped)?;
+                    } else {
+                        for row in mapped.chunks_exact(stride) {
+                            out.write_all(&row[..row_bytes])?;
+                        }
+                    }
+                }
+                OutputBitDepth::Ten => {
+                    // Unpack Rgb10a2Unorm (4 B/px) into FFmpeg rgba64le (8 B/px, true 10-bit RGB).
+                    let mut row_out = vec![0u8; self.out_width as usize * 8];
+                    for row in mapped.chunks_exact(stride) {
+                        for (src_px, dst_px) in row[..row_bytes]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(row_out.as_chunks_mut::<8>().0.iter_mut())
+                        {
+                            let packed = u32::from_le_bytes(*src_px);
+                            let r = expand_10bit_to_16bit(packed).to_le_bytes();
+                            let g = expand_10bit_to_16bit(packed >> 10).to_le_bytes();
+                            let b = expand_10bit_to_16bit(packed >> 20).to_le_bytes();
+                            let a = (((packed >> 30) & 0x3) * 0x5555) as u16;
+                            let a_le = a.to_le_bytes();
+                            dst_px[0..2].copy_from_slice(&r);
+                            dst_px[2..4].copy_from_slice(&g);
+                            dst_px[4..6].copy_from_slice(&b);
+                            dst_px[6..8].copy_from_slice(&a_le);
+                        }
+                        out.write_all(&row_out)?;
+                    }
                 }
             }
             Ok(())
@@ -861,7 +1349,10 @@ mod tests {
             browser_bar: false,
             radius: 16.0,
             shadow: 0.6,
+            frame_tilt: 0.0,
             backdrop_kind: BackdropKind::Gradient,
+            backdrop_image: None,
+            backdrop_blur: 0.0,
             halftone: true,
             grad_angle_deg: 135.0,
             color_a: parse_hex_rgb("#5B8A72"),
@@ -875,6 +1366,9 @@ mod tests {
             vel_scale: 0.0,
             cursor_x: 0.6,
             cursor_y: 0.4,
+            cursor_vel_x_uv: 0.0,
+            cursor_vel_y_uv: 0.0,
+            cursor_shape: 0,
             cursor_scale: 1.2,
             cursor_click_scale: 1.0,
             cursor_opacity: 1.0,
@@ -882,8 +1376,10 @@ mod tests {
             ripple_progress: Some(0.35),
             frame_index: 1,
             scene_alpha: 1.0,
+            source_t_ms: 0.0,
             webcam: None,
             hud: None,
+            caption: None,
         }
     }
 
@@ -1375,7 +1871,7 @@ mod tests {
             }
         }
         bound_slots.sort_unstable();
-        assert_eq!(bound_slots, vec![0, 1, 2, 3, 4]);
+        assert_eq!(bound_slots, vec![0, 1, 2, 3, 4, 5, 6]);
 
         let uniforms_ty = module
             .types
@@ -1389,6 +1885,13 @@ mod tests {
                 bar.map(|member| member.offset as usize),
                 Some(std::mem::offset_of!(CompositorUniforms, browser_bar_height)),
             );
+            let cap = members
+                .iter()
+                .find(|member| member.name.as_deref() == Some("caption_alpha"));
+            assert_eq!(
+                cap.map(|member| member.offset as usize),
+                Some(std::mem::offset_of!(CompositorUniforms, caption_alpha)),
+            );
             let aligned_wgsl = (*span as usize).div_ceil(16) * 16;
             assert_eq!(
                 aligned_wgsl,
@@ -1398,5 +1901,109 @@ mod tests {
         } else {
             unreachable!("Uniforms struct must exist in compositor.wgsl");
         }
+    }
+
+    #[test]
+    fn ten_bit_gpu_compositor_outputs_rgba64le_and_image_backdrop() -> Result<()> {
+        let _guard = gpu_lock();
+        let mut comp = GpuCompositor::new_with_depth(320, 180, OutputBitDepth::Ten)?;
+        assert_eq!(comp.output_bit_depth(), OutputBitDepth::Ten);
+        let expected_len = 320 * 180 * 8;
+        let bg = [40, 200, 90, 255];
+        comp.set_backdrop_image(RgbaFrame {
+            pixels: &bg,
+            width: 1,
+            height: 1,
+        })?;
+        let mut p = plain();
+        p.padding = 40.0;
+        p.backdrop_kind = BackdropKind::Image;
+        p.backdrop_blur = 0.4;
+        p.frame_tilt = 0.5;
+        let out = comp.render_frame_rgba(&[120, 120, 120, 255], 1, 1, &p)?;
+        assert_eq!(out.len(), expected_len);
+        // Verify corner pixel in 16-bit rgba64le has green > red from the image backdrop
+        let r = u16::from_le_bytes([out[0], out[1]]);
+        let g = u16::from_le_bytes([out[2], out[3]]);
+        assert!(
+            g > r && g > 40_000,
+            "expected green image backdrop, got r={r} g={g}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn caption_hud_and_cursor_shapes_render_on_gpu() -> Result<()> {
+        use reaper_core::project::{CaptionWord, WebcamKeyframe};
+        let _guard = gpu_lock();
+        let mut comp = GpuCompositor::new(640, 360)?;
+        let src = [100, 100, 100, 255];
+        let mut p = plain();
+        p.padding = 0.0;
+        let base = comp.render_frame_rgba(&src, 1, 1, &p)?;
+
+        let cue = CaptionCue {
+            id: "cap-1".into(),
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "Reaper ten bit".into(),
+            words: vec![
+                CaptionWord {
+                    word: "Reaper".into(),
+                    start_ms: 0,
+                    end_ms: 700,
+                },
+                CaptionWord {
+                    word: "ten".into(),
+                    start_ms: 700,
+                    end_ms: 1300,
+                },
+                CaptionWord {
+                    word: "bit".into(),
+                    start_ms: 1300,
+                    end_ms: 2000,
+                },
+            ],
+        };
+        p.caption = active_caption(std::slice::from_ref(&cue), 900.0);
+        assert_eq!(p.caption.unwrap().active_word, Some(1));
+        let with_cap = comp.render_frame_rgba(&src, 1, 1, &p)?;
+        assert_ne!(with_cap, base);
+
+        // Verify pointer, ibeam, and dot cursor shapes each render visible pixels
+        p.caption = None;
+        p.draw_cursor = true;
+        p.cursor_x = 0.5;
+        p.cursor_y = 0.5;
+        for shape in [1u8, 2u8, 3u8] {
+            p.cursor_shape = shape;
+            let frame = comp.render_frame_rgba(&src, 1, 1, &p)?;
+            assert_ne!(frame, base, "cursor shape {shape} must draw");
+        }
+
+        // Verify webcam layout morphs smoothly to fullscreen and hidden
+        let cfg = WebcamConfig {
+            enabled: true,
+            keyframes: vec![
+                WebcamKeyframe {
+                    id: "kf-fs".into(),
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    mode: "fullscreen".into(),
+                },
+                WebcamKeyframe {
+                    id: "kf-hide".into(),
+                    start_ms: 3_000,
+                    end_ms: 5_000,
+                    mode: "hidden".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let fs = webcam_layout_at(&cfg, 1_000.0, 1920.0, 1080.0, 1.0);
+        assert!(fs.rect[2] > 1800.0 && fs.rect[3] > 1000.0);
+        let hidden = webcam_layout_at(&cfg, 4_000.0, 1920.0, 1080.0, 1.0);
+        assert!(hidden.opacity < 0.01);
+        Ok(())
     }
 }

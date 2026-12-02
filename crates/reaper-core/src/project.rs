@@ -26,6 +26,8 @@ pub enum ProjectKind {
     Video,
 }
 
+pub use reaper_audio::SpeedRamp;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackdropConfig {
     pub kind: String,
@@ -38,6 +40,10 @@ pub struct BackdropConfig {
     pub noise: f64,
     #[serde(default)]
     pub halftone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub image_blur: f64,
 }
 
 impl Default for BackdropConfig {
@@ -51,6 +57,8 @@ impl Default for BackdropConfig {
             angle: 160.0,
             noise: 0.02,
             halftone: false,
+            image_path: None,
+            image_blur: 0.0,
         }
     }
 }
@@ -63,6 +71,8 @@ pub struct FrameStyle {
     pub inset: f64,
     pub aspect: String,
     pub browser_bar: bool,
+    #[serde(default)]
+    pub tilt: f64,
 }
 
 impl Default for FrameStyle {
@@ -74,6 +84,7 @@ impl Default for FrameStyle {
             inset: 0.0,
             aspect: "auto".into(),
             browser_bar: false,
+            tilt: 0.0,
         }
     }
 }
@@ -90,6 +101,14 @@ pub struct CropFrame {
 
 fn default_crop_zoom() -> f64 {
     1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WebcamKeyframe {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +135,10 @@ pub struct WebcamConfig {
     pub crop_x: f64,
     #[serde(default)]
     pub crop_y: f64,
+    #[serde(default)]
+    pub bg_blur: f64,
+    #[serde(default)]
+    pub keyframes: Vec<WebcamKeyframe>,
 }
 
 fn default_webcam_shape() -> String {
@@ -148,6 +171,8 @@ impl Default for WebcamConfig {
             crop_zoom: 1.0,
             crop_x: 0.0,
             crop_y: 0.0,
+            bg_blur: 0.0,
+            keyframes: Vec::new(),
         }
     }
 }
@@ -232,10 +257,33 @@ pub struct VideoTrimRange {
     pub cuts: Vec<[u64; 2]>,
     #[serde(default = "default_speed")]
     pub speed: f64,
+    #[serde(default)]
+    pub speed_ramps: Vec<SpeedRamp>,
 }
 
 fn default_speed() -> f64 {
     1.0
+}
+
+fn default_cursor_style() -> String {
+    "default".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CaptionWord {
+    pub word: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CaptionCue {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+    #[serde(default)]
+    pub words: Vec<CaptionWord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -287,6 +335,12 @@ pub struct VideoProject {
     pub click_ripples: bool,
     pub show_keystrokes: bool,
     pub cursor_scale: f64,
+    #[serde(default = "default_cursor_style")]
+    pub cursor_style: String,
+    #[serde(default)]
+    pub captions: Vec<CaptionCue>,
+    #[serde(default)]
+    pub show_captions: bool,
     #[serde(default)]
     pub webcam: WebcamConfig,
     #[serde(default)]

@@ -1,11 +1,14 @@
-import { Monitor, RotateCcw, Wand2 } from "lucide-react";
+import { Image, Monitor, Plus, RotateCcw, Sparkles, Trash2, Wand2 } from "lucide-react";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
 import { Hint } from "../../../components/hint";
+import { fetchCurrentWallpaper, pickImageFile } from "../../../lib/bridge";
 import { fileName } from "../../../lib/files";
 import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../../lib/presets";
 import { formatDuration, formatTimecode } from "../../../lib/spring";
+import type { SpeedRamp } from "../../../lib/types";
 import {
   BYTES_PER_MB,
   estimateShareBytes,
@@ -46,7 +49,53 @@ function ClipGroup({ project, frames }: InspectorContext) {
 
 function BackdropGroup({ project, edits }: InspectorContext) {
   const { backdrop } = project;
-  const label = BACKDROP_PRESETS.find((b) => b.preset_id === backdrop.preset_id)?.label ?? "Custom";
+  const [loadingWp, setLoadingWp] = useState(false);
+  const [pickingImg, setPickingImg] = useState(false);
+  const label =
+    backdrop.kind === "image"
+      ? fileName(backdrop.image_path) || "Image"
+      : (BACKDROP_PRESETS.find((b) => b.preset_id === backdrop.preset_id)?.label ?? "Custom");
+
+  const applyWallpaper = async () => {
+    setLoadingWp(true);
+    try {
+      const wp = await fetchCurrentWallpaper();
+      edits.updateProject({
+        backdrop: {
+          ...backdrop,
+          kind: "image",
+          preset_id: "wallpaper",
+          image_path: wp.path,
+          image_blur: backdrop.image_blur ?? 0.35,
+        },
+      });
+    } catch {
+      // ignore if awww/swww not active
+    } finally {
+      setLoadingWp(false);
+    }
+  };
+
+  const browseImage = async () => {
+    setPickingImg(true);
+    try {
+      const picked = await pickImageFile();
+      if (picked.path) {
+        edits.updateProject({
+          backdrop: {
+            ...backdrop,
+            kind: "image",
+            preset_id: "custom-image",
+            image_path: picked.path,
+            image_blur: backdrop.image_blur ?? 0.25,
+          },
+        });
+      }
+    } finally {
+      setPickingImg(false);
+    }
+  };
+
   return (
     <InspectorGroup title="Backdrop" aside={<span className="insp-meta">{label}</span>}>
       <div className="insp-swatches" role="radiogroup" aria-label="Backdrop">
@@ -55,15 +104,60 @@ function BackdropGroup({ project, edits }: InspectorContext) {
             <button
               type="button"
               role="radio"
-              aria-checked={backdrop.preset_id === b.preset_id}
+              aria-checked={backdrop.kind !== "image" && backdrop.preset_id === b.preset_id}
               aria-label={b.label}
               className="swatch"
               style={{ background: backdropCss(b) }}
-              onClick={() => edits.updateProject({ backdrop: backdropOf(b, backdrop.halftone) })}
+              onClick={() =>
+                edits.updateProject({
+                  backdrop: { ...backdropOf(b, backdrop.halftone), image_path: null },
+                })
+              }
             />
           </Hint>
         ))}
       </div>
+      <div className="flex gap-1.5">
+        <Button
+          variant="secondary"
+          size="sm"
+          className="flex-1"
+          disabled={loadingWp}
+          onClick={() => void applyWallpaper()}
+        >
+          {loadingWp ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <Sparkles data-icon="inline-start" strokeWidth={1.75} />
+          )}
+          Wallpaper
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="flex-1"
+          disabled={pickingImg}
+          onClick={() => void browseImage()}
+        >
+          {pickingImg ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <Image data-icon="inline-start" strokeWidth={1.75} />
+          )}
+          Image…
+        </Button>
+      </div>
+      {backdrop.kind === "image" && (
+        <SliderField
+          label="Backdrop blur"
+          min={0}
+          max={1}
+          step={0.02}
+          value={backdrop.image_blur ?? 0}
+          onChange={(v) => edits.updateProject({ backdrop: { ...backdrop, image_blur: v } })}
+          format={(v) => `${Math.round(v * 100)}%`}
+        />
+      )}
       <SwitchRow
         label="Halftone texture"
         checked={Boolean(backdrop.halftone)}
@@ -121,6 +215,15 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
         step={0.01}
         value={project.frame.shadow}
         onChange={(v) => edits.updateFrame({ shadow: v })}
+        format={(v) => `${Math.round(v * 100)}%`}
+      />
+      <SliderField
+        label="3D zoom tilt"
+        min={0}
+        max={1}
+        step={0.02}
+        value={project.frame.tilt ?? 0}
+        onChange={(v) => edits.updateFrame({ tilt: v })}
         format={(v) => `${Math.round(v * 100)}%`}
       />
     </InspectorGroup>
@@ -208,9 +311,27 @@ function InOutCell({
   );
 }
 
-function TrimGroup({ project, edits, tasks }: InspectorContext) {
+function TrimGroup({ project, edits, tasks, player }: InspectorContext) {
   const { trim } = project;
+  const ramps = trim.speed_ramps ?? [];
   const summary = silenceSummary(trim, Boolean(project.demo_mode));
+  const addRamp = (speed: number) => {
+    const start = Math.max(trim.start_ms, Math.round(player.playheadRef.current));
+    const end = Math.min(trim.end_ms, start + 3000);
+    if (end <= start + 250) return;
+    const next: SpeedRamp = { id: `ramp-${Date.now()}`, start_ms: start, end_ms: end, speed };
+    edits.updateProject({
+      trim: {
+        ...trim,
+        speed_ramps: [...ramps, next].toSorted((a, b) => a.start_ms - b.start_ms),
+      },
+    });
+  };
+  const removeRamp = (id: string) => {
+    edits.updateProject({
+      trim: { ...trim, speed_ramps: ramps.filter((r) => r.id !== id) },
+    });
+  };
   return (
     <InspectorGroup title="Trim & speed" aside={<InspNum>{trim.speed}×</InspNum>}>
       <SegmentedControl
@@ -220,6 +341,42 @@ function TrimGroup({ project, edits, tasks }: InspectorContext) {
         onChange={(sp) => edits.updateProject({ trim: { ...trim, speed: sp } })}
         options={SPEEDS.map((v) => ({ value: v, label: <span className="tnum">{v}×</span> }))}
       />
+      <div className="flex gap-1.5">
+        <Button variant="secondary" size="sm" className="flex-1" onClick={() => addRamp(2)}>
+          <Plus data-icon="inline-start" strokeWidth={2} />
+          2× span
+        </Button>
+        <Button variant="secondary" size="sm" className="flex-1" onClick={() => addRamp(4)}>
+          <Plus data-icon="inline-start" strokeWidth={2} />
+          4× span
+        </Button>
+      </div>
+      {ramps.length > 0 && (
+        <ul className="insp-list">
+          {ramps.map((r) => (
+            <li key={r.id} className="flex items-center gap-1">
+              <button
+                type="button"
+                className="insp-list-row flex-1"
+                onClick={() => player.seekTo(r.start_ms)}
+              >
+                <InspNum strong>{r.speed}×</InspNum>
+                <span className="min-w-0 flex-1 truncate tnum">
+                  {formatTimecode(r.start_ms)} – {formatTimecode(r.end_ms)}
+                </span>
+              </button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`Remove ${r.speed}× ramp`}
+                onClick={() => removeRamp(r.id)}
+              >
+                <Trash2 strokeWidth={1.75} />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
       <div className="insp-inout">
         <InOutCell
           label="In"

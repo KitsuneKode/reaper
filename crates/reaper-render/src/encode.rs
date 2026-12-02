@@ -90,13 +90,16 @@ fn candidates(preset: &str) -> Result<impl Iterator<Item = (Encoder, BitDepth)>>
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Selection {
+pub(crate) struct Selection {
     encoder: Encoder,
     depth: BitDepth,
     device: Option<PathBuf>,
 }
 
 impl Selection {
+    pub(crate) fn is_ten_bit(&self) -> bool {
+        self.depth == BitDepth::Ten
+    }
     fn command(&self) -> Command {
         let mut cmd = ffmpeg();
         let device_option = |kind: &str, name: &str| -> OsString {
@@ -322,22 +325,34 @@ pub(crate) struct VideoEncoder {
     process: Child,
     input: Option<BufWriter<ChildStdin>>,
     gif_frames: Option<TempFile>,
+    high_bit_depth: bool,
 }
 
 impl VideoEncoder {
-    pub(crate) fn open(
+    pub(crate) fn select_depth_for_preset(
         preset: &str,
+        size: (u32, u32),
+        fps: u32,
+        bitrate: Option<u32>,
+    ) -> Result<Selection> {
+        pick_encoder(preset, &render_nodes(), |encoder| {
+            encoder.probe(size, fps, bitrate)
+        })
+    }
+
+    pub(crate) fn open_selected(
+        selected: &Selection,
         size: (u32, u32),
         fps: u32,
         output: &Path,
         audio: Option<(&Path, &str)>,
         bitrate: Option<u32>,
+        use_16bit_input: bool,
     ) -> Result<Self> {
-        let selected = pick_encoder(preset, &render_nodes(), |encoder| {
-            encoder.probe(size, fps, bitrate)
-        })?;
+        let high_bit_depth = selected.depth == BitDepth::Ten && use_16bit_input;
+        let in_pix_fmt = if high_bit_depth { "rgba64le" } else { "rgba" };
         let mut cmd = selected.command();
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-video_size"])
+        cmd.args(["-f", "rawvideo", "-pix_fmt", in_pix_fmt, "-video_size"])
             .arg(format!("{}x{}", size.0, size.1))
             .arg("-framerate")
             .arg(fps.to_string())
@@ -357,8 +372,13 @@ impl VideoEncoder {
             .as_ref()
             .map_or(output, |frames| frames.path.as_path());
         eprintln!(
-            "reaper-render: encoding with {}{}",
+            "reaper-render: encoding with {} ({}){}",
             selected.encoder.codec(),
+            if high_bit_depth {
+                "16-bit->10-bit"
+            } else {
+                "8-bit"
+            },
             selected
                 .device
                 .as_ref()
@@ -375,11 +395,16 @@ impl VideoEncoder {
             process,
             input: None,
             gif_frames,
+            high_bit_depth,
         };
         let stdin = enc.process.stdin.take().context("missing encoder stdin")?;
         let _ = rustix::pipe::fcntl_setpipe_size(&stdin, KERNEL_PIPE_BYTES);
         enc.input = Some(BufWriter::with_capacity(PIPE_BUFFER_BYTES, stdin));
         Ok(enc)
+    }
+
+    pub(crate) fn is_high_bit_depth(&self) -> bool {
+        self.high_bit_depth
     }
 
     pub(crate) fn input(&mut self) -> Result<&mut BufWriter<ChildStdin>> {
