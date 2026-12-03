@@ -32,6 +32,14 @@ pub(crate) enum CameraInput {
 }
 
 impl CameraInput {
+    fn device(&self) -> Option<&str> {
+        match self {
+            Self::Device(device) => Some(device),
+            #[cfg(test)]
+            Self::Clock => None,
+        }
+    }
+
     fn available(&self) -> bool {
         match self {
             Self::Device(device) => Path::new(device).exists(),
@@ -40,23 +48,25 @@ impl CameraInput {
         }
     }
 
-    fn args(&self) -> Vec<String> {
+    /// `mode` is what the device was asked for; `None` keeps the device's own default.
+    /// `-ts mono2abs` turns the driver's monotonic stamps into wall-clock ones, so the
+    /// `start:` ffmpeg logs is the first frame's real time rather than the spawn's.
+    fn args(&self, mode: Option<&V4l2Mode>) -> Vec<String> {
         let owned = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         match self {
             Self::Device(device) => {
-                let mut a = owned(&[
-                    "-f",
-                    "v4l2",
-                    "-ts",
-                    "default",
-                    "-input_format",
-                    "mjpeg",
-                    "-video_size",
-                    "1280x720",
-                    "-framerate",
-                    "30",
-                    "-i",
-                ]);
+                let mut a = owned(&["-f", "v4l2", "-ts", "mono2abs"]);
+                if let Some(mode) = mode {
+                    a.extend([
+                        "-input_format".to_string(),
+                        mode.format.clone(),
+                        "-video_size".to_string(),
+                        format!("{}x{}", mode.width, mode.height),
+                        "-framerate".to_string(),
+                        "30".to_string(),
+                    ]);
+                }
+                a.push("-i".to_string());
                 a.push(device.clone());
                 a
             }
@@ -77,6 +87,98 @@ impl CameraInput {
             ]),
         }
     }
+}
+
+/// A capture mode a V4L2 device lists: ffmpeg's name for the pixel format and a size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct V4l2Mode {
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The mode to ask a camera for, from `ffmpeg -f v4l2 -list_formats all` output: the
+/// size closest to 1280×720 that is no taller than 1080, compressed before raw at equal
+/// size (raw 720p overruns USB 2 at 30 fps). `None` when the device lists only ranges
+/// (v4l2loopback) or nothing ffmpeg can name, so its own default stands.
+pub(crate) fn choose_v4l2_mode(listing: &str) -> Option<V4l2Mode> {
+    let mut best: Option<((u8, u64, u8), V4l2Mode)> = None;
+    for line in listing.lines() {
+        let Some((_, rest)) = line.split_once("] ") else {
+            continue;
+        };
+        let (compressed, rest) = if let Some(r) = rest.strip_prefix("Compressed") {
+            (true, r)
+        } else if let Some(r) = rest.strip_prefix("Raw") {
+            (false, r)
+        } else {
+            continue;
+        };
+        let rest = rest.trim_start_matches([' ', ':']);
+        let fields: Vec<&str> = rest.split(" : ").map(str::trim).collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let format = fields[0];
+        if format.is_empty() || format == "Unsupported" || format.contains(' ') {
+            continue;
+        }
+        for size in fields[2].split_whitespace() {
+            let Some((w, h)) = size.split_once('x') else {
+                continue;
+            };
+            let (Ok(width), Ok(height)) = (w.parse::<u32>(), h.parse::<u32>()) else {
+                continue;
+            };
+            if width == 0 || height == 0 || height > 1080 {
+                continue;
+            }
+            let exact = u8::from(width == 1280 && height == 720);
+            let area = u64::from(width) * u64::from(height);
+            const TARGET: u64 = 1280 * 720;
+            let fit = if area <= TARGET {
+                area
+            } else {
+                TARGET * TARGET / area
+            };
+            let key = (exact, fit, u8::from(compressed));
+            if best.as_ref().is_none_or(|(k, _)| key > *k) {
+                best = Some((
+                    key,
+                    V4l2Mode {
+                        format: format.to_string(),
+                        width,
+                        height,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, mode)| mode)
+}
+
+static MODES: std::sync::Mutex<Vec<(String, Option<V4l2Mode>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The mode for `device`, asked of the device once per bridge.
+fn device_mode(device: &str) -> Option<V4l2Mode> {
+    if let Some((_, mode)) = crate::capture::lock_unpoison(&MODES)
+        .iter()
+        .find(|(d, _)| d == device)
+    {
+        return mode.clone();
+    }
+    let listing = pdeathsig_command("ffmpeg")
+        .args(["-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i"])
+        .arg(device)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        .unwrap_or_default();
+    let mode = choose_v4l2_mode(&listing);
+    crate::capture::lock_unpoison(&MODES).push((device.to_string(), mode.clone()));
+    mode
 }
 
 struct Segment {
@@ -102,6 +204,7 @@ pub(crate) struct CameraRecorder {
     /// The VA-API render node (and the driver it needs) segments encode on; `None` encodes
     /// with libx264. Chosen once so every segment of a take uses the same encoder.
     vaapi: Option<(PathBuf, Option<&'static str>)>,
+    mode: Option<V4l2Mode>,
 }
 
 /// How long a VA-API encoder gets to fail on a bad node before libx264 takes over.
@@ -121,8 +224,10 @@ impl CameraRecorder {
             pauses: Vec::new(),
             paused_screen_ms: None,
             vaapi: None,
+            mode: None,
         };
-        if matches!(rec.input, CameraInput::Device(_)) {
+        if let Some(device) = rec.input.device() {
+            rec.mode = device_mode(device);
             rec.vaapi = crate::capture::find_vaapi_render_node();
         }
         rec.spawn_segment(0).then_some(rec)
@@ -167,7 +272,7 @@ impl CameraRecorder {
                 }
                 cmd.arg("-vaapi_device").arg(node);
             }
-            cmd.args(self.input.args()).args([
+            cmd.args(self.input.args(self.mode.as_ref())).args([
                 "-fps_mode",
                 "passthrough",
                 "-enc_time_base",
@@ -273,6 +378,15 @@ impl CameraRecorder {
         });
     }
 
+    /// Waits for every stopped segment's ffmpeg to exit, so the device is free again.
+    fn join_stopped(&mut self) {
+        for (reaper, _) in &mut self.stopping {
+            if let Some(handle) = reaper.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     fn stop_running(&mut self, paused_at_screen_ms: Option<u64>) {
         let Some(Running {
             mut child,
@@ -304,6 +418,7 @@ impl CameraRecorder {
             });
         }
         if self.running.is_none() {
+            self.join_stopped();
             let _ = self.spawn_segment(paused_total_ms);
         }
     }
@@ -311,11 +426,7 @@ impl CameraRecorder {
     /// Stops every segment and waits for ffmpeg to write them out.
     pub(crate) fn stop(&mut self) {
         self.stop_running(None);
-        for (reaper, _) in &mut self.stopping {
-            if let Some(handle) = reaper.take() {
-                let _ = handle.join();
-            }
-        }
+        self.join_stopped();
     }
 
     /// Removes every file this recorder wrote.
@@ -422,6 +533,7 @@ impl CameraRecorder {
             stopping: Vec::new(),
             pauses: Vec::new(),
             vaapi: None,
+            mode: None,
             paused_screen_ms: None,
         })
     }
@@ -506,6 +618,50 @@ fn join_segments(parts: &[&Path], out: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_cameras_for_720p_preferring_compressed_and_leaves_loopbacks_alone() {
+        let uvc = "\
+[video4linux2,v4l2 @ 0x5] Compressed:       mjpeg :          Motion-JPEG : 1920x1080 1280x720 640x480
+[video4linux2,v4l2 @ 0x5] Raw       :     yuyv422 :           YUYV 4:2:2 : 640x480 1280x720";
+        assert_eq!(
+            choose_v4l2_mode(uvc),
+            Some(V4l2Mode {
+                format: "mjpeg".into(),
+                width: 1280,
+                height: 720
+            })
+        );
+
+        let raw_only = "\
+[video4linux2,v4l2 @ 0x5] Raw       :     yuyv422 :           YUYV 4:2:2 : 640x480 960x540 1920x1080";
+        assert_eq!(
+            choose_v4l2_mode(raw_only),
+            Some(V4l2Mode {
+                format: "yuyv422".into(),
+                width: 960,
+                height: 540
+            })
+        );
+
+        let tall =
+            "[v4l2 @ 0x5] Raw       :        nv12 :         Y/UV 4:2:0 : 1920x1080 3840x2160";
+        assert_eq!(
+            choose_v4l2_mode(tall),
+            Some(V4l2Mode {
+                format: "nv12".into(),
+                width: 1920,
+                height: 1080
+            })
+        );
+
+        let loopback = "[video4linux2,v4l2 @ 0x5] Raw       :     yuv420p :     Planar YUV 4:2:0 : {32-8192, 2}x{32-8192, 2}";
+        assert_eq!(choose_v4l2_mode(loopback), None);
+        assert_eq!(
+            choose_v4l2_mode("/dev/video9: No such file or directory"),
+            None
+        );
+    }
 
     #[test]
     fn reads_the_wallclock_start_ffmpeg_reports() {

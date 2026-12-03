@@ -93,7 +93,7 @@ export function VideoMedia({
   const webcamSrc = liveCamActive ? undefined : (sources.webcamFileSrc ?? undefined);
   return (
     <>
-      {sources.videoSrc && <MainVideo src={sources.videoSrc} player={player} />}
+      {sources.playbackSrc && <MainVideo src={sources.playbackSrc} player={player} />}
       {sources.mixAudioSrc && <MixAudio src={sources.mixAudioSrc} player={player} />}
       <video
         ref={player.webcamVideoRef}

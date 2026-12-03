@@ -1919,8 +1919,13 @@ fn save_project_from_client(
         if vp.telemetry_path.is_none() {
             vp.telemetry_path = prev.telemetry_path.clone();
         }
-        if vp.camera_sync.is_none() && vp.webcam_path == prev.webcam_path {
-            vp.camera_sync = prev.camera_sync.clone();
+        if vp.webcam_path == prev.webcam_path {
+            if vp.camera_sync.is_none() {
+                vp.camera_sync = prev.camera_sync.clone();
+            }
+            if vp.preview_video.is_none() {
+                vp.preview_video = prev.preview_video.clone();
+            }
         }
         for tr in &mut vp.monitor_tracks {
             if tr.proxy_path.is_none() {
@@ -3011,6 +3016,18 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
             }
         }
+        (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/preview") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/preview");
+            match validate_project_id(id) {
+                Ok(id) => {
+                    let started = state.ctrl.ensure_preview_video(&id);
+                    json_ok(&serde_json::json!({"started": started}), origin_ref)
+                }
+                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+            }
+        }
         (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/analyze") => {
             let id = p
                 .trim_start_matches("/api/projects/")
@@ -3238,6 +3255,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         poster_path: None,
                         webcam_path: None,
                         webcam_offset_ms: None,
+                        preview_video: None,
                         camera_sync: None,
                         telemetry_path: None,
                         cursor_baked_in: false,

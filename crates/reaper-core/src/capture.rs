@@ -524,7 +524,7 @@ impl Default for RecorderController {
     }
 }
 
-fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -1179,6 +1179,7 @@ fn recover_orphaned_recordings_in(
                 .is_file()
                 .then(|| meta.telemetry_path.to_string_lossy().into_owned()),
             webcam_offset_ms: None,
+            preview_video: None,
             cursor_baked_in: meta.cursor_baked_in,
             audio_tracks: meta.audio_tracks,
             first_frame_mono_us: parse_first_frame_ts(&ts_path).map(|(mono, _)| mono),
@@ -1264,6 +1265,11 @@ impl RecorderController {
 
     fn catalog_callback(&self) -> Option<CatalogCallback> {
         lock_unpoison(&self.on_catalog_change).clone()
+    }
+
+    /// Starts building the packed camera preview of a take recorded before it existed.
+    pub fn ensure_preview_video(&self, project_id: &str) -> bool {
+        spawn_preview_video_job(project_id, self.catalog_callback())
     }
 
     pub fn recover_orphaned_recordings(&self) -> Vec<String> {
@@ -2134,6 +2140,7 @@ impl RecorderController {
             poster_path: None,
             webcam_path: saved_webcam,
             webcam_offset_ms: None,
+            preview_video: None,
             camera_sync,
             telemetry_path: Some(rec.telemetry_path.to_string_lossy().into_owned()),
             cursor_baked_in: rec.cursor_baked_in,
@@ -2509,7 +2516,7 @@ pub fn build_gsr_args_with_ipc(
     (args, track_names)
 }
 
-fn probe_video_metadata(path: &Path) -> Option<(u32, u32, u64)> {
+pub(crate) fn probe_video_metadata(path: &Path) -> Option<(u32, u32, u64)> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -2584,28 +2591,118 @@ fn patch_project_derivatives(
     }
 }
 
+/// Poster and peaks on one thread, the proxy and the packed camera preview on another, so
+/// a long peaks pass never delays the proxy the studio plays.
 fn spawn_post_capture_jobs(
     project_id: String,
     video_path: PathBuf,
     on_change: Option<CatalogCallback>,
 ) {
+    {
+        let (job, project_id, video_path, on_change) = (
+            BackgroundJob::start(),
+            project_id.clone(),
+            video_path.clone(),
+            on_change.clone(),
+        );
+        thread::spawn(move || {
+            let _job = job;
+            let poster = generate_poster_frame(&video_path, &project_id);
+            patch_project_derivatives(&project_id, None, None, poster.as_ref(), &on_change);
+            let peaks = generate_audio_peaks(&video_path, &project_id, 600);
+            patch_project_derivatives(&project_id, None, peaks.as_ref(), None, &on_change);
+        });
+    }
     let job = BackgroundJob::start();
     thread::spawn(move || {
         let _job = job;
-        // Publish fast poster first so Library cards render immediately
-        let poster = generate_poster_frame(&video_path, &project_id);
-        patch_project_derivatives(&project_id, None, None, poster.as_ref(), &on_change);
-
-        let peaks = generate_audio_peaks(&video_path, &project_id, 600);
         let proxy = generate_preview_proxy(&video_path, &project_id);
-        patch_project_derivatives(
-            &project_id,
-            proxy.as_ref(),
-            peaks.as_ref(),
-            None,
-            &on_change,
-        );
+        patch_project_derivatives(&project_id, proxy.as_ref(), None, None, &on_change);
+        build_and_store_preview(&project_id, &on_change);
     });
+}
+
+static PREVIEWS_BUILDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Builds the packed camera preview for a take that has a camera and none yet, in the
+/// background. Returns false when there is nothing to build or a build is already running.
+fn spawn_preview_video_job(project_id: &str, on_change: Option<CatalogCallback>) -> bool {
+    let Ok(ReaperProject::Video(vp)) = crate::project::load_project(&projects_dir(), project_id)
+    else {
+        return false;
+    };
+    if vp.webcam_path.is_none()
+        || vp
+            .preview_video
+            .as_ref()
+            .is_some_and(|p| Path::new(&p.path).is_file())
+    {
+        return false;
+    }
+    if lock_unpoison(&PREVIEWS_BUILDING)
+        .iter()
+        .any(|id| id == project_id)
+    {
+        return false;
+    }
+    let job = BackgroundJob::start();
+    let project_id = project_id.to_string();
+    thread::spawn(move || {
+        let _job = job;
+        build_and_store_preview(&project_id, &on_change);
+    });
+    true
+}
+
+fn build_and_store_preview(project_id: &str, on_change: &Option<CatalogCallback>) {
+    {
+        let mut building = lock_unpoison(&PREVIEWS_BUILDING);
+        if building.iter().any(|id| id == project_id) {
+            return;
+        }
+        building.push(project_id.to_string());
+    }
+    let built = match crate::project::load_project(&projects_dir(), project_id) {
+        Ok(ReaperProject::Video(vp)) => crate::preview::build_preview_video(&vp),
+        _ => Ok(None),
+    };
+    lock_unpoison(&PREVIEWS_BUILDING).retain(|id| id != project_id);
+    match built {
+        Ok(Some(preview)) => patch_video_project(project_id, on_change, |vp| {
+            vp.preview_video = Some(preview.clone());
+        }),
+        Ok(None) => {}
+        Err(e) => eprintln!("reaper: {e}"),
+    }
+}
+
+/// Applies `edit` to the stored project, retrying when a client save lands in between.
+fn patch_video_project(
+    project_id: &str,
+    on_change: &Option<CatalogCallback>,
+    edit: impl Fn(&mut crate::project::VideoProject),
+) {
+    let pdir = projects_dir();
+    for _ in 0..4 {
+        let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, project_id)
+        else {
+            return;
+        };
+        let expected = Some(vp.revision);
+        edit(&mut vp);
+        match save_project_cas(&pdir, &ReaperProject::Video(vp), expected) {
+            Ok(_) => {
+                if let Some(cb) = on_change {
+                    cb();
+                }
+                return;
+            }
+            Err(crate::project::SaveError::Conflict { .. }) => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 fn generate_poster_frame(video_path: &Path, project_id: &str) -> Option<PathBuf> {
@@ -2719,7 +2816,7 @@ pub fn generate_audio_peaks(
     Some(peaks_path)
 }
 
-fn low_priority_ffmpeg() -> Command {
+pub(crate) fn low_priority_ffmpeg() -> Command {
     if Path::new("/usr/bin/nice").is_file() {
         let mut cmd = pdeathsig_command("/usr/bin/nice");
         cmd.args(["-n", "10", "ffmpeg"]);

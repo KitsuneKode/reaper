@@ -865,17 +865,17 @@ pub fn prepare_export_assets(
 /// Reads `frames` output frames of a recording from `at_s`, the way the GPU export's
 /// decoders do: seek a little early, put `at_s` at zero, and let `fps` hold whichever frame
 /// was showing at each output moment. A held read repeats the frame showing at `at_s`.
-struct PlannedRead {
-    at_s: f64,
-    speed: f64,
-    frames: u64,
-    live: bool,
+pub(crate) struct PlannedRead {
+    pub(crate) at_s: f64,
+    pub(crate) speed: f64,
+    pub(crate) frames: u64,
+    pub(crate) live: bool,
 }
 
 const READ_PREROLL_S: f64 = 0.5;
 
 impl PlannedRead {
-    fn filter(
+    pub(crate) fn filter(
         &self,
         args: &mut Vec<String>,
         next_input: &mut usize,
@@ -1128,7 +1128,7 @@ fn build_export_args_with_encoder(
         fc.push(format!("[{wc_mask_input}:v]format=gray[wc_mask]"));
         fc.push("[wc_raw][wc_mask]alphamerge[wc_bubble]".into());
         fc.push(format!(
-            "[comp0][wc_bubble]overlay={wx}:{wy}:eof_action=pass[comp1]"
+            "[comp0][wc_bubble]overlay={wx}:{wy}:eof_action=pass:ts_sync_mode=nearest[comp1]"
         ));
         "comp1"
     } else {
@@ -1822,6 +1822,7 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
@@ -1943,6 +1944,7 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
@@ -2062,6 +2064,7 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
@@ -2150,6 +2153,7 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,

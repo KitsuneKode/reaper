@@ -921,6 +921,7 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
