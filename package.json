@@ -15,7 +15,10 @@
     "tokens:check": "bun run scripts/token-ratchet.ts",
     "doctor": "react-doctor . --verbose",
     "e2e:voiceover": "bun run scripts/e2e-voiceover.ts",
-    "bridge": "cargo run --manifest-path Cargo.toml -p reaper-bridge"
+    "bridge": "cargo run --manifest-path Cargo.toml -p reaper-bridge",
+    "site:dev": "bun run --cwd site dev",
+    "site:build": "bun run --cwd site build",
+    "site:lint": "bun run --cwd site lint"
   },
   "dependencies": {
     "@animate-ui/react": "^2.4.6",

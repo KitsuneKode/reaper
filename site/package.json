@@ -1,0 +1,37 @@
+{
+  "name": "reaper-site",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tokens": "bun run scripts/gen-site-tokens.ts",
+    "dev": "bun run tokens && next dev",
+    "build": "bun run tokens && next build",
+    "lint": "tsc --noEmit && oxlint --deny-warnings app components lib && oxfmt --check app components lib scripts",
+    "fmt": "oxfmt --write app components lib scripts",
+    "serve": "bunx serve@14.2.4 out"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.9.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.511.0",
+    "motion": "^12",
+    "next": "16.5.0",
+    "react": "19.2",
+    "react-dom": "19.2",
+    "tailwind-merge": "^3.7.3"
+  },
+  "devDependencies": {
+    "@shadcn/lint": "^0.2.5",
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "geist": "^1.9.2",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "tailwindcss": "^4",
+    "typescript": "^5.8.3"
+  }
+}
