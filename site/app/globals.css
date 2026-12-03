@@ -1,3 +1,5 @@
+/* Hallmark · custom (docs/DESIGN-BRIEF.md is the locked system) · genre modern-minimal · signature: the real editor, and the sample take's auto zoom replayed on its own frame */
+/* critique: one accent for state, inset panels instead of rules, Geist 400/500 only, gradients on brand plates only */
 @import "tailwindcss";
 @import "./tokens.css";
 @import "./brand.css";
@@ -24,7 +26,13 @@
   body {
     overflow-x: clip;
   }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
   html {
+    scrollbar-color: var(--line-strong) transparent;
     scroll-behavior: smooth;
     scroll-padding-top: 5rem;
     -webkit-text-size-adjust: 100%;
@@ -309,8 +317,12 @@
 @utility fmt-grid {
   display: grid;
   align-items: start;
-  grid-template-columns: 552fr 984fr 786fr;
+  grid-template-columns: minmax(0, 552fr) minmax(0, 984fr) minmax(0, 786fr);
   @media (width >= 48rem) {
-    grid-template-columns: 1748fr 552fr 984fr 786fr;
+    grid-template-columns: minmax(0, 1748fr) minmax(0, 552fr) minmax(0, 984fr) minmax(0, 786fr);
   }
+}
+
+@utility transition-ink {
+  transition: color var(--dur-fast) var(--ease-out);
 }

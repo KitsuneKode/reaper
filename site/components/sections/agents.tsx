@@ -24,7 +24,7 @@ export function Agents() {
         <div className="flex min-w-0 flex-col gap-1 lg:col-span-7">
           <div className="rounded-xl bg-card light:bg-well">
             <div className="flex items-center justify-between gap-4 px-5 pt-4">
-              <p className="font-mono text-xs text-ink-3">MCP client config</p>
+              <p className="text-xs text-ink-3">MCP client config</p>
               <CopyButton text={MCP_CONFIG} label="Copy the MCP config" />
             </div>
             <pre className="overflow-x-auto px-5 pt-3 pb-5 font-mono text-sm/6 text-ink-1">
@@ -32,7 +32,7 @@ export function Agents() {
             </pre>
           </div>
           <div className="rounded-xl bg-card px-5 py-4 light:bg-well">
-            <p className="font-mono text-xs text-ink-3">Tools</p>
+            <p className="text-xs text-ink-3">Tools</p>
             <ul className="mt-3 grid gap-x-6 gap-y-1.5 font-mono text-sm text-ink-2 sm:grid-cols-2">
               {MCP_TOOLS.map((t) => (
                 <li key={t} className="truncate">
