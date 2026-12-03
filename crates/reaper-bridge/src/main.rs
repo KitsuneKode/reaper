@@ -9,7 +9,7 @@ use reaper_core::capture::{
     ReplayOptions, ScreenshotOptions,
 };
 use reaper_core::export::{
-    export_video, export_video_with_progress, ExportOptions, ExportPreset, ExportProgress,
+    export_video, export_video_checked, ExportFailure, ExportOptions, ExportPreset, ExportProgress,
     EXPORT_CANCELLED,
 };
 use reaper_core::project::{
@@ -70,6 +70,9 @@ struct ExportPayload {
     options: ExportOptions,
     #[serde(default)]
     expected_revision: Option<u64>,
+    /// The person agreed to export on the fallback without the effects it can't draw.
+    #[serde(default)]
+    accept_fallback_gaps: bool,
 }
 
 #[derive(Deserialize)]
@@ -2969,20 +2972,35 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         ));
                         return;
                     };
-                    let export_res =
-                        export_video_with_progress(&v, &payload.options, &cancel, |progress| {
+                    let checked = export_video_checked(
+                        &v,
+                        &payload.options,
+                        payload.accept_fallback_gaps,
+                        &cancel,
+                        |progress| {
                             state
                                 .export_tracker
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .update(job, progress);
-                        });
+                        },
+                    );
+                    let gaps = match &checked {
+                        Err(ExportFailure::NeedsConsent { gaps, .. }) => Some(gaps.clone()),
+                        _ => None,
+                    };
+                    let export_res = checked.map_err(|e| e.message());
                     state
                         .export_tracker
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .finish(job, &export_res);
                     match export_res {
+                        Err(e) if gaps.is_some() => json_response(
+                            409,
+                            serde_json::json!({"error": e, "fallback_gaps": gaps}).to_string(),
+                            origin_ref,
+                        ),
                         Ok(res) => json_ok(&res, origin_ref),
                         Err(e) if e == EXPORT_CANCELLED => {
                             json_response(499, serde_json::json!({"error": e, "cancelled": true}).to_string(), origin_ref)
@@ -3669,6 +3687,7 @@ mod tests {
                 output_path: "/out.mp4".into(),
                 size_bytes: 1,
                 preset: ExportPreset::Share,
+                fallback: false,
             }),
         );
         let ev = t.event();

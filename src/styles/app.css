@@ -3470,6 +3470,16 @@
     text-wrap: pretty;
   }
 
+  .fallback-gaps {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding-inline-start: 1.25em;
+    list-style: disc;
+    color: var(--ink-1);
+    overflow-wrap: anywhere;
+  }
+
   .safe-overlay {
     position: absolute;
     inset: 0;

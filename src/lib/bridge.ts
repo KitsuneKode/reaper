@@ -6,6 +6,7 @@ import type {
   CaptureSource,
   ExportOptions,
   ExportProgress,
+  FallbackGap,
   HyprWindow,
   ReaperProject,
   RecordingStatus,
@@ -66,12 +67,20 @@ export function mediaUrl(absPath?: string | null): string | null {
 export class BridgeHttpError extends Error {
   status: number;
   currentRevision?: number;
+  /** Effects the CPU fallback would leave out; the export waits for consent. */
+  fallbackGaps?: FallbackGap[];
 
-  constructor(message: string, status: number, currentRevision?: number) {
+  constructor(
+    message: string,
+    status: number,
+    currentRevision?: number,
+    fallbackGaps?: FallbackGap[],
+  ) {
     super(message);
     this.name = "BridgeHttpError";
     this.status = status;
     this.currentRevision = currentRevision;
+    this.fallbackGaps = fallbackGaps;
   }
 }
 
@@ -92,8 +101,14 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
     const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
       error?: string;
       current_revision?: number;
+      fallback_gaps?: FallbackGap[];
     };
-    throw new BridgeHttpError(err.error || res.statusText, res.status, err.current_revision);
+    throw new BridgeHttpError(
+      err.error || res.statusText,
+      res.status,
+      err.current_revision,
+      err.fallback_gaps,
+    );
   }
   return res.json() as Promise<T>;
 }
@@ -395,13 +410,15 @@ export async function exportVideoRemote(
   projectId: string,
   options: ExportOptions,
   expectedRevision?: number,
-): Promise<{ output_path: string; size_bytes: number }> {
+  acceptFallbackGaps = false,
+): Promise<{ output_path: string; size_bytes: number; fallback?: boolean }> {
   return httpJson("/api/export/video", {
     method: "POST",
     body: JSON.stringify({
       project_id: projectId,
       options,
       ...(typeof expectedRevision === "number" ? { expected_revision: expectedRevision } : {}),
+      ...(acceptFallbackGaps ? { accept_fallback_gaps: true } : {}),
     }),
   });
 }

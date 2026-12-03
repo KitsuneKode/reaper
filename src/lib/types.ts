@@ -14,6 +14,11 @@ export interface ExportOptions {
   video_bitrate?: number;
   watermark?: boolean;
 }
+/** An effect the CPU fallback exporter can't draw. */
+export interface FallbackGap {
+  id: string;
+  label: string;
+}
 export type AnnotationTool =
   | "select"
   | "arrow"
