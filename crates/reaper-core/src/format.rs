@@ -357,6 +357,35 @@ pub fn watermark_rect(out_w: f64, out_h: f64, safe: Rect) -> Rect {
     }
 }
 
+/// The mark's place in an export: [`watermark_rect`], stepped left of the webcam bubble's
+/// resting place when the two would touch (or above it when there is no room on the left).
+/// It reads only the project, never the clock, so the mark never moves mid-video.
+pub fn mark_rect(out_w: f64, out_h: f64, safe: Rect, webcam: &WebcamConfig) -> Rect {
+    let mark = watermark_rect(out_w, out_h, safe);
+    if !webcam.enabled || is_stacked(webcam) {
+        return mark;
+    }
+    let cam = bubble_rect(out_w, out_h, safe, webcam, 1.0);
+    let gap = (out_w.min(out_h) * WATERMARK_MARGIN).round();
+    let around = Rect {
+        x: cam.x - gap,
+        y: cam.y - gap,
+        w: cam.w + gap * 2.0,
+        h: cam.h + gap * 2.0,
+    };
+    if !around.intersects(&mark) {
+        return mark;
+    }
+    let left = (cam.x - gap - mark.w).floor();
+    if left >= safe.x + gap {
+        return Rect { x: left, ..mark };
+    }
+    Rect {
+        y: (cam.y - gap - mark.h).floor().max(safe.y + gap),
+        ..mark
+    }
+}
+
 /// Moves a caption box up until it clears the mark; captions always win the bottom edge's
 /// readability, the mark never covers them.
 pub fn lift_clear_of(caption: Rect, mark: Option<Rect>, gap: f64) -> Rect {
@@ -402,6 +431,18 @@ mod tests {
         camera: Option<[f64; 4]>,
         safe: [f64; 4],
         watermark: [f64; 4],
+        mark_beside_camera: [f64; 4],
+    }
+
+    fn golden_camera(stacked: bool) -> WebcamConfig {
+        WebcamConfig {
+            enabled: true,
+            layout: if stacked { "stack" } else { "bubble" }.into(),
+            x: 0.88,
+            y: 0.8,
+            size: 0.2,
+            ..WebcamConfig::default()
+        }
     }
 
     fn arr(r: Rect) -> [f64; 4] {
@@ -434,9 +475,59 @@ mod tests {
             assert!((l.view.1 - case.expect.view[1]).abs() < 1e-12, "{label}");
             assert_eq!(l.camera.map(arr), case.expect.camera, "{label}");
             assert_eq!(arr(l.safe), case.expect.safe, "{label}");
-            let mark = watermark_rect(f64::from(l.out_w), f64::from(l.out_h), l.safe);
-            assert_eq!(arr(mark), case.expect.watermark, "{label}");
+            let (w, h) = (f64::from(l.out_w), f64::from(l.out_h));
+            assert_eq!(
+                arr(watermark_rect(w, h, l.safe)),
+                case.expect.watermark,
+                "{label}"
+            );
+            let beside = mark_rect(w, h, l.safe, &golden_camera(case.stacked));
+            assert_eq!(arr(beside), case.expect.mark_beside_camera, "{label}");
         }
+    }
+
+    #[test]
+    fn the_mark_steps_aside_for_the_webcam_bubble_and_never_moves_for_a_stacked_camera() {
+        let safe = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let home = watermark_rect(1920.0, 1080.0, safe);
+        let corner = golden_camera(false);
+        let cam = bubble_rect(1920.0, 1080.0, safe, &corner, 1.0);
+        let moved = mark_rect(1920.0, 1080.0, safe, &corner);
+        assert!(!moved.intersects(&cam));
+        assert_eq!(moved.y, home.y);
+        assert!(moved.right() < cam.x);
+        let far = WebcamConfig {
+            x: 0.1,
+            y: 0.15,
+            ..corner.clone()
+        };
+        assert_eq!(mark_rect(1920.0, 1080.0, safe, &far), home);
+        assert_eq!(mark_rect(1920.0, 1080.0, safe, &golden_camera(true)), home);
+        let off = WebcamConfig {
+            enabled: false,
+            ..corner.clone()
+        };
+        assert_eq!(mark_rect(1920.0, 1080.0, safe, &off), home);
+        let narrow = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1080.0,
+            h: 1920.0,
+        };
+        let wide_cam = WebcamConfig {
+            x: 0.5,
+            y: 0.95,
+            size: 0.36,
+            ..corner
+        };
+        let lifted = mark_rect(1080.0, 1920.0, narrow, &wide_cam);
+        let cam = bubble_rect(1080.0, 1920.0, narrow, &wide_cam, 1.0);
+        assert!(!lifted.intersects(&cam));
     }
 
     #[test]
@@ -539,7 +630,7 @@ mod tests {
     }
 
     /// Rewrites `tests/fixtures/format-golden.json` from these implementations:
-    /// `cargo test -p reaper-core bless_format_golden -- --ignored`.
+    /// `cargo test -p reaper-core bless_format_golden -- --ignored`, then `bun run fmt`.
     #[test]
     #[ignore]
     fn bless_format_golden() {
@@ -719,7 +810,9 @@ mod tests {
                         format,
                     };
                     let l = export_layout(&input, out_h);
-                    let mark = watermark_rect(f64::from(l.out_w), f64::from(l.out_h), l.safe);
+                    let (w, h) = (f64::from(l.out_w), f64::from(l.out_h));
+                    let mark = watermark_rect(w, h, l.safe);
+                    let beside = mark_rect(w, h, l.safe, &golden_camera(stacked));
                     json!({
                         "width": width, "height": height, "padding": padding, "aspect": aspect,
                         "browser_bar": bar, "reframe": reframe, "stacked": stacked,
@@ -728,6 +821,7 @@ mod tests {
                             "out": [l.out_w, l.out_h], "frame": rect(l.frame), "bar_h": l.bar_h,
                             "view": [l.view.0, l.view.1], "camera": l.camera.map(rect),
                             "safe": rect(l.safe), "watermark": rect(mark),
+                            "mark_beside_camera": rect(beside),
                         }
                     })
                 },

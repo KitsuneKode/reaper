@@ -644,7 +644,12 @@ fn render_video_gpu(
     }
 
     if proj.watermark != Some(false) {
-        let mark = format::watermark_rect(f64::from(out_w), f64::from(out_h), layout.safe);
+        let mark = format::mark_rect(
+            f64::from(out_w),
+            f64::from(out_h),
+            layout.safe,
+            &proj.webcam,
+        );
         let image = load_watermark_rgba(mark.w as u32, mark.h as u32)?;
         comp.set_watermark(
             image.image(),
@@ -1395,7 +1400,7 @@ mod tests {
                 .unwrap_or_default(),
         );
         let track = ReframeTrack::build(0, 2000, &[], samples.samples(), layout.view);
-        let mark = format::watermark_rect(1080.0, 1920.0, layout.safe);
+        let mark = format::mark_rect(1080.0, 1920.0, layout.safe, &proj.webcam);
         for t in [0.0, 0.6, 1.2, 1.8] {
             let a = frame_at(&gpu, t, size)?;
             let b = frame_at(&ff, t, size)?;
