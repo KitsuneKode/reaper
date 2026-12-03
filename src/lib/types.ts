@@ -314,6 +314,18 @@ export const DEFAULT_AUDIO_MIX: AudioMixConfig = {
   auto_duck_music: true,
 };
 
+export interface CameraSegment {
+  screen_ms: number;
+  camera_ms: number;
+  duration_ms: number;
+}
+
+export interface CameraSync {
+  version: number;
+  segments: CameraSegment[];
+  pauses?: { screen_ms: number; paused_ms: number }[];
+}
+
 export interface VideoProject {
   kind: "video";
   id: string;
@@ -325,6 +337,7 @@ export interface VideoProject {
   peaks_path?: string | null;
   poster_path?: string | null;
   webcam_path?: string | null;
+  camera_sync?: CameraSync | null;
   telemetry_path?: string | null;
   cursor_baked_in?: boolean;
   audio_tracks?: string[];

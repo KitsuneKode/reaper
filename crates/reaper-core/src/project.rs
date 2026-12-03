@@ -428,6 +428,13 @@ pub struct VideoProject {
     pub poster_path: Option<String>,
     #[serde(default)]
     pub webcam_path: Option<String>,
+    /// How the camera file lines up with the screen; unset plays it on the screen clock.
+    #[serde(
+        default,
+        deserialize_with = "reaper_scene::deserialize_camera_sync",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub camera_sync: Option<reaper_scene::CameraSync>,
     pub telemetry_path: Option<String>,
     #[serde(default)]
     pub cursor_baked_in: bool,

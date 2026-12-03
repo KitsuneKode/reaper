@@ -7,7 +7,8 @@ import {
   sourceToOutputMs,
   speedAtSourceMs,
 } from "../../lib/spring";
-import type { VideoProject } from "../../lib/types";
+import { cameraTimeMs } from "../../lib/cameraSync";
+import type { CameraSync, VideoProject } from "../../lib/types";
 import { effectiveWatermark } from "../../lib/watermark";
 import { drawVideoComposite, onBackdropImageReady } from "../composite";
 import { SHUTTLE_MAX } from "./constants";
@@ -28,7 +29,9 @@ const IDLE_HOLD: HoldState = { active: false, wasPlaying: false, source: null };
 const OSD_MS = 900;
 const SPINNER_DELAY_MS = 300;
 const HOLD_RATE = 2;
-const WEBCAM_DRIFT_S = 0.12;
+const WEBCAM_RESEEK_S = 0.15;
+const WEBCAM_NUDGE_PER_S = 4;
+const WEBCAM_NUDGE_MAX = 0.25;
 const WEBCAM_TAIL_S = 0.05;
 const REVERSE_SAFETY_MS = 250;
 const REVERSE_MAX_STEP_MS = 250;
@@ -63,22 +66,51 @@ function recordedWebcam(el: HTMLVideoElement | null): HTMLVideoElement | null {
   return el && !el.srcObject && el.readyState >= 1 ? el : null;
 }
 
-function webcamTimeAt(el: HTMLMediaElement, ms: number): number {
-  const t = Math.max(0, ms / 1000);
-  return Number.isFinite(el.duration) && el.duration > 0 ? Math.min(t, el.duration) : t;
+function webcamTimeAt(el: HTMLMediaElement, sync: CameraSync | null | undefined, ms: number) {
+  const at = cameraTimeMs(sync, ms);
+  const t = Math.max(0, at.cameraMs / 1000);
+  const target = Number.isFinite(el.duration) && el.duration > 0 ? Math.min(t, el.duration) : t;
+  return { target, live: at.live };
 }
 
-function alignWebcam(el: HTMLVideoElement | null, ms: number, slopS: number) {
+function alignWebcam(
+  el: HTMLVideoElement | null,
+  sync: CameraSync | null | undefined,
+  ms: number,
+  slopS: number,
+) {
   const wv = recordedWebcam(el);
   if (!wv) return null;
-  const target = webcamTimeAt(wv, ms);
-  if (Math.abs(wv.currentTime - target) > slopS) wv.currentTime = target;
-  return { wv, target };
+  const { target, live } = webcamTimeAt(wv, sync, ms);
+  if (Math.abs(wv.currentTime - target) > (live ? slopS : 0.001)) wv.currentTime = target;
+  return { wv, target, live };
 }
 
-function followWebcam(el: HTMLVideoElement | null, ms: number) {
-  const hit = alignWebcam(el, ms, WEBCAM_DRIFT_S);
-  if (hit?.wv.paused && hit.target < hit.wv.duration - WEBCAM_TAIL_S) playQuietly(hit.wv);
+/** Keeps a playing camera on the screen clock by nudging its rate, seeking only when far off. */
+function followWebcam(
+  el: HTMLVideoElement | null,
+  sync: CameraSync | null | undefined,
+  ms: number,
+  rate = 1,
+  screenStalled = false,
+) {
+  const wv = recordedWebcam(el);
+  if (!wv) return;
+  const { target, live } = webcamTimeAt(wv, sync, ms);
+  const drift = wv.currentTime - target;
+  const hold = !live || screenStalled;
+  if ((hold || wv.paused || Math.abs(drift) > WEBCAM_RESEEK_S) && Math.abs(drift) > 0.001)
+    wv.currentTime = target;
+  if (hold) {
+    if (!wv.paused) wv.pause();
+    return;
+  }
+  const nudge = Math.max(
+    -WEBCAM_NUDGE_MAX,
+    Math.min(WEBCAM_NUDGE_MAX, -drift * WEBCAM_NUDGE_PER_S),
+  );
+  wv.playbackRate = Math.max(0.0625, rate * (1 + nudge));
+  if (wv.paused && target < wv.duration - WEBCAM_TAIL_S) playQuietly(wv);
 }
 
 function onEveryCameraFrame(el: HTMLVideoElement, fn: () => void): () => void {
@@ -261,7 +293,7 @@ export function useVideoPlayer({
       eachMonitor(monitorVideosRef.current, (mv) => {
         if (mv.readyState >= 1) mv.currentTime = clamped / 1000;
       });
-      alignWebcam(webcamVideoRef.current, clamped, 0.001);
+      alignWebcam(webcamVideoRef.current, projectRef.current.camera_sync, clamped, 0.001);
       syncMixAudio(clamped, true);
       renderAt(clamped);
       syncUi(clamped);
@@ -559,12 +591,12 @@ export function useVideoPlayer({
     applyMediaRate();
     const ms = playheadRef.current;
     if (playingRef.current) {
-      followWebcam(webcamVideoRef.current, ms);
+      followWebcam(webcamVideoRef.current, projectRef.current.camera_sync, ms, playbackRate());
       return;
     }
-    alignWebcam(webcamVideoRef.current, ms, 0.001);
+    alignWebcam(webcamVideoRef.current, projectRef.current.camera_sync, ms, 0.001);
     renderAt(ms);
-  }, [applyMediaRate, renderAt]);
+  }, [applyMediaRate, renderAt, playbackRate]);
 
   useEffect(() => {
     applyMediaRate();
@@ -583,7 +615,7 @@ export function useVideoPlayer({
       alignMedia(vid, at, 120);
       playQuietly(vid);
     }
-    followWebcam(webcamVideoRef.current, at);
+    followWebcam(webcamVideoRef.current, projectRef.current.camera_sync, at, playbackRate());
     if (mix) {
       syncMixAudio(at);
       playQuietly(mix);
@@ -592,7 +624,7 @@ export function useVideoPlayer({
       alignMedia(mv, at, 120);
       playQuietly(mv);
     });
-  }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio]);
+  }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio, playbackRate]);
 
   useEffect(() => {
     if (!playing) {
@@ -619,7 +651,7 @@ export function useVideoPlayer({
       eachMonitor(monitorVideosRef.current, (mv) => {
         if (mv.readyState >= 1) alignMedia(mv, next, 150);
       });
-      followWebcam(webcamVideoRef.current, next);
+      followWebcam(webcamVideoRef.current, p.camera_sync, next, rate, vidEl?.seeking);
       renderAt(next);
       syncUi(next);
       schedule();

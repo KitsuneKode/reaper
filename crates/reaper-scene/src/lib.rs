@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod sync;
+pub use sync::*;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneZoom {
     pub id: String,
