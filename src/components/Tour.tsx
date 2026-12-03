@@ -51,21 +51,11 @@ function place(target: HTMLElement | null, cardH: number): Placement {
 }
 
 /**
- * A short walkthrough of `name`. It belongs to the screen it started on (`scope`, the open
- * project): leaving that screen or opening a sheet or dialog ends it, and ? replays it.
+ * A short walkthrough of `name`, seen once it shows. Opening a sheet or dialog ends it
+ * (the app ends it when the screen changes), and the command menu replays it.
  */
-export function Tour({
-  name,
-  scope,
-  onClose,
-}: {
-  name: TourName;
-  scope: string | null;
-  onClose: () => void;
-}) {
+export function Tour({ name, onClose }: { name: TourName; onClose: () => void }) {
   const [steps] = useState(() => visibleSteps(name));
-  const [startScope] = useState(scope);
-  const left = scope !== startScope;
   const [index, setIndex] = useState(0);
   const [layout, setLayout] = useState<Placement | null>(null);
   const cardRef = useRef<HTMLElement>(null);
@@ -98,8 +88,8 @@ export function Tour({
   }, [step]);
 
   useEffect(() => {
-    if (left) finish();
-  }, [left, finish]);
+    markSeen(name);
+  }, [name]);
 
   useEffect(() => {
     const check = () => {
@@ -131,7 +121,7 @@ export function Tour({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [finish, steps.length]);
 
-  if (!step || left) return null;
+  if (!step) return null;
   const last = index === steps.length - 1;
   return (
     <div className="tour" role="presentation" data-key-owner>
