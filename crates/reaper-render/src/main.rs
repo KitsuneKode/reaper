@@ -538,11 +538,11 @@ fn render_video_gpu(
     emit_progress(0, total_frames, started, "audio", out_path);
 
     let source = Path::new(&proj.video_path);
+    let mix = reaper_core::project::owned_voiceovers(&proj.audio_mix);
     let audio = if preset != "gif"
-        && reaper_audio::has_unmuted_source_audio(source, &proj.audio_mix, &proj.audio_tracks)?
+        && reaper_audio::has_unmuted_source_audio(source, &mix, &proj.audio_tracks)?
     {
         let temp = TempFile::unique("reaper-render-audio", "opus")?;
-        let mix = reaper_core::project::owned_voiceovers(&proj.audio_mix);
         reaper_audio::render_studio_mix_with_tracks(
             source,
             &edl,
