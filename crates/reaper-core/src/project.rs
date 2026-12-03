@@ -471,7 +471,17 @@ pub struct VideoProject {
     pub poster_path: Option<String>,
     #[serde(default)]
     pub webcam_path: Option<String>,
-    #[serde(default)]
+    /// How the camera file lines up with the screen; unset plays it on the screen clock.
+    #[serde(
+        default,
+        deserialize_with = "reaper_scene::deserialize_camera_sync",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub camera_sync: Option<reaper_scene::CameraSync>,
+    /// Read only: the camera's start offset written by the 2026-12 audit build. Loading
+    /// folds it into `camera_sync` ([`VideoProject::fold_legacy_camera_offset`]); nothing
+    /// else reads it and it is never written.
+    #[serde(default, skip_serializing)]
     pub webcam_offset_ms: Option<i64>,
     pub telemetry_path: Option<String>,
     #[serde(default)]
@@ -527,11 +537,57 @@ pub struct VideoProject {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "lowercase", from = "ReaperProjectWire")]
 #[allow(clippy::large_enum_variant)]
 pub enum ReaperProject {
     Screenshot(ScreenshotProject),
     Video(VideoProject),
+}
+
+/// `ReaperProject` as stored, before older layouts are brought forward.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)]
+enum ReaperProjectWire {
+    Screenshot(ScreenshotProject),
+    Video(VideoProject),
+}
+
+impl From<ReaperProjectWire> for ReaperProject {
+    fn from(wire: ReaperProjectWire) -> Self {
+        match wire {
+            ReaperProjectWire::Screenshot(s) => Self::Screenshot(s),
+            ReaperProjectWire::Video(mut v) => {
+                v.fold_legacy_camera_offset();
+                Self::Video(v)
+            }
+        }
+    }
+}
+
+impl VideoProject {
+    /// Turns the audit build's `webcam_offset_ms` (camera start minus screen start) into a
+    /// one-segment [`reaper_scene::CameraSync`]. That build kept the camera running through
+    /// pauses, so only the start offset is known; a take with pauses keeps that error.
+    pub fn fold_legacy_camera_offset(&mut self) {
+        let Some(offset) = self.webcam_offset_ms.take() else {
+            return;
+        };
+        if self.camera_sync.is_some() || self.webcam_path.is_none() {
+            return;
+        }
+        let offset = offset as f64;
+        let screen_ms = offset.max(0.0);
+        self.camera_sync = Some(reaper_scene::CameraSync {
+            version: reaper_scene::CAMERA_SYNC_VERSION,
+            segments: vec![reaper_scene::CameraSegment {
+                screen_ms,
+                camera_ms: (-offset).max(0.0),
+                duration_ms: (self.duration_ms as f64 - screen_ms).max(1.0),
+            }],
+            pauses: Vec::new(),
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,6 +724,33 @@ pub fn confine_user_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, Stri
 pub fn new_id(prefix: &str) -> String {
     let short = &Uuid::new_v4().simple().to_string()[..10];
     format!("{prefix}-{short}")
+}
+
+/// Deletes the telemetry a demo script wrote before `replaced_by`: only files named
+/// `<project>-demo-*.kcap.json` inside the media folder, never a recording's own telemetry.
+pub fn remove_replaced_demo_telemetry(
+    project_id: &str,
+    previous: Option<&str>,
+    replaced_by: &Path,
+) {
+    let Some(prev) = previous.map(Path::new) else {
+        return;
+    };
+    if prev == replaced_by {
+        return;
+    }
+    let demo = prev.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.starts_with(&format!("{project_id}-demo-")) && n.ends_with(".kcap.json")
+    });
+    if !demo {
+        return;
+    }
+    let (Ok(canon), Ok(mdir)) = (prev.canonicalize(), media_dir().canonicalize()) else {
+        return;
+    };
+    if canon.starts_with(mdir) && canon.is_file() {
+        let _ = fs::remove_file(canon);
+    }
 }
 
 pub fn now_iso() -> String {
@@ -925,43 +1008,47 @@ pub fn resolve_canvas_dims(src_w: u32, src_h: u32, aspect: Option<&str>, pad: u3
     }
 }
 
+/// Every media file a video project points at: recordings, derivatives, camera,
+/// telemetry, voice-over takes, music and the backdrop image. Deletion only ever removes
+/// the ones inside the media folder.
+fn video_media_paths(v: &VideoProject) -> Vec<&str> {
+    let mut paths = vec![v.video_path.as_str()];
+    paths.extend(
+        [
+            v.proxy_path.as_deref(),
+            v.peaks_path.as_deref(),
+            v.poster_path.as_deref(),
+            v.webcam_path.as_deref(),
+            v.telemetry_path.as_deref(),
+            v.preview_audio_path.as_deref(),
+            v.audio_mix.music_path.as_deref(),
+            v.backdrop.image_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    paths.extend(v.audio_mix.voiceovers.iter().map(|vo| vo.path.as_str()));
+    for track in &v.monitor_tracks {
+        paths.push(&track.video_path);
+        paths.extend(track.proxy_path.as_deref());
+    }
+    paths
+}
+
 fn collect_referenced_media(dir: &Path, skip_id: &str) -> std::collections::HashSet<PathBuf> {
     let mut refs = std::collections::HashSet::new();
-    let mut insert = |raw: &str| {
-        if !raw.is_empty() {
-            if let Ok(canon) = Path::new(raw).canonicalize() {
-                refs.insert(canon);
-            }
-        }
-    };
     for proj in list_projects_full(dir) {
         if proj.id() == skip_id {
             continue;
         }
-        match proj {
-            ReaperProject::Video(v) => {
-                insert(&v.video_path);
-                for p in [
-                    v.proxy_path.as_deref(),
-                    v.peaks_path.as_deref(),
-                    v.poster_path.as_deref(),
-                    v.webcam_path.as_deref(),
-                    v.telemetry_path.as_deref(),
-                    v.preview_audio_path.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    insert(p);
-                }
-                for track in &v.monitor_tracks {
-                    insert(&track.video_path);
-                    if let Some(ref pp) = track.proxy_path {
-                        insert(pp);
-                    }
-                }
+        let paths = match &proj {
+            ReaperProject::Video(v) => video_media_paths(v),
+            ReaperProject::Screenshot(s) => vec![s.image_path.as_str()],
+        };
+        for raw in paths.into_iter().filter(|p| !p.is_empty()) {
+            if let Ok(canon) = Path::new(raw).canonicalize() {
+                refs.insert(canon);
             }
-            ReaperProject::Screenshot(s) => insert(&s.image_path),
         }
     }
     refs
@@ -987,6 +1074,10 @@ fn remove_owned_media_path_if_unused(
 }
 
 pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
+    delete_project_in(dir, &media_dir(), id)
+}
+
+fn delete_project_in(dir: &Path, mdir: &Path, id: &str) -> Result<(), std::io::Error> {
     let safe = validate_project_id(id)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let lock = project_lock(dir, &safe);
@@ -1015,10 +1106,9 @@ pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
         }
     }
     if let Some(proj) = existing {
-        let mdir = media_dir();
         let referenced = collect_referenced_media(dir, &safe);
         remove_owned_media_path_if_unused(
-            &mdir,
+            mdir,
             &mdir
                 .join(format!("{safe}.contact-sheet.png"))
                 .to_string_lossy(),
@@ -1026,34 +1116,17 @@ pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
         );
         match proj {
             ReaperProject::Video(v) => {
-                remove_owned_media_path_if_unused(&mdir, &v.video_path, &referenced);
                 remove_owned_media_path_if_unused(
-                    &mdir,
+                    mdir,
                     &mdir.join(format!("{safe}.peaks.json")).to_string_lossy(),
                     &referenced,
                 );
-                for p in [
-                    v.proxy_path.as_deref(),
-                    v.peaks_path.as_deref(),
-                    v.poster_path.as_deref(),
-                    v.webcam_path.as_deref(),
-                    v.telemetry_path.as_deref(),
-                    v.preview_audio_path.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    remove_owned_media_path_if_unused(&mdir, p, &referenced);
-                }
-                for track in &v.monitor_tracks {
-                    remove_owned_media_path_if_unused(&mdir, &track.video_path, &referenced);
-                    if let Some(ref pp) = track.proxy_path {
-                        remove_owned_media_path_if_unused(&mdir, pp, &referenced);
-                    }
+                for p in video_media_paths(&v) {
+                    remove_owned_media_path_if_unused(mdir, p, &referenced);
                 }
             }
             ReaperProject::Screenshot(s) => {
-                remove_owned_media_path_if_unused(&mdir, &s.image_path, &referenced);
+                remove_owned_media_path_if_unused(mdir, &s.image_path, &referenced);
             }
         }
     }
@@ -1364,6 +1437,66 @@ mod tests {
             (1080, 1920)
         );
         assert_eq!(resolve_canvas_dims(1920, 1080, None, 64), (2048, 1208));
+    }
+
+    #[test]
+    fn delete_project_removes_takes_and_backdrop_but_keeps_shared_media() {
+        let root = std::env::temp_dir().join(format!("reaper-del-media-{}", Uuid::new_v4()));
+        let (pdir, mdir) = (root.join("projects"), root.join("media"));
+        fs::create_dir_all(&pdir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        let file = |name: &str| {
+            let p = mdir.join(name);
+            fs::write(&p, b"x").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (video, take, own, shared) = (
+            file("a.mp4"),
+            file("a.vo-1.wav"),
+            file("a.backdrop.png"),
+            file("shared.png"),
+        );
+        let outside = root.join("music.mp3");
+        fs::write(&outside, b"x").unwrap();
+        let project = |id: &str, video: &str, backdrop: &str, take: Option<&str>| {
+            let raw = serde_json::json!({
+                "kind": "video", "id": id, "revision": 0, "title": id,
+                "created_at": "2026-12-03T00:00:00Z", "video_path": video,
+                "telemetry_path": null, "width": 640, "height": 360, "fps": 30,
+                "duration_ms": 1000,
+                "backdrop": {"kind": "image", "preset_id": "custom", "color_a": "#000000",
+                    "color_b": "#000000", "color_c": "#000000", "angle": 0, "image_path": backdrop},
+                "frame": {"padding": 0.0, "radius": 0.0, "shadow": 0.0, "inset": 0.0,
+                    "aspect": "auto", "browser_bar": false},
+                "trim": {"start_ms": 0, "end_ms": 1000, "cuts": [], "speed": 1.0},
+                "audio_mix": {"source_gain": 1.0, "denoise": false, "normalize_lufs": false,
+                    "music_path": outside, "music_gain": 0.5, "auto_duck_music": false,
+                    "voiceovers": take.map(|t| vec![serde_json::json!({"id": "vo-1", "path": t,
+                        "start_ms": 0, "duration_ms": 500, "gain": 1.0})]).unwrap_or_default()},
+                "zooms": [], "smooth_cursor": false, "click_ripples": false,
+                "show_keystrokes": false, "cursor_scale": 1.0, "cursor_baked_in": true,
+                "webcam": {"enabled": false}, "audio_tracks": []
+            });
+            serde_json::from_value::<ReaperProject>(raw).unwrap()
+        };
+        save_project(&pdir, &project("vid-a", &video, &own, Some(&take))).unwrap();
+        let ReaperProject::Video(mut a) = load_project(&pdir, "vid-a").unwrap() else {
+            unreachable!()
+        };
+        a.audio_mix.music_path = Some(shared.clone());
+        save_project(&pdir, &ReaperProject::Video(a)).unwrap();
+        save_project(&pdir, &project("vid-b", &file("b.mp4"), &shared, None)).unwrap();
+
+        delete_project_in(&pdir, &mdir, "vid-a").unwrap();
+        assert!(!Path::new(&video).exists());
+        assert!(!Path::new(&take).exists(), "voice-over take removed");
+        assert!(!Path::new(&own).exists(), "backdrop image removed");
+        assert!(Path::new(&shared).exists(), "vid-b still uses it");
+        assert!(
+            outside.exists(),
+            "files outside the media folder are never touched"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

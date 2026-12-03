@@ -10,8 +10,8 @@ use reaper_render::{
     FrameRenderParams, GpuCompositor, OutputBitDepth, RgbaFrame, WebcamFrame,
 };
 use reaper_scene::{
-    cursor_shape_id, evaluate_frame, evaluate_transition, CameraPath, CursorTrack,
-    EditDecisionList, ReframeTrack, SceneCursorSample, SceneZoom,
+    camera_runs, cursor_shape_id, evaluate_frame, evaluate_transition, CameraPath, CameraRun,
+    CursorTrack, EditDecisionList, FramePlan, ReframeTrack, SceneCursorSample, SceneZoom,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -104,6 +104,76 @@ impl DecoderTiming {
             seek_ms: track_ms.max(0.0),
             first_frame_delay_ms: (-track_ms).max(0.0),
         }
+    }
+}
+
+/// Reads the camera for each output frame along the shared [`camera_runs`], so a late
+/// start, pauses, cuts and speed ramps land the camera where the preview and the ffmpeg
+/// fallback put it.
+struct CameraFeed<'a> {
+    path: &'a Path,
+    fps: u32,
+    runs: Vec<CameraRun>,
+    next_run: usize,
+    run_end: u64,
+    decoder: Option<SegmentDecoder>,
+}
+
+impl<'a> CameraFeed<'a> {
+    fn new(path: &'a Path, proj: &VideoProject, plan: &FramePlan) -> Self {
+        Self {
+            path,
+            fps: plan.fps,
+            runs: camera_runs(proj.camera_sync.as_ref(), plan),
+            next_run: 0,
+            run_end: 0,
+            decoder: None,
+        }
+    }
+
+    fn frame(&mut self, index: u64, out: &mut DecodedFrame) -> Result<()> {
+        if index >= self.run_end {
+            while self
+                .runs
+                .get(self.next_run)
+                .is_some_and(|r| r.end_frame <= index)
+            {
+                self.next_run += 1;
+            }
+            let Some(run) = self.runs.get(self.next_run).copied() else {
+                self.decoder = None;
+                self.run_end = u64::MAX;
+                return Ok(());
+            };
+            self.next_run += 1;
+            self.run_end = run.end_frame;
+            let timing = DecoderTiming {
+                seek_ms: run.camera_ms.max(0.0),
+                first_frame_delay_ms: 0.0,
+            };
+            let rate = f64::from(self.fps) / run.speed;
+            if run.live {
+                self.decoder = Some(SegmentDecoder::open(
+                    self.path,
+                    timing,
+                    rate,
+                    run.frames(),
+                    None,
+                    false,
+                )?);
+            } else {
+                self.decoder = None;
+                let mut still = SegmentDecoder::open(self.path, timing, rate, 1, None, false)?;
+                still.read_frame(out)?;
+                return Ok(());
+            }
+        }
+        if let Some(decoder) = &mut self.decoder {
+            if !decoder.read_frame(out)? {
+                self.decoder = None;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -606,11 +676,8 @@ fn render_video_gpu(
         layout.view,
     );
 
-    let total_out_ms: f64 = timed_segments
-        .iter()
-        .map(|&(a, b, s)| (b.saturating_sub(a)) as f64 / s)
-        .sum();
-    let total_frames = (total_out_ms * f64::from(fps) / 1000.0).ceil().max(1.0) as u64;
+    let plan = FramePlan::new(&edl, fps);
+    let total_frames = plan.total_frames;
     let duration_s = total_frames as f64 / f64::from(fps);
 
     emit_progress(0, total_frames, started, "audio", out_path);
@@ -751,15 +818,15 @@ fn render_video_gpu(
     };
     let mut blended_screen = Vec::<u8>::new();
     let mut camera = DecodedFrame::default();
-    let mut cum_out_ms = 0.0f64;
+    let mut camera_feed = webcam_path.map(|path| CameraFeed::new(path, proj, &plan));
     let mut out_frame_idx = 0u64;
     let mut last_progress = Instant::now();
     emit_progress(0, total_frames, started, "rendering", out_path);
 
-    for &(start, end, seg_speed) in &timed_segments {
-        let seg_out_start_ms = cum_out_ms;
-        cum_out_ms += (end.saturating_sub(start)) as f64 / seg_speed;
-        let end_frame = ((cum_out_ms * f64::from(fps) / 1000.0).ceil() as u64).min(total_frames);
+    for planned in &plan.segments {
+        let (start, end, seg_speed) = (planned.start_ms, planned.end_ms, planned.speed);
+        let seg_out_start_ms = planned.out_start_ms;
+        let end_frame = planned.end_frame;
         let count = end_frame.saturating_sub(out_frame_idx);
         if count == 0 {
             continue;
@@ -797,18 +864,6 @@ fn render_video_gpu(
         } else {
             Vec::new()
         };
-        let mut webcam = webcam_path
-            .map(|path| {
-                SegmentDecoder::open(
-                    path,
-                    DecoderTiming::new(first_ms, proj.webcam_offset_ms),
-                    source_fps,
-                    count,
-                    None,
-                    false,
-                )
-            })
-            .transpose()?;
         // At an exact cut the frame belongs to the incoming half-open segment.
         let segment = EditDecisionList {
             segments_ms: vec![(start, end)],
@@ -830,10 +885,8 @@ fn render_video_gpu(
                     );
                 }
             }
-            if let Some(decoder) = &mut webcam {
-                if !decoder.read_frame(&mut camera)? {
-                    webcam = None;
-                }
+            if let Some(feed) = &mut camera_feed {
+                feed.frame(out_frame_idx, &mut camera)?;
             }
             let ev = evaluate_frame(
                 &segment,
@@ -1000,8 +1053,12 @@ fn main() -> Result<()> {
     let proj: VideoProject = match serde_json::from_str::<ReaperProject>(&raw) {
         Ok(ReaperProject::Video(v)) => v,
         Ok(_) => bail!("project is not a video project"),
-        Err(_) => serde_json::from_str::<VideoProject>(&raw)
-            .context("failed to parse VideoProject json")?,
+        Err(_) => {
+            let mut v = serde_json::from_str::<VideoProject>(&raw)
+                .context("failed to parse VideoProject json")?;
+            v.fold_legacy_camera_offset();
+            v
+        }
     };
 
     render_video_gpu(
@@ -1606,6 +1663,288 @@ mod tests {
             spread < 24,
             "GPU and ffmpeg captions sit at different heights: {tops:?}"
         );
+        Ok(())
+    }
+
+    /// Screen times of the flash + tone markers, and the camera sync of a take whose camera
+    /// started 400 ms late and restarted after two pauses.
+    const SYNC_FLASHES_MS: [f64; 6] = [1000.0, 2900.0, 4200.0, 5800.0, 6500.0, 8000.0];
+
+    fn sync_fixture() -> reaper_scene::CameraSync {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "segments": [
+                {"screen_ms": 400.0, "camera_ms": 0.0, "duration_ms": 1800.0},
+                {"screen_ms": 2550.0, "camera_ms": 1800.0, "duration_ms": 2000.0},
+                {"screen_ms": 5051.5, "camera_ms": 3800.0, "duration_ms": 3949.0}
+            ],
+            "pauses": [{"screen_ms": 2200.0, "paused_ms": 2000.0},
+                       {"screen_ms": 4550.0, "paused_ms": 1500.0}]
+        }))
+        .expect("sync fixture")
+    }
+
+    fn flash_expr(times_ms: &[f64]) -> String {
+        times_ms
+            .iter()
+            .map(|t| {
+                format!(
+                    "between(T,{:.4},{:.4})",
+                    t / 1000.0 - 0.001,
+                    t / 1000.0 + 0.090
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    /// A 9 s screen recording (dark blue, white on each flash, a 1 kHz tone with each
+    /// flash) and a camera (dark red, white when it saw the flash) laid out by the sync.
+    /// A camera frame is exposed for its whole interval, so the flash shows from the frame
+    /// that was being exposed when it went off.
+    fn sync_media(dir: &Path, sync: &reaper_scene::CameraSync) -> Result<(PathBuf, PathBuf)> {
+        let screen = dir.join("screen.mp4");
+        let tone = SYNC_FLASHES_MS
+            .iter()
+            .map(|t| format!("between(t,{:.4},{:.4})", t / 1000.0, t / 1000.0 + 0.090))
+            .collect::<Vec<_>>()
+            .join("+");
+        let status = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=black:s=640x360:r=30:d=9")
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!(
+                "aevalsrc='if(gt({tone},0),0.6*sin(2*PI*1000*t),0)':s=48000:d=9"
+            ))
+            .args(["-vf"])
+            .arg(format!(
+                "geq=lum='if(gt({},0),235,40)':cb=150:cr=110",
+                flash_expr(&SYNC_FLASHES_MS)
+            ))
+            .args([
+                "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            ])
+            .arg(&screen)
+            .status()?;
+        ensure!(
+            status.success(),
+            "ffmpeg could not make the synthetic screen"
+        );
+        let camera_times: Vec<f64> = SYNC_FLASHES_MS
+            .iter()
+            .map(|&t| reaper_scene::camera_time_ms(Some(sync), t))
+            .filter(|at| at.live)
+            .map(|at| (at.camera_ms * 30.0 / 1000.0 + 1e-6).floor() * 1000.0 / 30.0)
+            .collect();
+        ensure!(
+            camera_times.len() == SYNC_FLASHES_MS.len(),
+            "every flash is filmed"
+        );
+        let camera = dir.join("camera.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=black:s=240x240:r=30:d=7.75")
+            .args(["-vf"])
+            .arg(format!(
+                "geq=lum='if(gt({},0),235,40)':cb=110:cr=170",
+                flash_expr(&camera_times)
+            ))
+            .args(["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"])
+            .arg(&camera)
+            .status()?;
+        ensure!(
+            status.success(),
+            "ffmpeg could not make the synthetic camera"
+        );
+        Ok((screen, camera))
+    }
+
+    /// Output frames as a 64×36 grey thumbnail each.
+    fn thumbnails(path: &Path) -> Result<Vec<Vec<u8>>> {
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i"])
+            .arg(path)
+            .args([
+                "-vf",
+                "scale=64:36:flags=area,format=gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()?;
+        Ok(out
+            .stdout
+            .as_chunks::<{ 64 * 36 }>()
+            .0
+            .iter()
+            .map(|c| c.to_vec())
+            .collect())
+    }
+
+    /// Start times (ms) of the runs where `level` crosses `threshold`.
+    fn onsets(levels: &[f64], step_ms: f64, threshold: f64, min_gap: usize) -> Vec<f64> {
+        let mut found = Vec::new();
+        let mut quiet = min_gap;
+        for (i, &v) in levels.iter().enumerate() {
+            if v > threshold {
+                if quiet >= min_gap {
+                    found.push(i as f64 * step_ms);
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        found
+    }
+
+    fn tone_onsets(path: &Path) -> Result<Vec<f64>> {
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i"])
+            .arg(path)
+            .args([
+                "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1",
+            ])
+            .output()?;
+        let block = 48;
+        let levels: Vec<f64> = out
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f64::from(i16::from_le_bytes(*b).unsigned_abs()))
+            .collect::<Vec<_>>()
+            .chunks(block)
+            .map(|c| c.iter().copied().fold(0.0, f64::max))
+            .collect();
+        Ok(onsets(&levels, 1.0, 3000.0, 200))
+    }
+
+    /// Late camera start, two pauses, a cut and a 2× speed ramp: on both export paths the
+    /// camera sees every flash on the same frame as the screen (within one frame), at the
+    /// time the edit puts it, and the tone sounds with it.
+    #[test]
+    fn camera_sync_markers_align_on_gpu_and_ffmpeg_exports() -> Result<()> {
+        let dir = scratch("camsync")?;
+        let sync = sync_fixture();
+        let (screen, camera) = sync_media(&dir.0, &sync)?;
+        let mut proj = project(&screen, "16:9", "fit", "youtube-1080")?;
+        proj.width = 640;
+        proj.height = 360;
+        proj.duration_ms = 9000;
+        proj.trim.end_ms = 9000;
+        proj.trim.cuts = vec![[3000, 3600]];
+        proj.trim.speed_ramps = vec![reaper_scene::SpeedRamp {
+            id: "ramp".into(),
+            start_ms: 5500,
+            end_ms: 7000,
+            speed: 2.0,
+        }];
+        proj.watermark = Some(false);
+        proj.telemetry = None;
+        proj.webcam_path = Some(camera.to_string_lossy().into_owned());
+        proj.webcam.enabled = true;
+        proj.camera_sync = Some(sync);
+        let (gpu, ff) = export_both(&proj, &dir.0, None)?;
+
+        let edl = EditDecisionList::build_with_ramps(
+            0,
+            9000,
+            &proj.trim.cuts,
+            1.0,
+            &proj.trim.speed_ramps,
+        );
+        let expected: Vec<f64> = SYNC_FLASHES_MS
+            .iter()
+            .map(|&t| edl.source_to_output_ms(t))
+            .collect();
+        let size = probe_size(&gpu)?;
+        let layout = format::export_layout(&LayoutInput::of(&proj), None);
+        let bubble = format::bubble_rect(
+            f64::from(size.0),
+            f64::from(size.1),
+            layout.safe,
+            &proj.webcam,
+            1.0,
+        );
+        let cell = |x: f64, y: f64| -> usize {
+            let cx = ((x / f64::from(size.0)) * 64.0).clamp(0.0, 63.0) as usize;
+            let cy = ((y / f64::from(size.1)) * 36.0).clamp(0.0, 35.0) as usize;
+            cy * 64 + cx
+        };
+        let screen_cell = cell(f64::from(size.0) * 0.2, f64::from(size.1) * 0.2);
+        let camera_cell = cell(bubble.x + bubble.w / 2.0, bubble.y + bubble.h / 2.0);
+        let frame_ms = 1000.0 / 30.0;
+        for (name, path) in [("GPU", &gpu), ("ffmpeg", &ff)] {
+            let thumbs = thumbnails(path)?;
+            let series = |c: usize| thumbs.iter().map(|t| f64::from(t[c])).collect::<Vec<_>>();
+            let screen_on = onsets(&series(screen_cell), frame_ms, 150.0, 6);
+            let camera_on = onsets(&series(camera_cell), frame_ms, 150.0, 6);
+            let tone_on = tone_onsets(path)?;
+            ensure!(
+                screen_on.len() == expected.len() && camera_on.len() == expected.len(),
+                "{name}: found {} screen and {} camera flashes, expected {}",
+                screen_on.len(),
+                camera_on.len(),
+                expected.len()
+            );
+            ensure!(
+                tone_on.len() == expected.len(),
+                "{name}: found {} tones",
+                tone_on.len()
+            );
+            let mut worst_cam: f64 = 0.0;
+            let mut worst_tone: f64 = 0.0;
+            for (i, want) in expected.iter().enumerate() {
+                let (scr, cam, tone) = (screen_on[i], camera_on[i], tone_on[i]);
+                ensure!(
+                    (scr - want).abs() <= frame_ms + 0.5,
+                    "{name}: flash {i} at {scr:.1} ms, edit puts it at {want:.1} ms"
+                );
+                worst_cam = worst_cam.max((cam - scr).abs());
+                worst_tone = worst_tone.max((tone - scr).abs());
+            }
+            eprintln!(
+                "{name}: camera vs screen worst {worst_cam:.1} ms, tone vs screen worst {worst_tone:.1} ms"
+            );
+            ensure!(
+                worst_cam <= frame_ms + 0.5,
+                "{name}: camera off by {worst_cam:.1} ms"
+            );
+            ensure!(
+                worst_tone <= frame_ms + 0.5,
+                "{name}: tone off by {worst_tone:.1} ms"
+            );
+        }
+
+        proj.camera_sync = None;
+        let legacy = dir.0.join("legacy.mp4");
+        let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opts = reaper_core::ExportOptions {
+            preset: reaper_core::ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
+        };
+        reaper_core::export::render_with_ffmpeg(&proj, &opts, &legacy, &never)
+            .map_err(anyhow::Error::msg)?;
+        let thumbs = thumbnails(&legacy)?;
+        let series = |c: usize| thumbs.iter().map(|t| f64::from(t[c])).collect::<Vec<_>>();
+        let screen_on = onsets(&series(screen_cell), frame_ms, 150.0, 6);
+        let camera_on = onsets(&series(camera_cell), frame_ms, 150.0, 6);
+        let aligned = screen_on
+            .iter()
+            .filter(|s| camera_on.iter().any(|c| (c - *s).abs() <= frame_ms + 0.5))
+            .count();
+        eprintln!(
+            "screen clock (no sync): {aligned} of {} flashes aligned",
+            screen_on.len()
+        );
+        ensure!(aligned == 0, "the screen clock should miss every flash");
         Ok(())
     }
 }

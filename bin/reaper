@@ -265,6 +265,11 @@ launch_electron() {
 }
 
 open_studio() {
+    if [ "${1:-}" = "--dev" ]; then
+        # A bridge started from here accepts the Vite dev origin; a running service
+        # needs REAPER_ALLOW_DEV_ORIGIN=1 in its own environment.
+        export REAPER_ALLOW_DEV_ORIGIN=1
+    fi
     ensure_bridge
     if [ "${1:-}" = "--dev" ]; then
         local tok

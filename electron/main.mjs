@@ -16,13 +16,16 @@ const TOKEN_FILE = path.join(RUNTIME_DIR, "bridge.token");
 
 // Prefer native Wayland via Ozone with automatic fallback to XWayland
 app.commandLine.appendSwitch("ozone-platform-hint", "auto");
+// VA-API video decode is opt-in (REAPER_VAAPI_DECODE=1): on hybrid laptops the session's
+// LIBVA_DRIVER_NAME often points at the NVIDIA shim and Chromium's blocklist is right.
+const vaapiDecode = process.env.REAPER_VAAPI_DECODE === "1";
 app.commandLine.appendSwitch(
   "enable-features",
-  "UseOzonePlatform,WaylandWindowDecorations,VaapiVideoDecodeLinuxGL",
+  `UseOzonePlatform,WaylandWindowDecorations${vaapiDecode ? ",VaapiVideoDecodeLinuxGL" : ""}`,
 );
 app.commandLine.appendSwitch("enable-gpu-rasterization");
 app.commandLine.appendSwitch("enable-zero-copy");
-app.commandLine.appendSwitch("ignore-gpu-blocklist");
+if (vaapiDecode) app.commandLine.appendSwitch("ignore-gpu-blocklist");
 if (typeof app.setDesktopName === "function") {
   app.setDesktopName(`${DESKTOP_NAME}.desktop`);
 }
