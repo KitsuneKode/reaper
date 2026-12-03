@@ -9,6 +9,7 @@ import type { ExportPreset, VideoProject } from "../../lib/types";
 import type { SocialPreset } from "./constants";
 import { type EditorNote, ExportControls } from "./ExportControls";
 import type { VideoHistory } from "./useVideoHistory";
+import type { FlushSave } from "../../lib/saveQueue";
 
 interface VideoHeaderProps {
   project: VideoProject;
@@ -21,7 +22,7 @@ interface VideoHeaderProps {
   onToggleInspector: () => void;
   onBack: () => void;
   onNote: (note: EditorNote) => void;
-  onFlushSave?: (id: string) => Promise<number | undefined>;
+  onFlushSave?: FlushSave;
   onExported?: (path: string) => void;
 }
 
