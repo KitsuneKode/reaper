@@ -1,4 +1,15 @@
-import { ChevronDown, Mic, Scissors, Square, Trash2, Wand2, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  ChevronDown,
+  Headphones,
+  Mic,
+  Scissors,
+  Square,
+  Trash2,
+  VolumeX,
+  Wand2,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -12,6 +23,8 @@ import { Separator } from "@/components/ui/separator";
 import type { CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { Toggle } from "@/components/ui/toggle";
+import type { AudioMixConfig } from "../../lib/types";
 import { Hint } from "../../components/hint";
 import { TL_ZOOM_MAX, TL_ZOOM_MIN } from "./constants";
 import { steppedTimelineZoom, timelineZoomLabel } from "./timeline";
@@ -29,6 +42,8 @@ interface TimelineToolbarProps {
   onZoom: (z: number) => void;
   voice: VoiceOver;
   mics: MicDevices;
+  hasTakes: boolean;
+  track: Pick<AudioMixConfig, "voiceover_mute" | "voiceover_solo">;
 }
 
 function MicPicker({ mics }: { mics: MicDevices }) {
@@ -66,8 +81,56 @@ const METER_BARS = [
   { id: "r2", w: 0.35 },
 ];
 
+function TrackAudition({
+  voice,
+  track,
+}: {
+  voice: VoiceOver;
+  track: Pick<AudioMixConfig, "voiceover_mute" | "voiceover_solo">;
+}) {
+  return (
+    <span className="ve-vo-split" role="group" aria-label="Voice-over track">
+      <Hint label={track.voiceover_mute ? "Unmute the voice-over" : "Mute the voice-over"}>
+        <Toggle
+          size="xs"
+          aria-label="Mute the voice-over track"
+          pressed={Boolean(track.voiceover_mute)}
+          onPressedChange={() => voice.toggleTrack("mute")}
+        >
+          <VolumeX strokeWidth={1.75} />
+        </Toggle>
+      </Hint>
+      <Hint
+        label={track.voiceover_solo ? "Hear everything again" : "Hear only the voice-over (solo)"}
+      >
+        <Toggle
+          size="xs"
+          aria-label="Solo the voice-over track"
+          pressed={Boolean(track.voiceover_solo)}
+          onPressedChange={() => voice.toggleTrack("solo")}
+        >
+          <Headphones strokeWidth={1.75} />
+        </Toggle>
+      </Hint>
+    </span>
+  );
+}
+
 function VoiceOverButton({ voice, mics }: { voice: VoiceOver; mics: MicDevices }) {
   const { phase, level, elapsed } = voice;
+  if (phase.kind === "arming") {
+    return (
+      <Button
+        variant="recording"
+        size="sm"
+        aria-label="Waiting for the microphone. Press to cancel."
+        onClick={voice.toggle}
+      >
+        <Spinner data-icon="inline-start" />
+        <span className="ve-hide-sm">Microphone…</span>
+      </Button>
+    );
+  }
   if (phase.kind === "count") {
     return (
       <Button
@@ -179,6 +242,8 @@ export function TimelineToolbar({
   onZoom,
   voice,
   mics,
+  hasTakes,
+  track,
 }: TimelineToolbarProps) {
   return (
     <div className="ve-tl-toolbar">
@@ -215,6 +280,7 @@ export function TimelineToolbar({
           </Button>
         </Hint>
         <VoiceOverButton voice={voice} mics={mics} />
+        {hasTakes && voice.phase.kind === "idle" && <TrackAudition voice={voice} track={track} />}
         <Separator orientation="vertical" className="ve-sep" />
         <Hint label="Find long pauses in the audio">
           <Button

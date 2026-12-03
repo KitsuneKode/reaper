@@ -9,6 +9,7 @@ import { DEFAULT_EXPORT_PRESET, exportOptionsFor } from "../editor/video/constan
 import { errorText } from "../lib/dom";
 import { exportSummary, isAbsolutePath } from "../lib/files";
 import { readRawPref, writeRawPref } from "../lib/prefs";
+import type { FlushOptions } from "../lib/saveQueue";
 import { isSampleProject } from "../lib/presets";
 import type { ExportPreset, ReaperProject } from "../lib/types";
 import type { StudioLibrary } from "./useStudioLibrary";
@@ -45,13 +46,14 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
   }, []);
 
   const flushSave = useCallback(
-    async function attemptFlush(id: string): Promise<number | undefined> {
+    async function attemptFlush(id: string, opts: FlushOptions = {}): Promise<number | undefined> {
       try {
         return await queue.flush(id);
       } catch (err) {
         const conflict = err instanceof BridgeHttpError && err.status === 409;
         if (conflict && typeof err.currentRevision === "number")
           queue.setRevision(id, err.currentRevision);
+        if (opts.quiet) throw err;
         showToast(
           conflict
             ? "Project changed on disk — retry to overwrite"

@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
+import type { FlushSave } from "../../lib/saveQueue";
 import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
 import { HOVER_W } from "./constants";
 import { buildWave, silenceSummary } from "./timeline";
@@ -19,6 +20,7 @@ import type { VideoPlayer } from "./useVideoPlayer";
 import type { VideoTasks } from "./useVideoTasks";
 import { useMicDevices } from "./useMicDevices";
 import { useVoiceOver, useVoiceOverPlayback } from "./useVoiceOver";
+import { migrateTakes } from "./voiceover";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
 
@@ -32,6 +34,7 @@ interface VideoTimelineProps {
   peaks: number[] | null;
   frames: string[];
   videoSrc: string | null;
+  onFlushSave?: FlushSave;
 }
 
 const NO_CHAPTERS: ChapterMarker[] = [];
@@ -50,19 +53,33 @@ export const VideoTimeline = memo(function VideoTimeline({
   peaks,
   frames,
   videoSrc,
+  onFlushSave,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
   const mics = useMicDevices();
-  const voice = useVoiceOver({ player, edits, deviceId: mics.deviceId });
-  const takes = project.audio_mix?.voiceovers ?? [];
-  useVoiceOverPlayback(takes, player, voice.phase.kind === "idle" && !project.preview_audio_path);
+  const voice = useVoiceOver({ player, edits, deviceId: mics.deviceId, onFlushSave });
+  const takes = useMemo(
+    () => migrateTakes(project.audio_mix?.voiceovers, project.trim),
+    [project.audio_mix?.voiceovers, project.trim],
+  );
+  const track = {
+    voiceover_mute: project.audio_mix?.voiceover_mute,
+    voiceover_solo: project.audio_mix?.voiceover_solo,
+  };
+  useVoiceOverPlayback(
+    takes,
+    player,
+    voice.phase.kind === "idle" && !project.preview_audio_path,
+    track,
+  );
   const liveTake =
     voice.phase.kind === "recording"
-      ? {
-          startMs: voice.phase.startMs,
-          lengthMs: voice.elapsed * Math.max(0.25, project.trim.speed),
-        }
+      ? { startMs: voice.phase.startMs, lengthMs: voice.elapsed }
       : null;
+  const takeActions = useMemo(
+    () => ({ onChoose: voice.choose, onGain: voice.setGain, onRemove: voice.remove }),
+    [voice.choose, voice.setGain, voice.remove],
+  );
   const zoomBounds = useMemo(
     () => ({ start: project.trim.start_ms, end: project.trim.end_ms }),
     [project.trim.start_ms, project.trim.end_ms],
@@ -154,6 +171,8 @@ export const VideoTimeline = memo(function VideoTimeline({
         onZoom={layout.setTimelineZoom}
         voice={voice}
         mics={mics}
+        hasTakes={takes.length > 0}
+        track={track}
       />
 
       <div className="ve-tl-body">
@@ -195,10 +214,12 @@ export const VideoTimeline = memo(function VideoTimeline({
             {showVoiceTrack && (
               <VoiceOverTrackRow
                 clips={takes}
+                trim={trim}
                 geo={geo}
                 live={liveTake}
-                deviceId={mics.deviceId}
-                onRemove={voice.remove}
+                analyser={voice.analyser}
+                muted={Boolean(track.voiceover_mute)}
+                actions={takeActions}
               />
             )}
             <ZoomTrackRow
