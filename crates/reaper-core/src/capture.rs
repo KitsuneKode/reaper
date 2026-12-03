@@ -1080,6 +1080,25 @@ fn confirm_recording_pause(
     })
 }
 
+fn pause_transition_time(
+    primary: Option<&PauseAcknowledgement>,
+    now: Instant,
+    realtime_us: u64,
+) -> (Instant, u64) {
+    let effective = primary.and_then(|ack| {
+        let stamp = ack.effective_realtime_us?;
+        (ack.requested_realtime_us..=ack.acknowledged_realtime_us)
+            .contains(&stamp)
+            .then_some(stamp)
+    });
+    effective
+        .and_then(|stamp| {
+            let lag = Duration::from_micros(realtime_us.checked_sub(stamp)?);
+            Some((now.checked_sub(lag)?, stamp))
+        })
+        .unwrap_or((now, realtime_us))
+}
+
 fn first_frame_path(video_path: &Path) -> PathBuf {
     let mut path = OsString::from(video_path.as_os_str());
     path.push(".ts");
@@ -3244,13 +3263,13 @@ impl RecorderController {
                 format!("Could not change pause state. The prior state was restored. {error}")
             });
         }
-        let primary_effective = acknowledgements
-            .first()
-            .and_then(|ack| ack.effective_realtime_us);
+        let (effective_at, effective_realtime_us) =
+            pause_transition_time(acknowledgements.first(), Instant::now(), now_realtime_us());
+        let effective_at = effective_at.max(rec.started_at);
         rec.pause_acknowledgements.extend(acknowledgements);
         if let Some(p_at) = rec.paused_at.take() {
             *lock_unpoison(&self.notice) = None;
-            let delta = p_at.elapsed().as_millis() as u64;
+            let delta = effective_at.saturating_duration_since(p_at).as_millis() as u64;
             let total = rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed) + delta;
             rec.paused_flag.store(false, Ordering::Relaxed);
             if let Some(camera) = &mut rec.camera {
@@ -3258,19 +3277,18 @@ impl RecorderController {
                 rec.write_journal();
             }
         } else {
+            rec.paused_at = Some(effective_at);
             let screen_ms = rec.current_elapsed_ms();
             if let Some(camera) = &mut rec.camera {
                 camera.pause(screen_ms);
                 rec.write_journal();
             }
-            rec.paused_at = Some(Instant::now());
             rec.paused_flag.store(true, Ordering::Relaxed);
         }
         {
             let mut marker = lock_unpoison(&rec.marker);
             marker.paused_total_ms = rec.paused_total_ms.load(Ordering::Relaxed);
-            marker.paused_since =
-                next_paused.then(|| primary_effective.unwrap_or_else(now_realtime_us));
+            marker.paused_since = next_paused.then_some(effective_realtime_us);
             let next_monitor = if !next_paused && marker.mode == "follow" {
                 focused_monitor()
                     .map(|monitor| monitor.name)
@@ -5765,6 +5783,37 @@ mod tests {
         });
         fs::remove_file(socket)?;
         Ok(())
+    }
+
+    #[test]
+    fn pause_clock_uses_the_effective_change_before_a_retry_reply() {
+        let now = Instant::now();
+        let reply = PauseAcknowledgement {
+            connector: "DP-3".into(),
+            paused: true,
+            requested_realtime_us: 10_000_000,
+            acknowledged_realtime_us: 10_850_000,
+            effective_realtime_us: Some(10_020_000),
+        };
+        let (paused_at, paused_since) = pause_transition_time(Some(&reply), now, 10_850_000);
+        assert_eq!(now.duration_since(paused_at), Duration::from_millis(830));
+        assert_eq!(paused_since, 10_020_000);
+        let resumed = PauseAcknowledgement {
+            paused: false,
+            requested_realtime_us: 12_000_000,
+            acknowledged_realtime_us: 12_600_000,
+            effective_realtime_us: Some(12_030_000),
+            ..reply
+        };
+        let (resumed_at, _) = pause_transition_time(
+            Some(&resumed),
+            now + Duration::from_millis(1750),
+            12_600_000,
+        );
+        assert_eq!(
+            resumed_at.duration_since(paused_at),
+            Duration::from_millis(2010)
+        );
     }
 
     #[test]
