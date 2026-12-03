@@ -2740,9 +2740,22 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             }
             Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
         },
-        (Method::Post, "/api/record/pause") => match state.ctrl.toggle_pause() {
-            Ok(st) => json_ok(&st, origin_ref),
-            Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+        (Method::Post, "/api/record/pause") => {
+            #[derive(serde::Deserialize)]
+            struct PauseRequest {
+                paused: Option<bool>,
+            }
+            let result = if body.trim().is_empty() {
+                state.ctrl.toggle_pause()
+            } else {
+                serde_json::from_str::<PauseRequest>(&body)
+                    .map_err(|error| error.to_string())
+                    .and_then(|request| state.ctrl.set_paused(request.paused))
+            };
+            match result {
+                Ok(st) => json_ok(&st, origin_ref),
+                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+            }
         },
         (Method::Post, "/api/record/click") => {
             let button = serde_json::from_str::<ClickPayload>(&body).ok().and_then(|p| p.button);
