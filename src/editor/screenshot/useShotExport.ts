@@ -73,7 +73,10 @@ export function useShotExport({
     if (busyRef.current) return;
     const p = projectRef.current;
     if (!p.image_path) {
-      flash({ text: "OCR runs on captured screenshots", error: true });
+      flash({
+        text: "Copy text works on screenshots you’ve taken. Take one to try it.",
+        error: true,
+      });
       return;
     }
     busyRef.current = true;

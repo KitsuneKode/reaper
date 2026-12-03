@@ -90,7 +90,7 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
         setOpen(next);
       }}
       className="max-w-lg"
-      title="Command palette"
+      title="Command menu"
       description="Record, open a project, export, or change the appearance"
     >
       <Command filter={filter}>
@@ -101,7 +101,7 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
         />
         <CommandList>
           <CommandEmpty>Nothing matches that.</CommandEmpty>
-          <CommandGroup heading="Capture">
+          <CommandGroup heading="Record and screenshot">
             <CommandItem disabled={props.busy} onSelect={run(props.onRecord)}>
               {props.recording ? <Square /> : <Circle />}
               {props.recording ? "Stop recording" : "Record"}

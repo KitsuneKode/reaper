@@ -16,6 +16,8 @@ import type { CaptureSettings } from "./useCaptureSettings";
 import type { RecordingState } from "./useRecordingStatus";
 import type { ShowToast } from "./useToast";
 
+export type StopState = "idle" | "saving" | "failed";
+
 interface CaptureDeps {
   settings: CaptureSettings;
   recording: RecordingState;
@@ -26,6 +28,8 @@ interface CaptureDeps {
 export function useCaptureActions({ settings, recording, onCaptured, showToast }: CaptureDeps) {
   const { status, setStatus } = recording;
   const [busy, setBusy] = useState(false);
+  /** Where a stop stands: saving the take, or failed and waiting for Retry stop. */
+  const [stopState, setStopState] = useState<StopState>("idle");
   const busyRef = useRef(false);
   const audio = settings.micEnabled ? "both" : "system";
 
@@ -55,13 +59,16 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
     setStatus((s) => ({ ...s, recording: false, paused: false, elapsed_ms: 0 }));
 
   const finishRecording = async () => {
+    setStopState("saving");
     try {
       const vid = await stopRecording();
+      setStopState("idle");
       resetStatus();
       onCaptured(normalizeProject<ReaperProject>({ ...vid, kind: "video" }));
     } catch (err) {
+      setStopState("failed");
       recording.refresh();
-      showToast(errorText(err, "Couldn’t stop the recording. Press Stop again."), { error: true });
+      showToast(errorText(err, "Couldn’t stop the recording. Press Retry stop."), { error: true });
     }
   };
 
@@ -78,6 +85,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
         webcam_enabled: settings.webcamEnabled,
       });
       setStatus(st);
+      setStopState("idle");
     } catch (err) {
       showToast(errorText(err, "Couldn’t start the recording. Try again."), { error: true });
     }
@@ -138,6 +146,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
 
   return {
     busy,
+    stopState,
     primaryAction,
     quickScreenshot,
     quickRecord,

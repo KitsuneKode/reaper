@@ -47,7 +47,7 @@ const THEME_OPTIONS: ChoiceOption<ThemePref>[] = [
 ];
 
 const SHORTCUTS: [string, string[]][] = [
-  ["Command palette", ["Ctrl", "K"]],
+  ["Command menu", ["Ctrl", "K"]],
   ["Search", ["/"]],
   ["Play / pause", ["Space"]],
   ["Play at 2×", ["Hold Space"]],

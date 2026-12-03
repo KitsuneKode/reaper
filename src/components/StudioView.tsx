@@ -77,6 +77,7 @@ export function StudioView({
       capabilities={library.capabilities}
       status={status}
       busy={capture.busy}
+      stopState={capture.stopState}
       windows={settings.windows}
       source={settings.source}
       selectedWindow={settings.selectedWindow}

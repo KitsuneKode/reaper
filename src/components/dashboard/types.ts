@@ -1,3 +1,4 @@
+import type { StopState } from "../../hooks/useCaptureActions";
 import type { LibrarySpace } from "../../lib/files";
 import type {
   CaptureCapabilities,
@@ -18,6 +19,8 @@ export interface DashboardProps {
   capabilities: CaptureCapabilities;
   status: RecordingStatus;
   busy: boolean;
+  /** A stop in flight ("saving") or one that failed and can be retried. */
+  stopState: StopState;
   windows: HyprWindow[];
   source: CaptureSource;
   selectedWindow: string | null;
