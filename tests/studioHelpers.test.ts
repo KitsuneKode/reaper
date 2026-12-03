@@ -136,7 +136,7 @@ describe("library model", () => {
       monitors: ["DP-1", "HDMI-A-1"],
       bridge_connected: true,
     };
-    expect(capabilityRows(caps)[0]).toEqual(["Screen capture", false]);
+    expect(capabilityRows(caps)[0]).toEqual(["Screenshots", false]);
     expect(engineSummary(caps)).toBe("2 displays");
     expect(engineSummary({ ...caps, monitors: [] })).toBe("1 display");
     expect(engineSummary({ ...caps, bridge_connected: false })).toBe("Not running");
@@ -152,7 +152,7 @@ describe("library model", () => {
       preset: "sharp",
     };
     expect(pillPrimaryLabel(idle, "video")).toBe("Record");
-    expect(pillPrimaryLabel(idle, "screenshot")).toBe("Capture");
+    expect(pillPrimaryLabel(idle, "screenshot")).toBe("Screenshot");
     expect(
       pillPrimaryLabel({ ...idle, recording: true, elapsed_ms: 61_000 }, "screenshot"),
     ).toMatch(/1/);

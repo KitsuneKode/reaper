@@ -162,7 +162,7 @@ export function CaptureMenu(props: DashboardProps) {
         />
         <MenuSwitch
           icon={<Focus strokeWidth={1.75} />}
-          label="Auto-zoom on clicks"
+          label="Auto zoom on clicks"
           checked={props.autoZoom}
           onChange={props.onToggleAutoZoom}
         />

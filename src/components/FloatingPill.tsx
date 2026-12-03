@@ -195,7 +195,7 @@ export function FloatingPill(props: FloatingPillProps) {
       className="pill"
       style={{ borderRadius: 999 }}
       role="toolbar"
-      aria-label="Capture"
+      aria-label="Record or take a screenshot"
       data-testid="floating-capture-pill"
     >
       {!standalone && (
@@ -212,7 +212,7 @@ export function FloatingPill(props: FloatingPillProps) {
       )}
 
       <PillRadioGroup
-        label="Capture area"
+        label="Source"
         options={SOURCES}
         value={source}
         disabled={recording}
@@ -222,7 +222,7 @@ export function FloatingPill(props: FloatingPillProps) {
         onChange={props.onSourceChange}
       />
       <PillRadioGroup
-        label="Capture type"
+        label="Screenshot or recording"
         options={MODES}
         value={mode}
         disabled={recording}

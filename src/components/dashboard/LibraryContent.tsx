@@ -62,7 +62,7 @@ function EmptyLibrary(props: LibraryContentProps) {
       body={
         video
           ? `Press Record in the header or on the desktop pill. Each take lands here, ready to edit; exports save to ${folder}.`
-          : `Press Capture in the header or on the desktop pill. Click a shot to copy it; files save to ${folder}.`
+          : `Press Screenshot in the header or on the desktop pill. Click a shot to copy it; files save to ${folder}.`
       }
       actions={
         <Button variant="secondary" onClick={openSample}>
