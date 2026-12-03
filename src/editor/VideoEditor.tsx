@@ -187,7 +187,7 @@ export function VideoEditor({
   });
 
   return (
-    <div className="ve" data-inspector={layout.visible ? "open" : "closed"}>
+    <div className="ve editor-in" data-inspector={layout.visible ? "open" : "closed"}>
       <VideoMedia
         player={player}
         sources={sources}

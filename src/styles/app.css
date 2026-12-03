@@ -1881,6 +1881,28 @@
     color: var(--ink-1);
   }
 
+  .editor-in {
+    animation: editor-in var(--dur-fast) var(--ease-out);
+  }
+
+  @keyframes editor-in {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .editor-in {
+      animation: none;
+    }
+  }
+
+  .editor-skeleton .ve-stage {
+    flex: 1;
+    border-radius: var(--r-card);
+    background: var(--stage);
+  }
+
   .ve-header {
     display: flex;
     flex-shrink: 0;
