@@ -34,12 +34,14 @@ export function Nav() {
           ))}
         </ul>
         <div className="flex items-center gap-2">
-          <a
-            href={SITE.repo}
-            className="hidden min-h-11 items-center rounded-md px-3 text-sm text-ink-2 transition-ink hover:text-ink-1 sm:inline-flex"
-          >
-            GitHub
-          </a>
+          {SITE.repo && (
+            <a
+              href={SITE.repo}
+              className="hidden min-h-11 items-center rounded-md px-3 text-sm text-ink-2 transition-ink hover:text-ink-1 sm:inline-flex"
+            >
+              GitHub
+            </a>
+          )}
           <ButtonLink href="#install" size="sm">
             Install
           </ButtonLink>

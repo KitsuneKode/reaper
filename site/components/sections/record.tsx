@@ -17,22 +17,22 @@ export function Record() {
           <SectionTitle id="record">Record every track from one pill</SectionTitle>
           <Lede>
             The pill floats on its own layer and hides itself from recordings on the same monitor,
-            so it never lands in your take. Each source records to its own file, and Reaper logs
-            your cursor, clicks and keys from Hyprland while you work.
+            so it stays out of your take. Each source records to its own file, and Reaper logs your
+            cursor, clicks and keys from Hyprland while you work.
           </Lede>
           <p className="text-sm text-ink-3">
             Bind it once: <Code>bind = SUPER SHIFT, K, exec, reaper pill</Code>
           </p>
         </div>
         <div className="flex flex-col gap-3 lg:col-span-7">
-          <div className="plate grain flex items-center justify-center rounded-xl px-4 py-16 sm:px-10 sm:py-24">
-            <div className="w-full max-w-md overflow-hidden rounded-full shadow-pop">
+          <div className="plate grain flex items-center justify-center rounded-xl px-4 py-12 sm:px-10 sm:py-16">
+            <div className="w-full max-w-xl overflow-hidden rounded-full shadow-pop">
               <Shot
                 name="pill"
                 widths={[403, 806]}
                 width={806}
                 height={94}
-                sizes="(min-width: 30rem) 28rem, calc(100vw - 4rem)"
+                sizes="(min-width: 40rem) 36rem, calc(100vw - 4rem)"
                 alt="The Reaper pill: region, window and screen sources, screenshot and video modes, microphone, camera and the Record button"
               />
             </div>
