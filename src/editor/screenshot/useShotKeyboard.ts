@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import { isActivatable, isTyping } from "../../lib/dom";
+import { isActivatable } from "../../lib/dom";
+import { shortcutMayAct } from "../../lib/keyScope";
 import type { AnnotationTool } from "../../lib/types";
 import { toolForKey } from "./constants";
 
@@ -57,7 +58,7 @@ export function useShotKeyboard(actions: ShotKeyActions) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTyping(e.target)) return;
+      if (!shortcutMayAct(e)) return;
       const a = actionsRef.current;
       if (handleModifierKey(e, a)) return;
       handlePlainKey(e, a);
