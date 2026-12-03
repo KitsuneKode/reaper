@@ -14,6 +14,7 @@
     "tokens:gen": "bun run scripts/gen-tokens.ts",
     "tokens:check": "bun run scripts/token-ratchet.ts",
     "doctor": "react-doctor . --verbose",
+    "e2e:voiceover": "bun run scripts/e2e-voiceover.ts",
     "bridge": "cargo run --manifest-path Cargo.toml -p reaper-bridge"
   },
   "dependencies": {

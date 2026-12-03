@@ -57,7 +57,13 @@ export const VideoTimeline = memo(function VideoTimeline({
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
   const mics = useMicDevices();
-  const voice = useVoiceOver({ player, edits, deviceId: mics.deviceId, onFlushSave });
+  const voice = useVoiceOver({
+    projectId: project.id,
+    player,
+    edits,
+    deviceId: mics.deviceId,
+    onFlushSave,
+  });
   const takes = useMemo(
     () => migrateTakes(project.audio_mix?.voiceovers, project.trim),
     [project.audio_mix?.voiceovers, project.trim],

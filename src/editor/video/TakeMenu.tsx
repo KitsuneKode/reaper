@@ -12,16 +12,12 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { formatTimecode } from "../../lib/spring";
 import type { VoiceOverClip } from "../../lib/types";
-import { gainLabel, isActive, takeLabel, takeLength } from "./voiceover";
+import { gainLabel, isActive, takeLabel, takeLength, takeName } from "./voiceover";
 
 export interface TakeActions {
   onChoose: (id: string) => void;
   onGain: (id: string, gain: number) => void;
   onRemove: (id: string) => void;
-}
-
-export function takeName(clip: VoiceOverClip, groupSize: number): string {
-  return groupSize > 1 ? `Take ${clip.take ?? 1}` : "Voice-over";
 }
 
 export function TakeMenu({

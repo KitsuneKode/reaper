@@ -87,10 +87,12 @@ export function browserTakeStore(): TakeStore {
         () => fallback.put(take),
       ),
     list: async (projectId) => {
-      const kept = await withStore("readonly", (s) =>
-        s.index("projectId").getAll(IDBKeyRange.only(projectId)),
-      ).catch(() => [] as PendingTake[]);
-      const mem = await fallback.list(projectId);
+      const [kept, mem] = await Promise.all([
+        withStore("readonly", (s) =>
+          s.index("projectId").getAll(IDBKeyRange.only(projectId)),
+        ).catch(() => [] as PendingTake[]),
+        fallback.list(projectId),
+      ]);
       return [...kept, ...mem].toSorted((a, b) => a.created - b.created);
     },
     remove: async (id) => {

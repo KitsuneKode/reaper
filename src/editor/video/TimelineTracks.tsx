@@ -18,8 +18,16 @@ import type {
   ZoomKeyframe,
 } from "../../lib/types";
 import { LiveWaveform } from "@/components/ui/live-waveform";
-import { type TakeActions, TakeMenu, takeName } from "./TakeMenu";
-import { activeTakes, takeLabel, takeLanes, takeLength, takeSpan, takesInGroup } from "./voiceover";
+import { type TakeActions, TakeMenu } from "./TakeMenu";
+import {
+  activeTakes,
+  takeLabel,
+  takeLanes,
+  takeLength,
+  takeName,
+  takeSpan,
+  takesInGroup,
+} from "./voiceover";
 import { WAVE_H } from "./constants";
 import {
   buildRuler,

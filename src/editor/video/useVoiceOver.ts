@@ -47,9 +47,8 @@ interface Session {
   startMs: number;
   startedAt: number;
   raf: number;
-  timer: number;
   released: boolean;
-  offs: (() => void)[];
+  listeners: AbortController;
 }
 
 function pickMime(): string | undefined {
@@ -88,8 +87,7 @@ function release(s: Session) {
   if (s.released) return;
   s.released = true;
   cancelAnimationFrame(s.raf);
-  window.clearInterval(s.timer);
-  for (const off of s.offs) off();
+  s.listeners.abort();
   if (s.recorder && s.recorder.state !== "inactive") {
     try {
       s.recorder.stop();
@@ -118,11 +116,13 @@ function takeStore(): TakeStore {
 }
 
 export function useVoiceOver({
+  projectId,
   player,
   edits,
   deviceId,
   onFlushSave,
 }: {
+  projectId: string;
   player: VideoPlayer;
   edits: VideoEdits;
   deviceId: string | null;
@@ -173,6 +173,7 @@ export function useVoiceOver({
   );
 
   const persistRef = useRef<(take: PendingTake) => Promise<void>>(async () => undefined);
+  const saving = useRef(new Set<string>());
 
   const discard = useCallback(
     async (take: PendingTake) => {
@@ -205,6 +206,7 @@ export function useVoiceOver({
         toast("Open that recording to save its voice-over");
         return;
       }
+      saving.current.add(take.id);
       try {
         await saveTake(take, {
           store: takeStore(),
@@ -216,13 +218,17 @@ export function useVoiceOver({
         toast.dismiss(`take-${take.id}`);
       } catch (err) {
         offerRetry(take, err);
+      } finally {
+        saving.current.delete(take.id);
       }
     },
     [commit, hasTake, offerRetry, onFlushSave, projectRef],
   );
+  const offerRef = useRef(offerRetry);
   useEffect(() => {
     persistRef.current = persist;
-  }, [persist]);
+    offerRef.current = offerRetry;
+  }, [persist, offerRetry]);
 
   const finish = useCallback(
     async (keep: boolean) => {
@@ -309,9 +315,8 @@ export function useVoiceOver({
       startMs: 0,
       startedAt: performance.now(),
       raf: 0,
-      timer: 0,
       released: false,
-      offs: [],
+      listeners: new AbortController(),
     };
     session.current = s;
     setAnalyser(node);
@@ -332,9 +337,8 @@ export function useVoiceOver({
       }
       void finish(s.recorder !== null);
     };
-    const track = stream.getAudioTracks()[0];
-    track?.addEventListener("ended", lost);
-    s.offs.push(() => track?.removeEventListener("ended", lost));
+    const { signal } = s.listeners;
+    stream.getAudioTracks()[0]?.addEventListener("ended", lost, { signal });
 
     for (let n = COUNT_IN; n > 0; n -= 1) {
       moveTo({ kind: "count", n });
@@ -357,18 +361,13 @@ export function useVoiceOver({
     const onData = (e: BlobEvent) => {
       if (e.data.size > 0) s.chunks.push(e.data);
     };
-    recorder.addEventListener("dataavailable", onData);
-    recorder.addEventListener("error", lost);
-    s.offs.push(() => {
-      recorder.removeEventListener("dataavailable", onData);
-      recorder.removeEventListener("error", lost);
-    });
+    recorder.addEventListener("dataavailable", onData, { signal });
+    recorder.addEventListener("error", lost, { signal });
     silenceVideo(true);
     if (!player.playingRef.current) player.togglePlay();
     s.startMs = player.playheadRef.current;
     recorder.start(1000);
     s.startedAt = performance.now();
-    s.timer = window.setInterval(() => setElapsed(performance.now() - s.startedAt), 100);
     setElapsed(0);
     moveTo({ kind: "recording", startMs: s.startMs });
   }, [deviceId, finish, moveTo, player, silenceVideo]);
@@ -384,6 +383,15 @@ export function useVoiceOver({
     const k = phaseRef.current.kind;
     if (k === "arming" || k === "count" || k === "recording") void finish(false);
   }, [finish]);
+
+  useEffect(() => {
+    if (phase.kind !== "recording") return;
+    const id = window.setInterval(() => {
+      const s = session.current;
+      if (s) setElapsed(performance.now() - s.startedAt);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [phase.kind]);
 
   useEffect(() => {
     if (phase.kind !== "recording") return;
@@ -406,23 +414,22 @@ export function useVoiceOver({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [phase.kind, cancel]);
 
-  const projectId = player.projectRef.current.id;
   useEffect(() => {
     let live = true;
     void takeStore()
       .list(projectId)
-      .then(async (takes) => {
-        for (const take of takes) {
-          if (!live) return;
-          if (hasTake(take.id)) await takeStore().remove(take.id);
-          else offerRetry(take, null);
-        }
+      .then((takes) => {
+        if (!live) return;
+        const idle = takes.filter((t) => !saving.current.has(t.id));
+        const saved = idle.filter((t) => hasTake(t.id));
+        for (const take of idle) if (!hasTake(take.id)) offerRef.current(take, null);
+        return Promise.all(saved.map((t) => takeStore().remove(t.id)));
       })
       .catch(() => undefined);
     return () => {
       live = false;
     };
-  }, [projectId, hasTake, offerRetry]);
+  }, [projectId, hasTake]);
 
   useEffect(() => {
     mounted.current = true;
