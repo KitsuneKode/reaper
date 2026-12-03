@@ -169,7 +169,7 @@ function CursorGroup({ project, edits }: InspectorContext) {
         max={2}
         step={0.05}
         value={project.cursor_scale}
-        onChange={(v) => edits.updateProject({ cursor_scale: v })}
+        onChange={(v) => edits.updateProject({ cursor_scale: v }, "cursor_scale")}
         format={(v) => `${v.toFixed(2)}×`}
       />
       <div className="sfield">

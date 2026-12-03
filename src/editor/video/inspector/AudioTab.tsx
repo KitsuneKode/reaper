@@ -283,11 +283,14 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   const visible = showAll ? cues : cues.slice(0, CAPTION_PREVIEW);
   const hidden = cues.length - visible.length;
   const updateCueText = (id: string, text: string) => {
-    edits.updateProject({
-      captions: cues.map((c) =>
-        c.id === id ? { ...c, text, words: retimeWords(c.start_ms, c.end_ms, text) } : c,
-      ),
-    });
+    edits.updateProject(
+      {
+        captions: cues.map((c) =>
+          c.id === id ? { ...c, text, words: retimeWords(c.start_ms, c.end_ms, text) } : c,
+        ),
+      },
+      `caption:${id}:text`,
+    );
   };
   const removeCue = (id: string) => {
     edits.updateProject({ captions: cues.filter((c) => c.id !== id) });

@@ -56,7 +56,7 @@ export function VideoHeader({
           aria-label="Project title"
           value={project.title}
           placeholder="Untitled"
-          onChange={(e) => history.updateProject({ title: e.target.value })}
+          onChange={(e) => history.updateProject({ title: e.target.value }, "title")}
           className="ve-title"
           spellCheck={false}
         />

@@ -22,12 +22,22 @@ export function applyVideoPatch(cur: VideoProject, patch: Partial<VideoProject>)
   return next;
 }
 
-export function patchKey(patch: Partial<VideoProject>): string {
-  return Object.keys(patch).toSorted().join(",");
+/** The undo key for a continuous control: the setting group and the fields it changes. */
+export function fieldsKey(scope: string, patch: object): string {
+  return `${scope}:${Object.keys(patch).toSorted().join(",")}`;
 }
 
-export function shouldCoalesce(prevKey: string, key: string, elapsedMs: number, windowMs: number) {
-  return prevKey !== "" && prevKey === key && elapsedMs <= windowMs;
+/**
+ * Edits merge into one undo step only when both name the same continuous control. Adding,
+ * deleting and cutting pass no key, so two of them in quick succession stay two steps.
+ */
+export function shouldCoalesce(
+  prevKey: string | undefined,
+  key: string | undefined,
+  elapsedMs: number,
+  windowMs: number,
+): boolean {
+  return key !== undefined && prevKey === key && elapsedMs <= windowMs;
 }
 
 export function zoomAtPlayhead(

@@ -1,9 +1,11 @@
 import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
 import type { VideoProject } from "../../lib/types";
-import { applyVideoPatch, patchKey, shouldCoalesce } from "./projectEdits";
+import { applyVideoPatch, shouldCoalesce } from "./projectEdits";
 
 const UNDO_LIMIT = 60;
 const COALESCE_MS = 600;
+
+export type UpdateProject = (patch: Partial<VideoProject>, coalesceKey?: string) => void;
 
 export function useVideoHistory(
   projectRef: RefObject<VideoProject>,
@@ -14,7 +16,7 @@ export function useVideoHistory(
   const undoRef = useRef<VideoProject[]>([]);
   const redoRef = useRef<VideoProject[]>([]);
   const lastEditAtRef = useRef(0);
-  const lastKeyRef = useRef("");
+  const lastKeyRef = useRef<string | undefined>(undefined);
 
   const commit = useCallback(
     (next: VideoProject) => {
@@ -25,11 +27,10 @@ export function useVideoHistory(
     [onChange, projectRef],
   );
 
-  const updateProject = useCallback(
-    (patch: Partial<VideoProject>) => {
+  const updateProject = useCallback<UpdateProject>(
+    (patch, key) => {
       const cur = projectRef.current;
       const now = performance.now();
-      const key = patchKey(patch);
       if (!shouldCoalesce(lastKeyRef.current, key, now - lastEditAtRef.current, COALESCE_MS)) {
         undoRef.current.push(cur);
         if (undoRef.current.length > UNDO_LIMIT) undoRef.current.shift();
@@ -47,7 +48,7 @@ export function useVideoHistory(
       const target = from.pop();
       if (!target) return;
       to.push(projectRef.current);
-      lastKeyRef.current = "";
+      lastKeyRef.current = undefined;
       commit(target);
       flashOsd(label);
     },
