@@ -126,6 +126,12 @@
 }
 
 @font-face {
+  font-family: "Knewave";
+  src: url("../../assets/fonts/Knewave-Regular.ttf") format("truetype");
+  font-display: swap;
+}
+
+@font-face {
   font-family: "Geist Fallback";
   src: local("Inter"), local("Liberation Sans"), local("DejaVu Sans"), local("Arial");
   size-adjust: 101.6%;
@@ -2935,5 +2941,246 @@
 
   .ve-transport {
     padding: 0 8px 0 12px;
+  }
+}
+
+@layer components {
+  .wm-row {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wm-toggle {
+    --wm-hold: 700ms;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 8px;
+    border-radius: var(--radius-md);
+    color: var(--ink-1);
+    text-align: left;
+    touch-action: none;
+    user-select: none;
+    transition: background-color var(--dur-fast) var(--ease-out);
+    &:hover:not(:disabled) {
+      background: var(--well);
+    }
+    &:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 1px;
+    }
+    &:active:not(:disabled) .wm-box {
+      transform: scale(0.94);
+    }
+  }
+
+  .wm-box {
+    position: relative;
+    display: grid;
+    flex-shrink: 0;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 9999px;
+    box-shadow: inset 0 0 0 1.5px var(--line-strong);
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+
+  .wm-check {
+    position: relative;
+    width: 12px;
+    height: 12px;
+    color: var(--primary-foreground);
+    opacity: 0;
+    transform: scale(0.6);
+    transition:
+      opacity var(--dur-fast) var(--ease-out),
+      transform var(--dur-base) var(--ease-out);
+  }
+
+  .wm-box::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--primary);
+    opacity: 0;
+    transform: scale(0.6);
+    transition:
+      opacity var(--dur-fast) var(--ease-out),
+      transform var(--dur-base) var(--ease-out);
+  }
+
+  .wm-toggle[aria-checked="true"] {
+    .wm-box::before,
+    .wm-check {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  .wm-ring-half {
+    position: absolute;
+    inset: -3px auto -3px auto;
+    z-index: 1;
+    width: 12px;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .wm-ring-r {
+    right: -3px;
+  }
+
+  .wm-ring-l {
+    left: -3px;
+  }
+
+  .wm-ring-fill {
+    position: absolute;
+    top: 0;
+    width: 24px;
+    height: 24px;
+    border: 2px solid transparent;
+    border-radius: 9999px;
+    border-bottom-color: var(--primary);
+    border-left-color: var(--primary);
+    opacity: 0;
+    transition:
+      transform var(--dur-base) var(--ease-out),
+      opacity var(--dur-base) var(--ease-out);
+  }
+
+  .wm-ring-r .wm-ring-fill {
+    left: -12px;
+    transform: rotate(45deg);
+  }
+
+  .wm-ring-l .wm-ring-fill {
+    left: 0;
+    transform: rotate(225deg);
+  }
+
+  .wm-toggle[data-holding] {
+    .wm-ring-fill {
+      opacity: 1;
+      transition:
+        transform calc(var(--wm-hold) / 2) linear,
+        opacity var(--dur-fast) var(--ease-out);
+    }
+    .wm-ring-r .wm-ring-fill {
+      transform: rotate(225deg);
+    }
+    .wm-ring-l .wm-ring-fill {
+      transform: rotate(405deg);
+      transition-delay: calc(var(--wm-hold) / 2);
+    }
+    .wm-check {
+      transform: scale(0.86);
+    }
+  }
+
+  .wm-label {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--text-xs);
+    line-height: 1.4;
+  }
+
+  .wm-brand {
+    font-family: "Knewave", var(--font-sans);
+    letter-spacing: 0.02em;
+  }
+
+  .wm-state {
+    font-size: var(--text-xs);
+    color: var(--ink-2);
+  }
+
+  .export-menu-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 2px 8px 0;
+    font-size: var(--text-xs);
+    color: var(--ink-2);
+  }
+
+  .export-menu-meta strong {
+    font-weight: 500;
+    color: var(--ink-1);
+  }
+
+  .insp-warn {
+    margin: 0;
+    font-size: var(--text-xs);
+    line-height: 1.5;
+    color: var(--ink-1);
+    text-wrap: pretty;
+  }
+
+  .safe-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 1;
+    transition: opacity var(--dur-base) var(--ease-out);
+    &[data-hidden] {
+      opacity: 0;
+    }
+  }
+
+  .safe-zone {
+    position: absolute;
+    background: var(--safe-zone-fill);
+    box-shadow: inset 0 0 0 1px var(--safe-zone-line);
+  }
+
+  .safe-zone-label {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    padding: 2px 6px;
+    font-size: var(--text-xs);
+    color: var(--safe-zone-ink);
+    white-space: nowrap;
+    &[data-side="rail"] {
+      left: auto;
+      bottom: auto;
+      top: 0;
+      right: 0;
+      padding: 6px 2px;
+      writing-mode: vertical-rl;
+    }
+  }
+
+  .safe-frame {
+    position: absolute;
+    border-radius: 2px;
+    box-shadow: 0 0 0 1px var(--safe-zone-ink);
+    opacity: 0.6;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .wm-box,
+    .wm-check,
+    .wm-box::before,
+    .safe-overlay {
+      transition-duration: 0s;
+    }
+    .wm-toggle:active:not(:disabled) .wm-box {
+      transform: none;
+    }
+    .wm-ring-fill,
+    .wm-toggle[data-holding] .wm-ring-fill {
+      transform: rotate(225deg);
+      transition: opacity var(--wm-hold) linear;
+    }
+    .wm-ring-l .wm-ring-fill,
+    .wm-toggle[data-holding] .wm-ring-l .wm-ring-fill {
+      transform: rotate(405deg);
+    }
   }
 }

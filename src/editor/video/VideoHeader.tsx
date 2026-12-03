@@ -6,7 +6,7 @@ import { Hint } from "../../components/hint";
 import { RevealButton } from "../../components/RevealButton";
 import { revealPathOf } from "../../lib/files";
 import type { ExportPreset, VideoProject } from "../../lib/types";
-import type { SocialPreset } from "./constants";
+import type { FormatPreset } from "./constants";
 import { type EditorNote, ExportControls } from "./ExportControls";
 import type { VideoHistory } from "./useVideoHistory";
 
@@ -15,7 +15,7 @@ interface VideoHeaderProps {
   history: VideoHistory;
   canReveal: boolean;
   exportPreset: ExportPreset;
-  social: SocialPreset | null;
+  format: FormatPreset | null;
   onExportPresetChange: (preset: ExportPreset) => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -30,7 +30,7 @@ export function VideoHeader({
   history,
   canReveal,
   exportPreset,
-  social,
+  format,
   onExportPresetChange,
   inspectorOpen,
   onToggleInspector,
@@ -111,7 +111,8 @@ export function VideoHeader({
         <ExportControls
           project={project}
           preset={exportPreset}
-          social={social}
+          format={format}
+          onWatermarkChange={(watermark) => history.updateProject({ watermark })}
           onPresetChange={onExportPresetChange}
           onFlushSave={onFlushSave}
           onNote={onNote}

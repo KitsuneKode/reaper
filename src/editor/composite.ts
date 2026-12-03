@@ -1,6 +1,20 @@
 import { drawCameraPlaceholder, drawDemoStudioFrame } from "../lib/artwork";
 import { mediaUrl } from "../lib/bridge";
+import watermarkUrl from "../../assets/watermark/shot-on-reaper.png";
+import {
+  BASE_CANVAS,
+  baseLayout,
+  isFixedAspect,
+  layoutInputOf,
+  liftClearOf,
+  placeInSafe,
+  type Rect,
+  safeInsets,
+  toEven,
+  markRect,
+} from "../lib/format";
 import { monitorTransitionAt } from "../lib/monitorTransition";
+import { reframeTrackFor, viewRectAt } from "../lib/reframe";
 import {
   activeCaptionAt,
   anchoredBubbleRect,
@@ -27,20 +41,9 @@ export interface CanvasSize {
 
 type FixedAspect = Exclude<FrameAspect, "auto">;
 
-export const CANVAS_SIZES: Record<FixedAspect, CanvasSize> = {
-  "16:9": { width: 1920, height: 1080 },
-  "1:1": { width: 1080, height: 1080 },
-  "4:5": { width: 1080, height: 1350 },
-  "9:16": { width: 1080, height: 1920 },
-};
+export const CANVAS_SIZES: Record<FixedAspect, CanvasSize> = BASE_CANVAS;
 
-export const BROWSER_BAR_RATIO = 0.026;
-
-const toEven = (v: number) => Math.max(2, Math.floor(v / 2) * 2);
-
-function isFixedAspect(aspect: unknown): aspect is FixedAspect {
-  return typeof aspect === "string" && Object.hasOwn(CANVAS_SIZES, aspect);
-}
+export { BROWSER_BAR_RATIO } from "../lib/format";
 
 export function resolveCanvasSize(
   aspect: string | null | undefined,
@@ -52,7 +55,7 @@ export function resolveCanvasSize(
 }
 
 export function browserBarHeight(frameW: number): number {
-  return Math.round(frameW * BROWSER_BAR_RATIO);
+  return Math.round(frameW * 0.026);
 }
 
 export interface OutputGeometry {
@@ -64,46 +67,62 @@ export interface OutputGeometry {
   frameW: number;
   frameH: number;
   barH: number;
+  view: [number, number];
+  camera: Rect | null;
+  safe: Rect;
+  safeActive: boolean;
 }
 
 export function outputGeometry(
-  p: Pick<VideoProject, "width" | "height" | "frame">,
+  p: Pick<VideoProject, "width" | "height" | "frame"> &
+    Partial<Pick<VideoProject, "webcam" | "format">>,
 ): OutputGeometry {
-  const srcW = Math.max(320, Math.floor((p.width || 1920) / 2) * 2);
-  const srcH = Math.max(180, Math.floor((p.height || 1080) / 2) * 2);
-  const pad = Math.floor(Math.max(0, Math.min(180, Math.round(p.frame.padding))) / 2) * 2;
-  const bar = p.frame.browser_bar === true;
-  if (!isFixedAspect(p.frame.aspect)) {
-    const barH = bar ? browserBarHeight(srcW) : 0;
-    const out = resolveCanvasSize("auto", srcW + pad * 2, srcH + barH + pad * 2);
-    return {
-      outW: out.width,
-      outH: out.height,
-      pad,
-      frameX: pad,
-      frameY: pad + barH,
-      frameW: srcW,
-      frameH: srcH,
-      barH,
-    };
-  }
-  const { width: outW, height: outH } = CANVAS_SIZES[p.frame.aspect];
-  const availW = Math.max(2, outW - pad * 2);
-  const availH = Math.max(2, outH - pad * 2);
-  const fit = Math.min(availW / srcW, availH / (srcH + (bar ? srcW * BROWSER_BAR_RATIO : 0)));
-  const frameW = toEven(srcW * fit);
-  const barH = bar ? browserBarHeight(frameW) : 0;
-  const frameH = Math.min(toEven(availH - barH), toEven((frameW * srcH) / srcW + 1));
+  const l = baseLayout(layoutInputOf({ ...p, width: p.width || 1920, height: p.height || 1080 }));
   return {
-    outW,
-    outH,
-    pad,
-    frameX: Math.round((outW - frameW) / 2),
-    frameY: Math.round((outH - frameH - barH) / 2) + barH,
-    frameW,
-    frameH,
-    barH,
+    outW: l.outW,
+    outH: l.outH,
+    pad: l.pad,
+    frameX: l.frame.x,
+    frameY: l.frame.y,
+    frameW: l.frame.w,
+    frameH: l.frame.h,
+    barH: l.barH,
+    view: l.view,
+    camera: l.camera,
+    safe: l.safe,
+    safeActive: safeInsets(p.format) !== null,
   };
+}
+
+let watermarkImage: { img: HTMLImageElement; ready: boolean } | null = null;
+
+function getWatermarkImage(): HTMLImageElement | null {
+  if (typeof Image === "undefined") return null;
+  if (!watermarkImage) {
+    const img = new Image();
+    const entry = { img, ready: false };
+    watermarkImage = entry;
+    img.addEventListener(
+      "load",
+      () => {
+        entry.ready = true;
+        for (const listener of backdropListeners) listener();
+      },
+      { once: true },
+    );
+    img.src = watermarkUrl;
+  }
+  return watermarkImage.ready ? watermarkImage.img : null;
+}
+
+export function drawWatermark(ctx: Ctx2D, mark: Rect) {
+  const img = getWatermarkImage();
+  if (!img) return;
+  ctx.save();
+  ctx.globalAlpha = 1;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, mark.x, mark.y, mark.w, mark.h);
+  ctx.restore();
 }
 
 const TRAFFIC_LIGHTS = ["#FF5F57", "#FEBC2E", "#28C840"];
@@ -282,9 +301,10 @@ export function webcamRectAt(project: VideoProject, tMs: number): BubbleRect | n
   const wc = project.webcam ?? DEFAULT_WEBCAM;
   if (!wc.enabled) return null;
   const geo = outputGeometry(project);
+  if (geo.camera) return null;
   const cam = evaluateCamera(tMs, project.zooms, [], [], false);
   const shrink = computeWebcamBubbleScale(cam.scale, wc.auto_shrink_on_zoom);
-  return anchoredBubbleRect(geo.outW, geo.outH, wc, shrink);
+  return anchoredBubbleRect(geo.outW, geo.outH, wc, shrink, 8, geo.safeActive ? geo.safe : null);
 }
 
 function drawCursor(
@@ -411,7 +431,8 @@ interface StaticLayer {
 const staticLayers = new WeakMap<HTMLCanvasElement, StaticLayer>();
 
 export function staticLayerKey(
-  project: Pick<VideoProject, "width" | "height" | "frame" | "backdrop">,
+  project: Pick<VideoProject, "width" | "height" | "frame" | "backdrop"> &
+    Partial<Pick<VideoProject, "webcam">>,
   pixelW: number,
   pixelH: number,
 ): string {
@@ -436,6 +457,8 @@ export function staticLayerKey(
     f.shadow,
     f.tilt ?? 0,
     f.browser_bar ? 1 : 0,
+    f.reframe ?? "fit",
+    project.webcam?.enabled && project.webcam.layout === "stack" ? 1 : 0,
   ].join("|");
 }
 
@@ -516,11 +539,16 @@ function blitStaticLayer(
   return true;
 }
 
+export interface CompositeOptions {
+  watermark?: boolean;
+}
+
 export function drawVideoComposite(
   canvas: HTMLCanvasElement,
   project: VideoProject,
   tMs: number,
   media: CompositeMedia = {},
+  options: CompositeOptions = {},
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -550,34 +578,51 @@ export function drawVideoComposite(
   ctx.roundRect(fx, fy, W, H, barH > 0 ? [0, 0, radius, radius] : radius);
   ctx.clip();
 
+  const [u0, v0, vw, vh] =
+    geo.view[0] < 1 || geo.view[1] < 1
+      ? viewRectAt(
+          reframeTrackFor(
+            project.trim.start_ms,
+            project.trim.end_ms,
+            project.zooms,
+            samples,
+            geo.view,
+          ),
+          tMs,
+          geo.view,
+        )
+      : [0, 0, 1, 1];
   const s = Math.max(1, cam.scale);
   const halfW = W / (2 * s);
   const halfH = H / (2 * s);
-  const focusX = Math.max(halfW, Math.min(W - halfW, cam.centerX * W));
-  const focusY = Math.max(halfH, Math.min(H - halfH, cam.centerY * H));
+  const focusX = Math.max(halfW, Math.min(W - halfW, ((cam.centerX - u0) / vw) * W));
+  const focusY = Math.max(halfH, Math.min(H - halfH, ((cam.centerY - v0) / vh) * H));
   ctx.translate(fx + W / 2, fy + H / 2);
   ctx.scale(s, s);
   ctx.translate(-focusX, -focusY);
+  const fullW = W / vw;
+  const fullH = H / vh;
+  ctx.translate(-u0 * fullW, -v0 * fullH);
 
   const vid = media.video;
   const drewMonitors =
     !project.demo_mode && media.monitors
-      ? drawMonitorLayers(ctx, project, tMs, media.monitors, W, H)
+      ? drawMonitorLayers(ctx, project, tMs, media.monitors, fullW, fullH)
       : false;
   if (drewMonitors) {
     ctx.globalAlpha = alpha;
   } else if (isReady(vid) && !project.demo_mode) {
-    ctx.drawImage(vid, 0, 0, W, H);
+    ctx.drawImage(vid, 0, 0, fullW, fullH);
   } else if (project.demo_mode) {
-    drawDemoStudioFrame(ctx, W, H, tMs);
+    drawDemoStudioFrame(ctx, fullW, fullH, tMs);
   } else {
     ctx.fillStyle = "#0B0B0D";
-    ctx.fillRect(0, 0, W, H);
+    ctx.fillRect(0, 0, fullW, fullH);
   }
 
   if (samples.length > 0) {
-    const cx = cam.cursorX * W;
-    const cy = cam.cursorY * H;
+    const cx = cam.cursorX * fullW;
+    const cy = cam.cursorY * fullH;
     const unit = H / 1080;
     if (project.click_ripples && cam.rippleProgress !== null) {
       const p = cam.rippleProgress;
@@ -609,7 +654,11 @@ export function drawVideoComposite(
 
   const wc = project.webcam ?? DEFAULT_WEBCAM;
   if (wc.enabled) {
-    const wl = webcamLayoutAt(outW, outH, wc, tMs, cam.scale);
+    const wl = webcamLayoutAt(outW, outH, wc, tMs, cam.scale, {
+      safe: geo.safeActive ? geo.safe : null,
+      panel: geo.camera,
+      panelRadius: project.frame.radius,
+    });
     if (wl.opacity > 0.005) {
       const corner = Math.min(wl.radius, wl.w / 2, wl.h / 2);
       ctx.save();
@@ -671,6 +720,8 @@ export function drawVideoComposite(
     }
   }
 
+  const safe = geo.safeActive ? geo.safe : null;
+  const mark = options.watermark ? markRect(outW, outH, geo.safe, project.webcam) : null;
   let hudBottomPad = 0;
   if (project.show_keystrokes && cam.activeKeystroke && cam.keystrokeAlpha > 0.005) {
     const unit = H / 1080;
@@ -680,8 +731,15 @@ export function drawVideoComposite(
     ctx.font = `600 ${fs}px "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif`;
     const tw = ctx.measureText(cam.activeKeystroke).width + fs * 1.6;
     const th = fs * 2;
-    const kx = fx + (W - tw) / 2;
-    const ky = fy + H - th - 36 * unit;
+    const { x: kx, y: ky } = placeInSafe(
+      fx + (W - tw) / 2,
+      fy + H - th - 36 * unit,
+      tw,
+      th,
+      safe,
+      0,
+      unit,
+    );
     hudBottomPad = th + 10 * unit;
     ctx.fillStyle = "rgba(12,12,14,0.88)";
     ctx.beginPath();
@@ -709,14 +767,23 @@ export function drawVideoComposite(
         ? cap.cue.words.map((w) => w.word)
         : cap.cue.text.split(/\s+/).filter(Boolean);
       const padX = fs * 1.1;
-      const maxBoxW = Math.max(64, Math.min(outW, Math.round(W * 0.88)));
+      const maxBoxW = Math.max(64, Math.min(outW, safe?.w ?? outW, Math.round(W * 0.88)));
       const limit = Math.max(fs, maxBoxW - padX * 2);
       const laid = layCaptionWords(ctx, words, limit);
       const textW = laid.at(-1)?.x1 ?? 0;
       const boxW = Math.min(maxBoxW, Math.ceil(textW + padX * 2));
       const boxH = Math.ceil(fs * 2.15);
-      const bx = fx + (W - boxW) / 2;
-      const by = fy + H - boxH - 40 * unit - hudBottomPad;
+      const placed = placeInSafe(
+        fx + (W - boxW) / 2,
+        fy + H - boxH - 40 * unit - hudBottomPad,
+        boxW,
+        boxH,
+        safe,
+        hudBottomPad,
+        unit,
+      );
+      const bx = placed.x;
+      const by = liftClearOf({ x: placed.x, y: placed.y, w: boxW, h: boxH }, mark, 12 * unit).y;
       ctx.fillStyle = "rgba(10,11,15,0.86)";
       ctx.beginPath();
       ctx.roundRect(bx, by, boxW, boxH, Math.min(fs * 0.62, boxH / 2));
@@ -748,6 +815,7 @@ export function drawVideoComposite(
       ctx.restore();
     }
   }
+  if (mark) drawWatermark(ctx, mark);
 }
 
 interface LaidCaptionWord {

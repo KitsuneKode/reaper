@@ -1,12 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
-  activeSocialPreset,
+  activeFormat,
+  durationNote,
   estimateShareBytes,
   exportOptionsFor,
+  FORMAT_PRESETS,
+  formatById,
+  frameFor,
+  FIT_PADDING,
   GITHUB_MAX_BYTES,
+  isOverDuration,
+  MBPS,
   SHARE_MAX_HEIGHT,
-  SOCIAL_PRESETS,
-  socialPresetById,
   TL_ZOOM_MAX,
 } from "../src/editor/video/constants";
 import {
@@ -88,49 +93,91 @@ describe("timeline zoom", () => {
   });
 });
 
-describe("social presets", () => {
-  test("cover the five creator targets", () => {
-    expect(SOCIAL_PRESETS.map((s) => s.label)).toEqual([
-      "X 16:9",
-      "LinkedIn 1:1",
-      "Portrait 4:5",
-      "Vertical 9:16",
-      "GitHub <10 MB",
+describe("format presets", () => {
+  test("cover short-form, long-form and feed targets", () => {
+    expect(FORMAT_PRESETS.map((f) => f.id)).toEqual([
+      "reels",
+      "tiktok",
+      "shorts",
+      "youtube-1080",
+      "youtube-1440",
+      "youtube-4k",
+      "x",
+      "linkedin-square",
+      "linkedin-portrait",
+      "feed",
+      "github",
     ]);
-    expect(SOCIAL_PRESETS.map((s) => s.aspect)).toEqual(["16:9", "1:1", "4:5", "9:16", "auto"]);
+    for (const f of FORMAT_PRESETS) {
+      expect(f.width % 2).toBe(0);
+      expect(f.height % 2).toBe(0);
+      expect(f.fps === 30 || f.fps === 60).toBe(true);
+    }
   });
 
-  test("a preset is active only while the canvas and encoder still match it", () => {
-    expect(activeSocialPreset("vertical", "9:16", "share")?.id).toBe("vertical");
-    expect(activeSocialPreset("vertical", "16:9", "share")).toBeNull();
-    expect(activeSocialPreset("vertical", "9:16", "gif")).toBeNull();
-    expect(activeSocialPreset(null, "9:16", "share")).toBeNull();
+  test("a format is active only while the canvas still matches it", () => {
+    expect(activeFormat("reels", "9:16")?.id).toBe("reels");
+    expect(activeFormat("reels", "16:9")).toBeNull();
+    expect(activeFormat("nope", "9:16")).toBeNull();
+    expect(activeFormat(null, "9:16")).toBeNull();
   });
 
-  test("export options follow the preset", () => {
+  test("export options follow the format", () => {
     expect(exportOptionsFor("share", 60)).toEqual({
       preset: "share",
       fps: 60,
       max_height: SHARE_MAX_HEIGHT,
     });
     expect(exportOptionsFor("sharp", 60)).toEqual({ preset: "sharp", fps: 60 });
-    expect(exportOptionsFor("share", 60, socialPresetById("github"))).toEqual({
+    expect(exportOptionsFor("share", 60, formatById("github"))).toEqual({
       preset: "share",
       fps: 30,
       max_height: 720,
       max_size_mb: 10,
     });
-    expect(exportOptionsFor("share", 24, socialPresetById("vertical"))).toEqual({
+    expect(exportOptionsFor("share", 24, formatById("reels"), false)).toEqual({
       preset: "share",
       fps: 24,
       max_height: 1920,
+      canvas_height: 1920,
+      video_bitrate: 10 * MBPS,
+      watermark: false,
     });
+    expect(exportOptionsFor("gif", 60, formatById("youtube-4k"), true)).toEqual({
+      preset: "gif",
+      fps: 60,
+      max_height: 2160,
+      canvas_height: 2160,
+      watermark: true,
+    });
+  });
+
+  test("vertical follow goes full-bleed and a fit format brings the padding back", () => {
+    const start = { padding: 112, radius: 18, shadow: 0.6, inset: 0, aspect: "16:9" as const };
+    const reels = frameFor(formatById("reels")!, start);
+    expect(reels).toMatchObject({ aspect: "9:16", reframe: "follow", padding: 0, radius: 18 });
+    const back = frameFor(formatById("youtube-1080")!, reels);
+    expect(back).toMatchObject({ aspect: "16:9", reframe: "fit", padding: FIT_PADDING });
+    expect(frameFor(formatById("linkedin-portrait")!, start).padding).toBe(112);
+    expect(frameFor(formatById("x")!, { ...start, padding: 0 }).padding).toBe(0);
   });
 
   test("the GitHub estimate fits short clips and warns on long ones", () => {
     expect(estimateShareBytes(30_000, 720, 30)).toBeLessThan(GITHUB_MAX_BYTES);
     expect(estimateShareBytes(180_000, 720, 30)).toBeGreaterThan(GITHUB_MAX_BYTES);
     expect(estimateShareBytes(-5, 720, 30)).toBe(0);
+  });
+
+  test("a cut longer than the platform allows gets a quiet note", () => {
+    const reels = formatById("reels");
+    expect(isOverDuration(reels, 179_000)).toBe(false);
+    expect(isOverDuration(reels, 181_000)).toBe(true);
+    expect(isOverDuration(formatById("feed"), 99 * 60_000)).toBe(false);
+    expect(durationNote(reels, 60_000)).toStartWith("Up to");
+    expect(durationNote(reels, 200_000)).toContain("aren’t recommended");
+    expect(durationNote(formatById("x"), 150_000)).toContain("Premium");
+    expect(durationNote(formatById("feed"), 99 * 60_000)).toBeNull();
+    expect(durationNote(null, 1)).toBeNull();
   });
 });
 

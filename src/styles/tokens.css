@@ -153,6 +153,9 @@
   --color-range-track: var(--range-track);
   --color-range-thumb: var(--range-thumb);
   --color-scrim: var(--scrim);
+  --color-safe-zone-fill: var(--safe-zone-fill);
+  --color-safe-zone-line: var(--safe-zone-line);
+  --color-safe-zone-ink: var(--safe-zone-ink);
   --color-shade: var(--shade);
   --color-ve-zoom: var(--ve-zoom);
   --color-ve-zoom-ink: var(--ve-zoom-ink);
@@ -264,6 +267,9 @@
   --range-track: oklch(1 0 0 / 0.1);
   --range-thumb: oklch(0.985 0 0);
   --scrim: oklch(0 0 0 / 0.45);
+  --safe-zone-fill: oklch(0 0 0 / 0.42);
+  --safe-zone-line: oklch(1 0 0 / 0.26);
+  --safe-zone-ink: oklch(1 0 0 / 0.88);
   --shade: oklch(0 0 0 / 0.5);
   --ve-zoom: oklch(0.727 0.176 41.2);
   --ve-zoom-ink: oklch(0.858 0.083 45.8);
@@ -383,6 +389,9 @@
   --range-track: oklch(0.18 0.01 265 / 0.1);
   --range-thumb: oklch(1 0 0);
   --scrim: oklch(0.18 0.01 265 / 0.2);
+  --safe-zone-fill: oklch(0 0 0 / 0.42);
+  --safe-zone-line: oklch(1 0 0 / 0.26);
+  --safe-zone-ink: oklch(1 0 0 / 0.88);
   --shade: oklch(0 0 0 / 0.4);
   --ve-zoom: oklch(0.644 0.192 41.7);
   --ve-zoom-ink: oklch(0.509 0.148 42);

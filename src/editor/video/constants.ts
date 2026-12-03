@@ -1,4 +1,13 @@
-import type { ExportOptions, ExportPreset, FrameAspect, TransitionStyle } from "../../lib/types";
+import type {
+  ExportOptions,
+  ExportPreset,
+  FrameAspect,
+  FrameStyle,
+  Reframe,
+  TransitionStyle,
+  WebcamPlacement,
+} from "../../lib/types";
+import { formatDuration } from "../../lib/spring";
 
 export type InspectorTab = "canvas" | "motion" | "audio" | "camera";
 
@@ -33,96 +42,286 @@ export const EXPORT_PRESETS: { value: ExportPreset; label: string; hint: string 
   { value: "gif", label: "GIF", hint: "GIF · silent loop" },
 ];
 
-export type SocialPresetId = "x" | "linkedin" | "portrait" | "vertical" | "github";
+export type FormatId =
+  | "reels"
+  | "tiktok"
+  | "shorts"
+  | "youtube-1080"
+  | "youtube-1440"
+  | "youtube-4k"
+  | "x"
+  | "linkedin-square"
+  | "linkedin-portrait"
+  | "feed"
+  | "github";
 
-export interface SocialPreset {
-  id: SocialPresetId;
+export type FormatGroup = "short" | "long" | "feed";
+
+export interface WebcamDefault {
+  layout: WebcamPlacement;
+  x: number;
+  y: number;
+  size: number;
+}
+
+export interface FormatPreset {
+  id: FormatId;
+  group: FormatGroup;
   label: string;
   hint: string;
   aspect: FrameAspect;
-  preset: ExportPreset;
-  maxHeight: number;
-  fps?: number;
+  reframe: Reframe;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate?: number;
   maxSizeMb?: number;
   maxBytes?: number;
+  maxDurationMs: number | null;
+  durationNote: string;
+  webcam: WebcamDefault;
 }
 
 export const GITHUB_MAX_MB = 10;
 export const BYTES_PER_MB = 1_000_000;
 export const GITHUB_MAX_BYTES = GITHUB_MAX_MB * BYTES_PER_MB;
+export const MBPS = 1_000_000;
+const MINUTE = 60_000;
 
-export const SOCIAL_PRESETS: SocialPreset[] = [
+const VERTICAL_CAM: WebcamDefault = { layout: "bubble", x: 0.8, y: 0.17, size: 0.12 };
+const CORNER_CAM: WebcamDefault = { layout: "bubble", x: 0.88, y: 0.8, size: 0.2 };
+const FEED_CAM: WebcamDefault = { layout: "bubble", x: 0.85, y: 0.82, size: 0.18 };
+
+export const PLATFORM_LIMITS_CHECKED = "December 2026";
+
+export const FORMAT_PRESETS: FormatPreset[] = [
+  {
+    id: "reels",
+    group: "short",
+    label: "Reels",
+    hint: "Instagram Reels · 1080×1920, 30 fps",
+    aspect: "9:16",
+    reframe: "follow",
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    bitrate: 10 * MBPS,
+    maxDurationMs: 3 * MINUTE,
+    durationNote: "Reels longer than 3 minutes aren’t recommended to new viewers.",
+    webcam: VERTICAL_CAM,
+  },
+  {
+    id: "tiktok",
+    group: "short",
+    label: "TikTok",
+    hint: "TikTok · 1080×1920, 30 fps",
+    aspect: "9:16",
+    reframe: "follow",
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    bitrate: 10 * MBPS,
+    maxDurationMs: 60 * MINUTE,
+    durationNote: "TikTok uploads stop at 60 minutes.",
+    webcam: VERTICAL_CAM,
+  },
+  {
+    id: "shorts",
+    group: "short",
+    label: "Shorts",
+    hint: "YouTube Shorts · 1080×1920, 60 fps",
+    aspect: "9:16",
+    reframe: "follow",
+    width: 1080,
+    height: 1920,
+    fps: 60,
+    bitrate: 12 * MBPS,
+    maxDurationMs: 3 * MINUTE,
+    durationNote: "Over 3 minutes, YouTube treats a vertical video as a regular one.",
+    webcam: VERTICAL_CAM,
+  },
+  {
+    id: "youtube-1080",
+    group: "long",
+    label: "YouTube 1080p",
+    hint: "YouTube · 1920×1080, 60 fps",
+    aspect: "16:9",
+    reframe: "fit",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    bitrate: 12 * MBPS,
+    maxDurationMs: 15 * MINUTE,
+    durationNote: "Videos over 15 minutes need a verified YouTube account.",
+    webcam: CORNER_CAM,
+  },
+  {
+    id: "youtube-1440",
+    group: "long",
+    label: "1440p",
+    hint: "YouTube · 2560×1440, 60 fps",
+    aspect: "16:9",
+    reframe: "fit",
+    width: 2560,
+    height: 1440,
+    fps: 60,
+    bitrate: 24 * MBPS,
+    maxDurationMs: 15 * MINUTE,
+    durationNote: "Videos over 15 minutes need a verified YouTube account.",
+    webcam: CORNER_CAM,
+  },
+  {
+    id: "youtube-4k",
+    group: "long",
+    label: "4K",
+    hint: "YouTube · 3840×2160, 60 fps",
+    aspect: "16:9",
+    reframe: "fit",
+    width: 3840,
+    height: 2160,
+    fps: 60,
+    bitrate: 53 * MBPS,
+    maxDurationMs: 15 * MINUTE,
+    durationNote: "Videos over 15 minutes need a verified YouTube account.",
+    webcam: CORNER_CAM,
+  },
   {
     id: "x",
-    label: "X 16:9",
-    hint: "X · 16:9 at 1080p, H.264",
+    group: "long",
+    label: "X",
+    hint: "X · 1920×1080, 60 fps",
     aspect: "16:9",
-    preset: "share",
-    maxHeight: 1080,
+    reframe: "fit",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    bitrate: 10 * MBPS,
+    maxDurationMs: 140_000,
+    durationNote: "X takes 2 min 20 s without a Premium plan.",
+    webcam: CORNER_CAM,
   },
   {
-    id: "linkedin",
+    id: "linkedin-square",
+    group: "feed",
     label: "LinkedIn 1:1",
-    hint: "LinkedIn feed · square 1080, H.264",
+    hint: "LinkedIn feed · 1080×1080, 30 fps",
     aspect: "1:1",
-    preset: "share",
-    maxHeight: 1080,
+    reframe: "fit",
+    width: 1080,
+    height: 1080,
+    fps: 30,
+    bitrate: 8 * MBPS,
+    maxDurationMs: 15 * MINUTE,
+    durationNote: "LinkedIn takes videos up to 15 minutes.",
+    webcam: FEED_CAM,
   },
   {
-    id: "portrait",
-    label: "Portrait 4:5",
-    hint: "Instagram and LinkedIn portrait · 1080×1350, H.264",
+    id: "linkedin-portrait",
+    group: "feed",
+    label: "LinkedIn 4:5",
+    hint: "LinkedIn and Instagram portrait · 1080×1350, 30 fps",
     aspect: "4:5",
-    preset: "share",
-    maxHeight: 1350,
+    reframe: "fit",
+    width: 1080,
+    height: 1350,
+    fps: 30,
+    bitrate: 8 * MBPS,
+    maxDurationMs: 15 * MINUTE,
+    durationNote: "LinkedIn takes videos up to 15 minutes.",
+    webcam: FEED_CAM,
   },
   {
-    id: "vertical",
-    label: "Vertical 9:16",
-    hint: "Reels, Shorts and TikTok · 1080×1920, H.264",
-    aspect: "9:16",
-    preset: "share",
-    maxHeight: 1920,
+    id: "feed",
+    group: "feed",
+    label: "Square",
+    hint: "Square feed post · 1080×1080, 30 fps",
+    aspect: "1:1",
+    reframe: "fit",
+    width: 1080,
+    height: 1080,
+    fps: 30,
+    bitrate: 8 * MBPS,
+    maxDurationMs: null,
+    durationNote: "",
+    webcam: FEED_CAM,
   },
   {
     id: "github",
-    label: "GitHub <10 MB",
+    group: "feed",
+    label: "GitHub",
     hint: "README and PR uploads · 720p at 30 fps, sized for the 10 MB limit",
     aspect: "auto",
-    preset: "share",
-    maxHeight: 720,
+    reframe: "fit",
+    width: 1280,
+    height: 720,
     fps: 30,
     maxSizeMb: GITHUB_MAX_MB,
     maxBytes: GITHUB_MAX_BYTES,
+    maxDurationMs: null,
+    durationNote: "",
+    webcam: CORNER_CAM,
   },
 ];
 
-export function socialPresetById(id: SocialPresetId | null): SocialPreset | null {
-  return SOCIAL_PRESETS.find((s) => s.id === id) ?? null;
+export const FORMAT_GROUPS: { value: FormatGroup; label: string }[] = [
+  { value: "short", label: "Short-form" },
+  { value: "long", label: "Long-form" },
+  { value: "feed", label: "Feed" },
+];
+
+export function formatById(id: string | null | undefined): FormatPreset | null {
+  return FORMAT_PRESETS.find((f) => f.id === id) ?? null;
 }
 
-export function activeSocialPreset(
-  id: SocialPresetId | null,
+export function activeFormat(
+  id: string | null | undefined,
   aspect: FrameAspect,
-  preset: ExportPreset,
-): SocialPreset | null {
-  const social = socialPresetById(id);
-  return social && social.aspect === aspect && social.preset === preset ? social : null;
+): FormatPreset | null {
+  const format = formatById(id);
+  return format && format.aspect === aspect ? format : null;
+}
+
+export function isOverDuration(format: FormatPreset | null, durationMs: number): boolean {
+  return Boolean(format?.maxDurationMs && durationMs > format.maxDurationMs);
+}
+
+export function durationNote(format: FormatPreset | null, outMs: number): string | null {
+  if (!format?.maxDurationMs) return null;
+  if (isOverDuration(format, outMs))
+    return `This cut runs ${formatDuration(outMs)}. ${format.durationNote}`;
+  return `Up to ${formatDuration(format.maxDurationMs)} on ${format.label}.`;
+}
+
+export const FIT_PADDING = 48;
+
+export function frameFor(next: FormatPreset, frame: FrameStyle): FrameStyle {
+  const leavingFollow = frame.reframe === "follow" && frame.padding === 0;
+  const padding = next.reframe === "follow" ? 0 : leavingFollow ? FIT_PADDING : frame.padding;
+  return { ...frame, aspect: next.aspect, reframe: next.reframe, padding };
 }
 
 export function exportOptionsFor(
   preset: ExportPreset,
   fps: number,
-  social?: SocialPreset | null,
+  format?: FormatPreset | null,
+  watermark?: boolean,
 ): ExportOptions {
-  if (social && social.preset === preset)
+  const mark = watermark === undefined ? {} : { watermark };
+  if (format) {
+    const fixed = format.aspect !== "auto";
     return {
       preset,
-      fps: Math.min(fps, social.fps ?? fps),
-      max_height: social.maxHeight,
-      ...(social.maxSizeMb ? { max_size_mb: social.maxSizeMb } : {}),
+      fps: Math.min(fps, format.fps),
+      max_height: format.height,
+      ...(fixed ? { canvas_height: format.height } : {}),
+      ...(format.bitrate && preset !== "gif" ? { video_bitrate: format.bitrate } : {}),
+      ...(format.maxSizeMb ? { max_size_mb: format.maxSizeMb } : {}),
+      ...mark,
     };
-  return preset === "share" ? { preset, fps, max_height: SHARE_MAX_HEIGHT } : { preset, fps };
+  }
+  return preset === "share"
+    ? { preset, fps, max_height: SHARE_MAX_HEIGHT, ...mark }
+    : { preset, fps, ...mark };
 }
 
 const SHARE_BITS_PER_PIXEL = 0.06;

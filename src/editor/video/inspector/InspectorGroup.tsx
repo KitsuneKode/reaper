@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import type { VideoProject } from "../../../lib/types";
-import type { SocialPreset } from "../constants";
+import type { FormatPreset } from "../constants";
 import type { VideoView } from "../view";
 import type { LiveCamera } from "../useLiveCamera";
 import type { VideoEdits } from "../useVideoEdits";
@@ -18,8 +18,10 @@ export interface InspectorContext {
   camera: LiveCamera;
   tasks: VideoTasks;
   frames: string[];
-  social: SocialPreset | null;
-  onSocialPreset: (preset: SocialPreset) => void;
+  format: FormatPreset | null;
+  onFormat: (format: FormatPreset) => void;
+  safeArea: boolean;
+  onSafeArea: (visible: boolean) => void;
 }
 
 export function InspectorGroup({
