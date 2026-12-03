@@ -84,9 +84,11 @@ export function StudioView({
       webcamEnabled={settings.webcamEnabled}
       autoZoom={settings.autoZoom}
       theme={appearance.theme}
+      themePref={appearance.pref}
       checkingEngine={library.checkingEngine}
       lastExportPath={actions.lastExportPath}
       onThemeChange={appearance.setTheme}
+      onThemePrefChange={appearance.setPref}
       onRetryEngine={() => void library.retryEngine()}
       onSourceChange={settings.changeSource}
       onSelectWindow={settings.setSelectedWindow}
