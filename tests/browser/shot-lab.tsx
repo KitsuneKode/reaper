@@ -8,7 +8,12 @@ import { ShotCanvas } from "../../src/editor/screenshot/ShotCanvas";
 import { useShotDrawing } from "../../src/editor/screenshot/useShotDrawing";
 import { useShotHistory } from "../../src/editor/screenshot/useShotHistory";
 import { useRedactionCells, useShotImage } from "../../src/editor/screenshot/useShotImage";
-import { encodeShotPng, prepareShot, type ShotSource } from "../../src/editor/shotRender";
+import {
+  encodeShotPng,
+  prepareShot,
+  renderShotComposite,
+  type ShotSource,
+} from "../../src/editor/shotRender";
 import type { AnnotationItem, ScreenshotProject } from "../../src/lib/types";
 
 /**
@@ -159,6 +164,27 @@ async function exportPng() {
   const t0 = performance.now();
   lastExport = await encodeShotPng(await prepareShot(p, controller.source));
   return { ms: performance.now() - t0, bytes: lastExport.size };
+}
+
+/** The new save path (bytes) against the old one (a data URL), for the bridge round trip. */
+async function encodeBoth() {
+  const p = controller.project;
+  if (!p) throw new Error("nothing mounted");
+  const input = await prepareShot(p, controller.source);
+  const t0 = performance.now();
+  const blob = await encodeShotPng(input);
+  const blobMs = performance.now() - t0;
+  const t1 = performance.now();
+  const canvas = document.createElement("canvas");
+  renderShotComposite(canvas, input);
+  const dataUrl = canvas.toDataURL("image/png");
+  const dataUrlMs = performance.now() - t1;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return { blobMs, dataUrlMs, png: btoa(bin), dataUrl };
 }
 
 async function pixelsOf(blob: Blob, w: number, h: number) {
@@ -366,6 +392,7 @@ Object.assign(window, {
   lab: {
     mount,
     exportPng,
+    encodeBoth,
     compare,
     hitCheck,
     slider,
