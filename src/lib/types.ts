@@ -256,14 +256,28 @@ export interface AudioMixConfig {
   music_gain: number;
   auto_duck_music: boolean;
   voiceovers?: VoiceOverClip[];
+  voiceover_mute?: boolean;
+  voiceover_solo?: boolean;
 }
 
+/**
+ * A narration take. `start_ms` is a source time (so the take moves with edits before it);
+ * from the output time it maps to, the take plays at 1x for `duration_ms` of real time,
+ * trimmed to `in_ms`..`out_ms` of the file. Takes without `anchor` are legacy: their
+ * `duration_ms` was wall time multiplied by the project speed.
+ */
 export interface VoiceOverClip {
   id: string;
   path: string;
   start_ms: number;
   duration_ms: number;
   gain: number;
+  anchor?: "output";
+  in_ms?: number;
+  out_ms?: number;
+  group?: string;
+  take?: number;
+  active?: boolean;
 }
 
 export const DEFAULT_AUDIO_MIX: AudioMixConfig = {

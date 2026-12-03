@@ -24,11 +24,12 @@ import { VideoStage } from "./video/VideoStage";
 import { VideoTimeline } from "./video/VideoTimeline";
 import { VideoTransport } from "./video/VideoTransport";
 import { deriveVideoView } from "./video/view";
+import type { FlushSave } from "../lib/saveQueue";
 
 interface VideoEditorProps {
   project: VideoProject;
   onChange: (next: VideoProject) => void;
-  onFlushSave?: (id: string) => Promise<number | undefined>;
+  onFlushSave?: FlushSave;
   onBack: () => void;
   onExported?: (path: string) => void;
   canReveal?: boolean;
@@ -206,6 +207,7 @@ export function VideoEditor({
           peaks={peaks}
           frames={frames}
           videoSrc={sources.videoSrc}
+          onFlushSave={onFlushSave}
         />
       </div>
     </div>

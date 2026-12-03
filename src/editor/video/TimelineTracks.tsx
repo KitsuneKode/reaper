@@ -1,4 +1,4 @@
-import { Mic, Music, RotateCcw, Sparkles, X, ZoomIn } from "lucide-react";
+import { Mic, Music, RotateCcw, Sparkles, ZoomIn } from "lucide-react";
 import {
   type CSSProperties,
   type KeyboardEvent,
@@ -18,7 +18,16 @@ import type {
   ZoomKeyframe,
 } from "../../lib/types";
 import { LiveWaveform } from "@/components/ui/live-waveform";
-import { takeLabel, takeLanes } from "./voiceover";
+import { type TakeActions, TakeMenu } from "./TakeMenu";
+import {
+  activeTakes,
+  takeLabel,
+  takeLanes,
+  takeLength,
+  takeName,
+  takeSpan,
+  takesInGroup,
+} from "./voiceover";
 import { WAVE_H } from "./constants";
 import {
   buildRuler,
@@ -520,64 +529,71 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
 
 export function VoiceOverTrackRow({
   clips,
+  trim,
   geo,
   live,
-  deviceId,
-  onRemove,
+  analyser,
+  muted,
+  actions,
 }: {
   clips: VoiceOverClip[];
+  trim: VideoTrimRange;
   geo: TrackGeometry;
   live: { startMs: number; lengthMs: number } | null;
-  deviceId: string | null;
-  onRemove: (id: string) => void;
+  analyser: AnalyserNode | null;
+  muted: boolean;
+  actions: TakeActions;
 }) {
-  const lanes = useMemo(() => takeLanes(clips), [clips]);
+  const shown = useMemo(() => activeTakes(clips), [clips]);
+  const lanes = useMemo(() => takeLanes(shown, trim), [shown, trim]);
+  const liveSpan = live
+    ? takeSpan({ start_ms: live.startMs, duration_ms: live.lengthMs }, trim)
+    : null;
   return (
     <div
       className="ve-track ve-track-vo"
       role="group"
       aria-label="Voice-over track"
       data-lanes={[...lanes.values()].includes(1) ? "2" : "1"}
+      data-muted={muted ? "true" : undefined}
     >
-      {clips.map((c) => (
-        <div
-          key={c.id}
-          className="ve-vo-pill"
-          data-lane={lanes.get(c.id) ?? 0}
-          style={{
-            left: pctOf(c.start_ms, geo.totalDur),
-            width: pctOf(Math.max(1, c.duration_ms), geo.totalDur),
-          }}
-        >
-          <Mic strokeWidth={2.25} aria-hidden="true" />
-          <span className="truncate">Voice-over · {takeLabel(c.duration_ms)}</span>
-          <button
-            type="button"
-            className="ve-vo-remove"
-            aria-label={`Remove the voice-over at ${formatTimecode(c.start_ms)}`}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={() => onRemove(c.id)}
+      {shown.map((c) => {
+        const span = takeSpan(c, trim);
+        const group = takesInGroup(clips, c.id);
+        return (
+          <div
+            key={c.id}
+            className="ve-vo-pill"
+            data-lane={lanes.get(c.id) ?? 0}
+            style={{
+              left: pctOf(span.srcStart, geo.totalDur),
+              width: pctOf(Math.max(1, span.srcEnd - span.srcStart), geo.totalDur),
+            }}
           >
-            <X strokeWidth={2.25} aria-hidden="true" />
-          </button>
-        </div>
-      ))}
-      {live && (
+            <Mic strokeWidth={2.25} aria-hidden="true" />
+            <span className="truncate">
+              {takeName(c, group.length)} · {takeLabel(takeLength(c))}
+            </span>
+            <TakeMenu clip={c} group={group} actions={actions} />
+          </div>
+        );
+      })}
+      {liveSpan && (
         <div
           className="ve-vo-pill"
           data-live="true"
           aria-hidden="true"
           style={{
-            left: pctOf(live.startMs, geo.totalDur),
-            width: pctOf(Math.max(1, live.lengthMs), geo.totalDur),
+            left: pctOf(liveSpan.srcStart, geo.totalDur),
+            width: pctOf(Math.max(1, liveSpan.srcEnd - liveSpan.srcStart), geo.totalDur),
           }}
         >
           <Mic strokeWidth={2.25} />
           <LiveWaveform
             active
+            analyser={analyser}
             mode="scrolling"
             className="ve-vo-wave"
-            deviceId={deviceId ?? undefined}
             height={16}
             barWidth={2}
             barGap={1}

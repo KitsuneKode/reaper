@@ -469,22 +469,19 @@ export function subscribeExportProgress(
   };
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.addEventListener("load", () => resolve(String(reader.result)));
-    reader.addEventListener("error", () =>
-      reject(reader.error ?? new Error("could not read the recording")),
-    );
-    reader.readAsDataURL(blob);
-  });
-}
+export const VOICEOVER_UPLOAD_TIMEOUT_MS = 90_000;
 
+/** Sends a take's bytes; the bridge keeps it in the media folder and answers with its path. */
 export async function uploadVoiceOver(projectId: string, take: Blob): Promise<string> {
-  const data_url = await blobToDataUrl(take);
-  const res = await httpJson<{ path: string }>("/api/media/voiceover", {
-    method: "POST",
-    body: JSON.stringify({ project_id: projectId, data_url }),
-  });
+  const type = take.type.toLowerCase().startsWith("audio/ogg") ? "audio/ogg" : "audio/webm";
+  const res = await httpJson<{ path: string }>(
+    `/api/media/voiceover?project=${encodeURIComponent(projectId)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": type },
+      body: take,
+      signal: AbortSignal.timeout(VOICEOVER_UPLOAD_TIMEOUT_MS),
+    },
+  );
   return res.path;
 }

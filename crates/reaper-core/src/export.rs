@@ -925,8 +925,9 @@ where
 
     let assets = prepare_export_assets(project, opts)?;
     let source = Path::new(&project.video_path);
+    let owned_mix = crate::project::owned_voiceovers(&project.audio_mix);
     let mixed_audio = if opts.preset != ExportPreset::Gif
-        && reaper_audio::has_unmuted_source_audio(source, &project.audio_mix, &project.audio_tracks)
+        && reaper_audio::has_unmuted_source_audio(source, &owned_mix, &project.audio_tracks)
             .map_err(|e| e.to_string())?
     {
         let edl = reaper_audio::EditDecisionList::build_with_ramps(
@@ -943,7 +944,7 @@ where
         reaper_audio::render_studio_mix_with_tracks(
             source,
             &edl,
-            &project.audio_mix,
+            &owned_mix,
             &project.audio_tracks,
             &mix,
         )

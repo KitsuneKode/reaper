@@ -495,6 +495,18 @@ export function sourceToOutputMs(tMs: number, trim: VideoTrimRange): number {
   return out;
 }
 
+/** Source time shown at an output time; past the end it stays on the last kept frame. */
+export function outputToSourceMs(outMs: number, trim: VideoTrimRange): number {
+  const segments = timedSegments(trim);
+  let rem = Math.max(0, outMs);
+  for (const [a, b, s] of segments) {
+    const len = (b - a) / s;
+    if (rem < len) return a + rem * s;
+    rem -= len;
+  }
+  return segments.at(-1)?.[1] ?? trim.start_ms;
+}
+
 export function outputDurationMs(trim: VideoTrimRange): number {
   return Math.round(timedSegments(trim).reduce((acc, [a, b, s]) => acc + (b - a) / s, 0));
 }

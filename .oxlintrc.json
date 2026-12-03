@@ -110,6 +110,13 @@
             ]
           },
           {
+            "pattern": "^PopoverTrigger$",
+            "allow": [
+              "layout",
+              "ve-vo-menu"
+            ]
+          },
+          {
             "pattern": "^LiveWaveform$",
             "allow": [
               "layout",

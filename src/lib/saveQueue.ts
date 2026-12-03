@@ -3,6 +3,13 @@ export interface Revisioned {
   revision?: number;
 }
 
+export interface FlushOptions {
+  /** The caller reports the failure itself. */
+  quiet?: boolean;
+}
+
+export type FlushSave = (id: string, opts?: FlushOptions) => Promise<number | undefined>;
+
 export interface SaveOptions {
   keepalive: boolean;
   expectedRevision?: number;
