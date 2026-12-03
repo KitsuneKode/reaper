@@ -1,6 +1,7 @@
 import { mediaUrl } from "../../lib/bridge";
 import type { MonitorTrack } from "../../lib/types";
 import type { VideoSources } from "./media";
+import { monitorTrackMs } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
 
 interface VideoMediaProps {
@@ -28,7 +29,7 @@ function MonitorVideo({ track, player }: { track: MonitorTrack; player: VideoPla
       playsInline
       preload="auto"
       onLoadedData={(e) => {
-        e.currentTarget.currentTime = playheadRef.current / 1000;
+        e.currentTarget.currentTime = monitorTrackMs(playheadRef.current, track) / 1000;
         repaintIfPaused();
       }}
       onSeeked={repaintIfPaused}
