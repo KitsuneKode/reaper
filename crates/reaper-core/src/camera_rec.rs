@@ -1,0 +1,672 @@
+//! The webcam recorder. A pause ends the current ffmpeg segment and a resume starts a new
+//! one, so the camera never stalls on a wall-clock frame rate the way a stopped process
+//! does. Each segment's first frame is read from ffmpeg's wall-clock start time; at the end
+//! the segments are joined and described as a [`CameraSync`].
+
+use crate::capture::pdeathsig_command;
+use reaper_scene::{CameraPause, CameraSegment, CameraSync, CAMERA_SYNC_VERSION};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const STOP_GRACE: Duration = Duration::from_millis(3000);
+/// A first-frame time further than this from the spawn is a clock we can't use.
+const PLAUSIBLE_START_US: u64 = 30_000_000;
+
+fn realtime_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CameraInput {
+    Device(String),
+    /// 64×64 grey frames written in real time, each showing the wall-clock millisecond it
+    /// was taken at as 16 black or white blocks.
+    #[cfg(test)]
+    Clock,
+}
+
+impl CameraInput {
+    fn available(&self) -> bool {
+        match self {
+            Self::Device(device) => Path::new(device).exists(),
+            #[cfg(test)]
+            Self::Clock => true,
+        }
+    }
+
+    fn args(&self) -> Vec<String> {
+        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        match self {
+            Self::Device(device) => {
+                let mut a = owned(&[
+                    "-f",
+                    "v4l2",
+                    "-ts",
+                    "default",
+                    "-input_format",
+                    "mjpeg",
+                    "-video_size",
+                    "1280x720",
+                    "-framerate",
+                    "30",
+                    "-i",
+                ]);
+                a.push(device.clone());
+                a
+            }
+            #[cfg(test)]
+            Self::Clock => owned(&[
+                "-use_wallclock_as_timestamps",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-video_size",
+                "64x64",
+                "-framerate",
+                "30",
+                "-i",
+                "pipe:0",
+            ]),
+        }
+    }
+}
+
+struct Segment {
+    path: PathBuf,
+    log: PathBuf,
+    spawned_realtime_us: u64,
+    paused_before_ms: u64,
+    paused_at_screen_ms: Option<u64>,
+}
+
+struct Running {
+    child: Child,
+    segment: Segment,
+}
+
+pub(crate) struct CameraRecorder {
+    input: CameraInput,
+    final_path: PathBuf,
+    running: Option<Running>,
+    stopping: Vec<(Option<JoinHandle<()>>, Segment)>,
+    pauses: Vec<CameraPause>,
+    paused_screen_ms: Option<u64>,
+    /// The VA-API render node (and the driver it needs) segments encode on; `None` encodes
+    /// with libx264. Chosen once so every segment of a take uses the same encoder.
+    vaapi: Option<(PathBuf, Option<&'static str>)>,
+}
+
+/// How long a VA-API encoder gets to fail on a bad node before libx264 takes over.
+const VAAPI_PROBE: Duration = Duration::from_millis(80);
+
+impl CameraRecorder {
+    /// Starts the first segment; `None` when the device is missing or ffmpeg can't start.
+    pub(crate) fn start(input: CameraInput, final_path: PathBuf) -> Option<Self> {
+        if !input.available() {
+            return None;
+        }
+        let mut rec = Self {
+            input,
+            final_path,
+            running: None,
+            stopping: Vec::new(),
+            pauses: Vec::new(),
+            paused_screen_ms: None,
+            vaapi: None,
+        };
+        if matches!(rec.input, CameraInput::Device(_)) {
+            rec.vaapi = crate::capture::find_vaapi_render_node();
+        }
+        rec.spawn_segment(0).then_some(rec)
+    }
+
+    pub(crate) fn is_running(&mut self) -> bool {
+        self.running
+            .as_mut()
+            .is_some_and(|r| r.child.try_wait().is_ok_and(|s| s.is_none()))
+    }
+
+    fn segment_path(&self, index: usize) -> PathBuf {
+        if index == 0 {
+            return self.final_path.clone();
+        }
+        let stem = self
+            .final_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("camera");
+        self.final_path
+            .with_file_name(format!("{stem}.{index}.mp4"))
+    }
+
+    fn segment_count(&self) -> usize {
+        self.stopping.len() + usize::from(self.running.is_some())
+    }
+
+    fn spawn_segment(&mut self, paused_before_ms: u64) -> bool {
+        let path = self.segment_path(self.segment_count());
+        let log = path.with_extension("log");
+        let spawned = loop {
+            let Ok(log_file) = fs::File::create(&log) else {
+                return false;
+            };
+            let spawned_realtime_us = realtime_us();
+            let mut cmd = pdeathsig_command("ffmpeg");
+            cmd.args(["-y", "-nostats", "-loglevel", "info"]);
+            if let Some((node, driver)) = &self.vaapi {
+                if let Some(driver) = driver {
+                    cmd.env("LIBVA_DRIVER_NAME", driver);
+                }
+                cmd.arg("-vaapi_device").arg(node);
+            }
+            cmd.args(self.input.args()).args([
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "1:90000",
+                "-g",
+                "30",
+            ]);
+            if self.vaapi.is_some() {
+                cmd.args([
+                    "-vf",
+                    "format=nv12,hwupload",
+                    "-c:v",
+                    "h264_vaapi",
+                    "-qp",
+                    "23",
+                ]);
+            } else {
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+            let child = cmd
+                .args(["-movflags", "+hybrid_fragmented+frag_keyframe"])
+                .arg(&path)
+                .stdin(self.stdin())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log_file))
+                .spawn();
+            match child {
+                Ok(mut child) if self.vaapi.is_some() => {
+                    std::thread::sleep(VAAPI_PROBE);
+                    if child.try_wait().is_ok_and(|st| st.is_none()) {
+                        break Ok((child, spawned_realtime_us));
+                    }
+                    let _ = child.wait();
+                    self.vaapi = None;
+                }
+                Ok(child) => break Ok((child, spawned_realtime_us)),
+                Err(e) => break Err(e),
+            }
+        };
+        match spawned {
+            Ok((mut child, spawned_realtime_us)) => {
+                self.feed(&mut child);
+                self.running = Some(Running {
+                    child,
+                    segment: Segment {
+                        path,
+                        log,
+                        spawned_realtime_us,
+                        paused_before_ms,
+                        paused_at_screen_ms: None,
+                    },
+                });
+                true
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&log);
+                false
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    fn stdin(&self) -> Stdio {
+        Stdio::null()
+    }
+
+    #[cfg(not(test))]
+    fn feed(&self, _child: &mut Child) {}
+
+    #[cfg(test)]
+    fn stdin(&self) -> Stdio {
+        match self.input {
+            CameraInput::Clock => Stdio::piped(),
+            CameraInput::Device(_) => Stdio::null(),
+        }
+    }
+
+    #[cfg(test)]
+    fn feed(&self, child: &mut Child) {
+        use std::io::Write;
+        let Some(mut pipe) = child.stdin.take() else {
+            return;
+        };
+        let _ = rustix::pipe::fcntl_setpipe_size(&pipe, 64 * 64);
+        std::thread::spawn(move || {
+            let period = Duration::from_micros(33_333);
+            let mut next = Instant::now();
+            loop {
+                let frame = tests::clock_frame(realtime_us() / 1000);
+                if pipe.write_all(&frame).is_err() {
+                    break;
+                }
+                next += period;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        });
+    }
+
+    fn stop_running(&mut self, paused_at_screen_ms: Option<u64>) {
+        let Some(Running {
+            mut child,
+            mut segment,
+        }) = self.running.take()
+        else {
+            return;
+        };
+        segment.paused_at_screen_ms = paused_at_screen_ms;
+        crate::capture::interrupt_child(&child);
+        let reaper = std::thread::spawn(move || {
+            crate::capture::reap_child(&mut child, Instant::now() + STOP_GRACE);
+        });
+        self.stopping.push((Some(reaper), segment));
+    }
+
+    /// Ends the current segment at `screen_ms` of the screen recording.
+    pub(crate) fn pause(&mut self, screen_ms: u64) {
+        self.stop_running(Some(screen_ms));
+        self.paused_screen_ms = Some(screen_ms);
+    }
+
+    /// Starts a new segment; `paused_total_ms` counts every pause so far, this one included.
+    pub(crate) fn resume(&mut self, paused_total_ms: u64, paused_ms: u64) {
+        if let Some(screen_ms) = self.paused_screen_ms.take() {
+            self.pauses.push(CameraPause {
+                screen_ms: screen_ms as f64,
+                paused_ms: paused_ms as f64,
+            });
+        }
+        if self.running.is_none() {
+            let _ = self.spawn_segment(paused_total_ms);
+        }
+    }
+
+    /// Stops every segment and waits for ffmpeg to write them out.
+    pub(crate) fn stop(&mut self) {
+        self.stop_running(None);
+        for (reaper, _) in &mut self.stopping {
+            if let Some(handle) = reaper.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Removes every file this recorder wrote.
+    pub(crate) fn discard(mut self) {
+        self.stop();
+        for (_, seg) in self.stopping.drain(..) {
+            let _ = fs::remove_file(&seg.path);
+            let _ = fs::remove_file(&seg.log);
+        }
+    }
+
+    /// Joins the segments into the final file and says how it lines up with a screen
+    /// recording whose first frame was taken at `screen_anchor_realtime_us`.
+    pub(crate) fn finish(
+        mut self,
+        screen_anchor_realtime_us: u64,
+    ) -> Option<(PathBuf, CameraSync)> {
+        self.stop();
+        let mut kept = Vec::new();
+        for (_, seg) in self.stopping.drain(..) {
+            let start_us = fs::read_to_string(&seg.log)
+                .ok()
+                .and_then(|log| parse_wallclock_start_us(&log))
+                .filter(|&us| us.abs_diff(seg.spawned_realtime_us) < PLAUSIBLE_START_US)
+                .or(Some(seg.spawned_realtime_us));
+            let _ = fs::remove_file(&seg.log);
+            let duration_ms = probe_duration_ms(&seg.path);
+            match (start_us, duration_ms) {
+                (Some(start_us), Some(duration_ms)) if duration_ms > 0.0 => {
+                    kept.push((seg, start_us, duration_ms));
+                }
+                _ => {
+                    let _ = fs::remove_file(&seg.path);
+                }
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let mut segments = Vec::with_capacity(kept.len());
+        let mut camera_ms = 0.0;
+        for (seg, start_us, duration_ms) in &kept {
+            let wall_ms = (*start_us as f64 - screen_anchor_realtime_us as f64) / 1000.0;
+            let screen_ms = wall_ms - seg.paused_before_ms as f64;
+            let usable_ms = seg
+                .paused_at_screen_ms
+                .map_or(*duration_ms, |end| duration_ms.min(end as f64 - screen_ms));
+            if usable_ms > 0.0 {
+                segments.push(CameraSegment {
+                    screen_ms,
+                    camera_ms,
+                    duration_ms: usable_ms,
+                });
+            }
+            camera_ms += duration_ms;
+        }
+        let paths: Vec<&Path> = kept.iter().map(|(s, _, _)| s.path.as_path()).collect();
+        if paths.len() > 1 || paths[0] != self.final_path {
+            if let Err(err) = join_segments(&paths, &self.final_path) {
+                eprintln!("reaper: could not join camera segments: {err}");
+                for p in &paths {
+                    if *p != self.final_path {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+                return None;
+            }
+            for p in &paths {
+                if *p != self.final_path {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        Some((
+            self.final_path.clone(),
+            CameraSync {
+                version: CAMERA_SYNC_VERSION,
+                segments,
+                pauses: std::mem::take(&mut self.pauses),
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+impl CameraRecorder {
+    /// A recorder whose segment is a stopped process, as a hung camera would be.
+    pub(crate) fn stalled_for_test(path: &Path) -> std::io::Result<Self> {
+        let child = Command::new("sleep").arg("30").spawn()?;
+        crate::capture::stop_child_for_test(&child);
+        Ok(Self {
+            input: CameraInput::Device(String::new()),
+            final_path: path.to_path_buf(),
+            running: Some(Running {
+                child,
+                segment: Segment {
+                    path: path.to_path_buf(),
+                    log: path.with_extension("log"),
+                    spawned_realtime_us: 0,
+                    paused_before_ms: 0,
+                    paused_at_screen_ms: None,
+                },
+            }),
+            stopping: Vec::new(),
+            pauses: Vec::new(),
+            vaapi: None,
+            paused_screen_ms: None,
+        })
+    }
+
+    pub(crate) fn pid_for_test(&self) -> u32 {
+        self.running.as_ref().map_or(0, |r| r.child.id())
+    }
+}
+
+impl Drop for CameraRecorder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The wall-clock time of the first frame, from ffmpeg's `start:` for a wall-clock input.
+pub(crate) fn parse_wallclock_start_us(log: &str) -> Option<u64> {
+    let line = log
+        .lines()
+        .find(|l| l.contains("Duration:") && l.contains("start:"))?;
+    let raw = line.split("start:").nth(1)?.split(',').next()?.trim();
+    let secs: f64 = raw.parse().ok()?;
+    (secs.is_finite() && secs > 1.0e9).then(|| (secs * 1_000_000.0).round() as u64)
+}
+
+fn probe_duration_ms(path: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let secs: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (secs.is_finite() && secs > 0.0).then_some(secs * 1000.0)
+}
+
+fn join_segments(parts: &[&Path], out: &Path) -> Result<(), String> {
+    let list = out.with_extension("concat.txt");
+    let joined = out.with_extension("joined.mp4");
+    let mut text = String::new();
+    for p in parts {
+        let escaped = p.to_string_lossy().replace('\'', r"'\''");
+        text.push_str(&format!("file '{escaped}'\n"));
+    }
+    fs::write(&list, text).map_err(|e| e.to_string())?;
+    let status = pdeathsig_command("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ])
+        .arg(&list)
+        .args(["-c", "copy", "-movflags", "+faststart"])
+        .arg(&joined)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = fs::remove_file(&list);
+    match status {
+        Ok(s) if s.success() => fs::rename(&joined, out).map_err(|e| e.to_string()),
+        Ok(s) => {
+            let _ = fs::remove_file(&joined);
+            Err(format!("ffmpeg concat exited with {s}"))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_wallclock_start_ffmpeg_reports() {
+        let log = "Input #0, video4linux2,v4l2, from '/dev/video0':\n  Duration: N/A, start: 1796288666.866667, bitrate: N/A\n";
+        assert_eq!(parse_wallclock_start_us(log), Some(1_796_288_666_866_667));
+        assert_eq!(
+            parse_wallclock_start_us("  Duration: N/A, start: 0.000000, bitrate: N/A"),
+            None
+        );
+        assert_eq!(parse_wallclock_start_us(""), None);
+    }
+
+    pub(super) fn clock_frame(ms: u64) -> Vec<u8> {
+        let bits = ms & 0xffff;
+        (0..64 * 64)
+            .map(|i| {
+                let (x, y) = (i % 64, i / 64);
+                let bit = (y / 16) * 4 + x / 16;
+                if bits >> bit & 1 == 1 {
+                    235
+                } else {
+                    16
+                }
+            })
+            .collect()
+    }
+
+    fn read_pts_ms(path: &Path) -> Vec<f64> {
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .args(["frame=pts_time", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+            .map(|s| s * 1000.0)
+            .collect()
+    }
+
+    fn read_clocks(path: &Path) -> Vec<u64> {
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i"])
+            .arg(path)
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        out.stdout
+            .as_chunks::<{ 64 * 64 }>()
+            .0
+            .iter()
+            .map(|f| {
+                (0..16).fold(0u64, |acc, bit| {
+                    let (bx, by) = (bit % 4, bit / 4);
+                    let v = f[(by * 16 + 8) * 64 + bx * 16 + 8];
+                    acc | (u64::from(v > 128) << bit)
+                })
+            })
+            .collect()
+    }
+
+    /// Records a camera whose every frame shows the wall-clock time it was taken, through
+    /// two pauses, then checks every segment keeps its real length (no stretching) and that
+    /// every frame sits where the stored sync puts that moment. Each segment's first frame
+    /// waits in the pipe while ffmpeg starts, which a real camera's capture clock doesn't, so
+    /// it is left out; the rest carry the feeder thread's scheduling jitter, so the bound is on
+    /// the mean and the 90th percentile.
+    #[test]
+    fn pauses_split_the_camera_into_unstretched_synced_segments() {
+        let dir =
+            std::env::temp_dir().join(format!("reaper-camrec-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let final_path = dir.join("take.cam.mp4");
+        let anchor = realtime_us();
+        let mut rec =
+            CameraRecorder::start(CameraInput::Clock, final_path.clone()).expect("camera starts");
+        let active = [2300u64, 1700, 2100];
+        let gaps = [900u64, 1300];
+        let mut screen_ms = 0;
+        let mut paused_total = 0;
+        let mut paused_before = vec![0u64];
+        for (i, ms) in active.iter().enumerate() {
+            std::thread::sleep(Duration::from_millis(*ms));
+            screen_ms += ms;
+            if let Some(gap) = gaps.get(i) {
+                let at = realtime_us();
+                rec.pause(screen_ms);
+                std::thread::sleep(Duration::from_millis(*gap));
+                let real_gap = (realtime_us() - at) / 1000;
+                paused_total += real_gap;
+                paused_before.push(paused_total);
+                rec.resume(paused_total, real_gap);
+            }
+        }
+        let (path, sync) = rec.finish(anchor).expect("camera saved");
+        assert_eq!(path, final_path);
+        assert_eq!(sync.segments.len(), 3);
+        let pause_points: Vec<f64> = sync.pauses.iter().map(|p| p.screen_ms).collect();
+        assert_eq!(pause_points, [2300.0, 4000.0]);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("take.cam.mp4")]);
+        let total = probe_duration_ms(&path).unwrap();
+        let tail = sync.segments.last().unwrap();
+        assert!(
+            total + 1.0 >= tail.camera_ms + tail.duration_ms,
+            "joined file is {total} ms"
+        );
+
+        let clocks = read_clocks(&path);
+        let pts = read_pts_ms(&path);
+        assert_eq!(clocks.len(), pts.len());
+        let frame_ms = 1000.0 / 30.0;
+        let mut errors = Vec::new();
+        for (&clock, &c) in clocks.iter().zip(&pts) {
+            let Some((k, seg)) = sync
+                .segments
+                .iter()
+                .enumerate()
+                .find(|(_, s)| c >= s.camera_ms && c < s.camera_ms + s.duration_ms)
+            else {
+                continue;
+            };
+            let wall = anchor as f64 / 1000.0
+                + seg.screen_ms
+                + (c - seg.camera_ms)
+                + paused_before[k] as f64;
+            let expected = (wall.round() as u64) & 0xffff;
+            let diff = (clock as i64 - expected as i64 + 0x8000).rem_euclid(0x10000) - 0x8000;
+            if c > seg.camera_ms {
+                errors.push(diff as f64);
+            }
+        }
+        let mean = errors.iter().sum::<f64>() / errors.len().max(1) as f64;
+        let mut sorted: Vec<f64> = errors.iter().map(|e| e.abs()).collect();
+        sorted.sort_by(f64::total_cmp);
+        let p90 = sorted[sorted.len() * 9 / 10];
+        let worst = sorted.last().copied().unwrap_or_default();
+        eprintln!(
+            "camera recorder: {} frames, mean sync error {mean:.1} ms, p90 {p90:.1} ms, worst {worst:.1} ms",
+            errors.len()
+        );
+        assert!(
+            errors.len() > 150,
+            "only {} frames were checked",
+            errors.len()
+        );
+        assert!(mean.abs() <= frame_ms / 2.0, "mean sync error {mean:.1} ms");
+        assert!(p90 <= frame_ms, "90th percentile sync error {p90:.1} ms");
+        let _ = fs::remove_dir_all(dir);
+    }
+}

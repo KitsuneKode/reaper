@@ -47,7 +47,8 @@ bind = SUPER CTRL, K, exec, __REAPER_BIN__ shot freeze
 bind = SUPER CTRL ALT, K, exec, __REAPER_BIN__ shot ocr
 bind = SUPER CTRL SHIFT, K, exec, __REAPER_BIN__ pins
 bind = SUPER ALT, K, exec, __REAPER_BIN__ studio
-# Passive click telemetry while recording (no-op when idle) for click auto-zooms:
-bindn = , mouse:272, exec, __REAPER_BIN__ click left
-bindn = , mouse:273, exec, __REAPER_BIN__ click right
+# Optional click telemetry for click auto-zooms. Each click runs the CLI (a shell fork),
+# even when nothing is recording, so it is off by default; uncomment to opt in:
+# bindn = , mouse:272, exec, __REAPER_BIN__ click left
+# bindn = , mouse:273, exec, __REAPER_BIN__ click right
 __REAPER_PERMISSIONS__

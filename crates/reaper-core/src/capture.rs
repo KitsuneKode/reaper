@@ -266,9 +266,7 @@ struct ActiveRecording {
     extra_monitors: Vec<ExtraMonitorRecorder>,
     primary_monitor_name: Option<String>,
     primary_monitor_rect: Rect,
-    webcam_child: Option<Child>,
-    webcam_path: Option<PathBuf>,
-    webcam_started_realtime_us: Option<u64>,
+    camera: Option<crate::camera_rec::CameraRecorder>,
     started_at: Instant,
     started_realtime_us: u64,
     paused_at: Option<Instant>,
@@ -318,7 +316,7 @@ pub fn pdeathsig_command(program: &str) -> Command {
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         let any_alive = child_running(&mut self.child)
-            || self.webcam_child.as_mut().is_some_and(child_running)
+            || self.camera.as_mut().is_some_and(|c| c.is_running())
             || self
                 .extra_monitors
                 .iter_mut()
@@ -382,11 +380,8 @@ impl ActiveRecording {
             let id = self.next_ipc_id();
             request_gsr_stop(&mut self.child, &self.ipc_socket, Some(id));
         }
-        if let Some(webcam) = &mut self.webcam_child {
-            if child_running(webcam) {
-                signal_child(webcam, rustix::process::Signal::CONT);
-                signal_child(webcam, rustix::process::Signal::INT);
-            }
+        if let Some(camera) = &mut self.camera {
+            camera.stop();
         }
         for monitor in &mut self.extra_monitors {
             let ipc_id = if primary_exited {
@@ -398,9 +393,6 @@ impl ActiveRecording {
         }
 
         let deadline = Instant::now() + Duration::from_millis(2500);
-        if let Some(webcam) = &mut self.webcam_child {
-            reap_child(webcam, deadline);
-        }
         for monitor in &mut self.extra_monitors {
             reap_child(&mut monitor.child, deadline);
             let _ = fs::remove_file(&monitor.ipc_socket);
@@ -454,7 +446,17 @@ fn request_gsr_stop(child: &mut Child, socket: &Path, ipc_id: Option<u64>) {
     }
 }
 
-fn reap_child(child: &mut Child, deadline: Instant) {
+#[cfg(test)]
+pub(crate) fn stop_child_for_test(child: &Child) {
+    signal_child(child, rustix::process::Signal::STOP);
+}
+
+pub(crate) fn interrupt_child(child: &Child) {
+    signal_child(child, rustix::process::Signal::CONT);
+    signal_child(child, rustix::process::Signal::INT);
+}
+
+pub(crate) fn reap_child(child: &mut Child, deadline: Instant) {
     while child_running(child) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -850,82 +852,6 @@ fn spawn_gsr_process(unit_name: &str, args: &[String], stderr_file: File) -> Res
         .map_err(|e| format!("failed to start gpu-screen-recorder: {e}"))
 }
 
-fn spawn_v4l2_webcam(device: &str, out_path: &Path) -> Option<Child> {
-    if !Path::new(device).exists() {
-        return None;
-    }
-    let common_in = [
-        "-y",
-        "-loglevel",
-        "error",
-        "-use_wallclock_as_timestamps",
-        "1",
-        "-f",
-        "v4l2",
-        "-input_format",
-        "mjpeg",
-        "-video_size",
-        "1280x720",
-        "-framerate",
-        "30",
-        "-i",
-        device,
-        "-fps_mode",
-        "cfr",
-        "-r",
-        "30",
-        "-g",
-        "30",
-    ];
-    if let Some((dev, driver)) = find_vaapi_render_node() {
-        let mut cmd = pdeathsig_command("ffmpeg");
-        if let Some(drv) = driver {
-            cmd.env("LIBVA_DRIVER_NAME", drv);
-        }
-        cmd.arg("-vaapi_device")
-            .arg(&dev)
-            .args(common_in)
-            .args([
-                "-vf",
-                "format=nv12,hwupload",
-                "-c:v",
-                "h264_vaapi",
-                "-qp",
-                "23",
-                "-movflags",
-                "+hybrid_fragmented+frag_keyframe",
-            ])
-            .arg(out_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            thread::sleep(Duration::from_millis(80));
-            if child.try_wait().is_ok_and(|st| st.is_none()) {
-                return Some(child);
-            }
-        }
-    }
-    pdeathsig_command("ffmpeg")
-        .args(common_in)
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+hybrid_fragmented+frag_keyframe",
-        ])
-        .arg(out_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
-}
-
 fn hypr_socket2_path() -> Option<PathBuf> {
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
@@ -1247,6 +1173,7 @@ fn recover_orphaned_recordings_in(
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            camera_sync: None,
             telemetry_path: meta
                 .telemetry_path
                 .is_file()
@@ -1706,16 +1633,14 @@ impl RecorderController {
             return Err(format!("gpu-screen-recorder failed ({exit_st}): {log_msg}"));
         }
 
-        let (webcam_child, webcam_path, webcam_started_realtime_us) = if opts.webcam_enabled {
+        let camera = if opts.webcam_enabled {
             let cam_dev = opts.camera_device.as_deref().unwrap_or("/dev/video0");
-            let wpath = mdir.join(format!("{id}.cam.mp4"));
-            let w_ts = now_realtime_us();
-            match spawn_v4l2_webcam(cam_dev, &wpath) {
-                Some(c) => (Some(c), Some(wpath), Some(w_ts)),
-                None => (None, None, None),
-            }
+            crate::camera_rec::CameraRecorder::start(
+                crate::camera_rec::CameraInput::Device(cam_dev.to_string()),
+                mdir.join(format!("{id}.cam.mp4")),
+            )
         } else {
-            (None, None, None)
+            None
         };
 
         let primary_monitor_name = selected_mon.as_ref().map(|m| m.name.clone());
@@ -1945,9 +1870,7 @@ impl RecorderController {
             extra_monitors,
             primary_monitor_name,
             primary_monitor_rect,
-            webcam_child,
-            webcam_path,
-            webcam_started_realtime_us,
+            camera,
             started_at,
             started_realtime_us,
             paused_at: None,
@@ -2070,10 +1993,8 @@ impl RecorderController {
             let _ = fs::remove_file(&rec.log_path);
             let _ = fs::remove_file(&rec.sidecar_path);
             let _ = fs::remove_file(first_frame_path(&rec.video_path));
-            if let Some(path) = &rec.webcam_path {
-                if !fs::metadata(path).is_ok_and(|m| m.len() > 1024) {
-                    let _ = fs::remove_file(path);
-                }
+            if let Some(camera) = rec.camera.take() {
+                camera.discard();
             }
             let reason = log_tail
                 .lines()
@@ -2153,20 +2074,14 @@ impl RecorderController {
             Vec::new()
         };
 
-        let saved_webcam = rec.webcam_path.as_ref().and_then(|p| {
-            if p.exists() && fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 1024 {
-                Some(p.to_string_lossy().into_owned())
-            } else {
-                let _ = fs::remove_file(p);
-                None
-            }
-        });
-        let webcam_offset_ms = saved_webcam.as_ref().and_then(|_| {
-            rec.webcam_started_realtime_us.map(|w_us| {
-                let delta_us = i128::from(w_us) - i128::from(anchor_realtime_us);
-                i64::try_from(delta_us / 1000).unwrap_or(0)
-            })
-        });
+        let (saved_webcam, camera_sync) = match rec
+            .camera
+            .take()
+            .and_then(|camera| camera.finish(anchor_realtime_us))
+        {
+            Some((path, sync)) => (Some(path.to_string_lossy().into_owned()), Some(sync)),
+            None => (None, None),
+        };
         let webcam = WebcamConfig {
             enabled: rec.webcam_enabled || saved_webcam.is_some(),
             ..WebcamConfig::default()
@@ -2218,7 +2133,8 @@ impl RecorderController {
             peaks_path: None,
             poster_path: None,
             webcam_path: saved_webcam,
-            webcam_offset_ms,
+            webcam_offset_ms: None,
+            camera_sync,
             telemetry_path: Some(rec.telemetry_path.to_string_lossy().into_owned()),
             cursor_baked_in: rec.cursor_baked_in,
             audio_tracks: rec.audio_tracks.clone(),
@@ -2313,9 +2229,16 @@ impl RecorderController {
         }
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
-            rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed);
+            let total = rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed) + delta;
             rec.paused_flag.store(false, Ordering::Relaxed);
+            if let Some(camera) = &mut rec.camera {
+                camera.resume(total, delta);
+            }
         } else {
+            let screen_ms = rec.current_elapsed_ms();
+            if let Some(camera) = &mut rec.camera {
+                camera.pause(screen_ms);
+            }
             rec.paused_at = Some(Instant::now());
             rec.paused_flag.store(true, Ordering::Relaxed);
         }
@@ -3192,8 +3115,8 @@ mod tests {
 
         let mut primary = Command::new("sh").args(["-c", "exit 1"]).spawn()?;
         assert!(!primary.wait()?.success());
-        let webcam_child = Command::new("sleep").arg("30").spawn()?;
-        signal_child(&webcam_child, rustix::process::Signal::STOP);
+        let camera = crate::camera_rec::CameraRecorder::stalled_for_test(&webcam)?;
+        let webcam_pid = camera.pid_for_test();
         let mut companions = Vec::new();
         let mut companion_artifacts = Vec::new();
         for name in ["DP-1", "DP-2"] {
@@ -3225,7 +3148,7 @@ mod tests {
                 child: Command::new("sleep").arg("30").spawn()?,
             });
         }
-        let companion_pids: Vec<_> = std::iter::once(webcam_child.id())
+        let companion_pids: Vec<_> = std::iter::once(webcam_pid)
             .chain(companions.iter().map(|monitor| monitor.child.id()))
             .collect();
         let stop_telemetry = Arc::new(AtomicBool::new(false));
@@ -3247,9 +3170,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
-            webcam_child: Some(webcam_child),
-            webcam_path: Some(webcam.clone()),
-            webcam_started_realtime_us: None,
+            camera: Some(camera),
             started_at: Instant::now(),
             started_realtime_us: 0,
             paused_at: None,
