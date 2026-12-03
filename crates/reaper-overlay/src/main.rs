@@ -666,6 +666,7 @@ fn update_host_controls(
     win: &ApplicationWindow,
     pos: &Rc<Cell<Option<PillPos>>>,
     parked: &RefCell<Option<Parked>>,
+    hidden_by_bridge: bool,
 ) {
     if kuwai_hosts_recording() {
         if win.is_visible() {
@@ -680,15 +681,16 @@ fn update_host_controls(
         }
     } else if !win.is_visible() {
         let mut parked = parked.borrow_mut();
-        if parked.as_ref().is_some_and(|saved| saved.hidden) {
-            if let Some(connector) =
-                recording_overlay_monitor().and_then(|monitor| monitor.connector())
-            {
-                let _ = apply_parking(win, pos, &park::Park::Monitor(connector.to_string()));
-                if let Some(saved) = parked.as_mut() {
-                    saved.hidden = false;
-                }
-            }
+        if !hidden_by_bridge && !parked.as_ref().is_some_and(|saved| saved.hidden) {
+            return;
+        }
+        let Some(connector) = recording_overlay_monitor().and_then(|monitor| monitor.connector())
+        else {
+            return;
+        };
+        if let Some(original) = apply_parking(win, pos, &park::Park::Monitor(connector.to_string()))
+        {
+            parked.get_or_insert(original).hidden = false;
         }
     }
 }
@@ -1103,6 +1105,10 @@ fn show_recording_problem(app: &Application, action: &str, reason: &str) {
         "The recording has already ended."
     } else if reason.contains("every display") {
         "Check the recorded displays and try again."
+    } else if reason.contains("device found") || reason.contains("kms") {
+        "The recorder could not access the selected display."
+    } else if reason.contains("read-only") || reason.contains("permission denied") {
+        "Check write access to the captures folder."
     } else if reason.contains("audio") || reason.contains("microphone") {
         "Check the selected audio devices."
     } else {
@@ -4127,6 +4133,7 @@ fn build_ui(
         let pos_c = Rc::clone(&pos);
         let parked_c = Rc::clone(&parked);
         let pins_c = Rc::clone(&record_pins);
+        let bridge_hidden = Rc::clone(&bridge_hidden_pill);
         let tick = Cell::new(0u32);
         let last_notice = Rc::new(RefCell::new(None));
         let prepare = Rc::clone(&prepare_executable);
@@ -4165,6 +4172,7 @@ fn build_ui(
                     let prefs = Rc::clone(&prefs_c);
                     let pending = Rc::clone(&pending);
                     let last_notice = Rc::clone(&last_notice);
+                    let bridge_hidden = Rc::clone(&bridge_hidden);
                     let app = app_c.clone();
                     glib::spawn_future_local(async move {
                         let result = gio::spawn_blocking(move || bridge.status())
@@ -4203,7 +4211,7 @@ fn build_ui(
                             && !pending.get()
                             && !prefs.borrow().hide_during_recording
                         {
-                            update_host_controls(&win, &pos, &parked);
+                            update_host_controls(&win, &pos, &parked, bridge_hidden.get());
                         }
                         if let Some(message) = notice {
                             show_shot_status(&app, message);

@@ -650,13 +650,13 @@ fn prepare_for_sleep(line: &str) -> Option<bool> {
     }
 }
 
-fn sleep_inhibitor() -> Option<std::process::Child> {
+fn recording_inhibitor(what: &str, mode: &str, reason: &str) -> Option<std::process::Child> {
     reaper_core::capture::pdeathsig_command("systemd-inhibit")
         .args([
-            "--what=sleep",
-            "--mode=delay",
+            &format!("--what={what}"),
+            &format!("--mode={mode}"),
             "--who=Reaper",
-            "--why=Saving the recording",
+            &format!("--why={reason}"),
             "cat",
         ])
         .stdin(Stdio::piped())
@@ -664,6 +664,10 @@ fn sleep_inhibitor() -> Option<std::process::Child> {
         .stderr(Stdio::null())
         .spawn()
         .ok()
+}
+
+fn sleep_inhibitor() -> Option<std::process::Child> {
+    recording_inhibitor("sleep", "delay", "Saving the recording")
 }
 
 fn release_inhibitor(slot: &Mutex<Option<std::process::Child>>) {
@@ -679,6 +683,7 @@ fn release_inhibitor(slot: &Mutex<Option<std::process::Child>>) {
 }
 
 struct SleepGuard {
+    idle: Mutex<Option<std::process::Child>>,
     inhibitor: Arc<Mutex<Option<std::process::Child>>>,
     monitor: Option<std::process::Child>,
 }
@@ -724,7 +729,11 @@ impl SleepGuard {
                 }
             });
         }
-        Self { inhibitor, monitor }
+        Self {
+            idle: Mutex::new(recording_inhibitor("idle", "block", "Screen recording")),
+            inhibitor,
+            monitor,
+        }
     }
 }
 
@@ -735,6 +744,7 @@ impl Drop for SleepGuard {
             let _ = monitor.wait();
         }
         release_inhibitor(&self.inhibitor);
+        release_inhibitor(&self.idle);
     }
 }
 
