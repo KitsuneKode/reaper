@@ -76,8 +76,9 @@ function TabsList({
             data-slot="tabs-hover"
             aria-hidden="true"
             className="pointer-events-none absolute top-0.5 bottom-0.5 left-0 rounded-md bg-well-hover"
-            initial={{ opacity: 0, x: hover.x, width: hover.w }}
-            animate={{ opacity: 1, x: hover.x, width: hover.w, transition: HOVER_MOVE }}
+            style={{ width: hover.w }}
+            initial={{ opacity: 0, x: hover.x }}
+            animate={{ opacity: 1, x: hover.x, transition: HOVER_MOVE }}
             exit={{ opacity: 0, transition: HOVER_OUT }}
           />
         )}
