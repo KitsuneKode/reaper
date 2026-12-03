@@ -545,17 +545,18 @@ mod tests {
     fn bless_format_golden() {
         use reaper_scene::{ReframeTrack, SceneCursorSample, SceneZoom};
         use serde_json::json;
-        let cases: &[(
+        type Case<'a> = (
             u32,
             u32,
             f64,
-            &str,
+            &'a str,
             bool,
-            &str,
+            &'a str,
             bool,
-            Option<&str>,
+            Option<&'a str>,
             Option<u32>,
-        )] = &[
+        );
+        let cases: &[Case<'_>] = &[
             (1920, 1080, 48.0, "auto", false, "fit", false, None, None),
             (1920, 1080, 48.0, "auto", true, "fit", false, None, None),
             (

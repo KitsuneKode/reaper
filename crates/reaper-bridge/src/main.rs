@@ -2515,6 +2515,9 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                 max_height: None,
                                 max_size_mb: None,
                                 output_name: spec.output_name,
+                                canvas_height: None,
+                                video_bitrate: None,
+                                watermark: None,
                             },
                         ) {
                             Ok(r) => Some(r),

@@ -531,6 +531,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     max_height: None,
                     max_size_mb,
                     output_name,
+                    canvas_height: None,
+                    video_bitrate: None,
+                    watermark: None,
                 },
             )?;
             serde_json::to_value(res).map_err(|e| e.to_string())
