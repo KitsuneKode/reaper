@@ -3314,7 +3314,6 @@
   }
 
   .wm-toggle {
-    --wm-hold: 700ms;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -3324,7 +3323,6 @@
     border-radius: var(--radius-md);
     color: var(--ink-1);
     text-align: left;
-    touch-action: none;
     user-select: none;
     transition: background-color var(--dur-fast) var(--ease-out);
     &:hover:not(:disabled) {
@@ -3381,67 +3379,6 @@
     .wm-check {
       opacity: 1;
       transform: scale(1);
-    }
-  }
-
-  .wm-ring-half {
-    position: absolute;
-    inset: -3px auto -3px auto;
-    z-index: 1;
-    width: 12px;
-    overflow: hidden;
-    pointer-events: none;
-  }
-
-  .wm-ring-r {
-    right: -3px;
-  }
-
-  .wm-ring-l {
-    left: -3px;
-  }
-
-  .wm-ring-fill {
-    position: absolute;
-    top: 0;
-    width: 24px;
-    height: 24px;
-    border: 2px solid transparent;
-    border-radius: 9999px;
-    border-bottom-color: var(--primary);
-    border-left-color: var(--primary);
-    opacity: 0;
-    transition:
-      transform var(--dur-base) var(--ease-out),
-      opacity var(--dur-base) var(--ease-out);
-  }
-
-  .wm-ring-r .wm-ring-fill {
-    left: -12px;
-    transform: rotate(45deg);
-  }
-
-  .wm-ring-l .wm-ring-fill {
-    left: 0;
-    transform: rotate(225deg);
-  }
-
-  .wm-toggle[data-holding] {
-    .wm-ring-fill {
-      opacity: 1;
-      transition:
-        transform calc(var(--wm-hold) / 2) linear,
-        opacity var(--dur-fast) var(--ease-out);
-    }
-    .wm-ring-r .wm-ring-fill {
-      transform: rotate(225deg);
-    }
-    .wm-ring-l .wm-ring-fill {
-      transform: rotate(405deg);
-      transition-delay: calc(var(--wm-hold) / 2);
-    }
-    .wm-check {
-      transform: scale(0.86);
     }
   }
 
@@ -3545,15 +3482,6 @@
     }
     .wm-toggle:active:not(:disabled) .wm-box {
       transform: none;
-    }
-    .wm-ring-fill,
-    .wm-toggle[data-holding] .wm-ring-fill {
-      transform: rotate(225deg);
-      transition: opacity var(--wm-hold) linear;
-    }
-    .wm-ring-l .wm-ring-fill,
-    .wm-toggle[data-holding] .wm-ring-l .wm-ring-fill {
-      transform: rotate(405deg);
     }
   }
 }
