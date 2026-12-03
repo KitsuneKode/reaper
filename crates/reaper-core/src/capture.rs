@@ -1107,6 +1107,8 @@ fn recover_orphaned_recordings_in(
             monitor_switches: Vec::new(),
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         if save_project(pdir, &ReaperProject::Video(proj.clone())).is_ok() {
             let _ = fs::remove_file(&path);
@@ -2031,6 +2033,8 @@ impl RecorderController {
             monitor_switches,
             monitor_transition_ms: 320,
             telemetry: Some(sidecar),
+            format: None,
+            watermark: None,
         };
         save_project(&projects_dir(), &ReaperProject::Video(proj.clone()))
             .map_err(|e| e.to_string())?;

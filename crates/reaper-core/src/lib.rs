@@ -2,6 +2,7 @@ pub mod ai_cut;
 pub mod cameras;
 pub mod capture;
 pub mod export;
+pub mod format;
 pub mod hypr;
 pub mod project;
 pub mod scroll;

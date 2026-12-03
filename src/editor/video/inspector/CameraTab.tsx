@@ -5,7 +5,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
 import { formatTimecode } from "../../../lib/spring";
-import type { WebcamKeyframe, WebcamLayoutMode, WebcamShape } from "../../../lib/types";
+import type {
+  WebcamKeyframe,
+  WebcamLayoutMode,
+  WebcamPlacement,
+  WebcamShape,
+} from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 const SHAPES: { value: WebcamShape; label: string }[] = [
@@ -14,7 +19,12 @@ const SHAPES: { value: WebcamShape; label: string }[] = [
   { value: "rounded", label: "Rounded" },
 ];
 
-function BubbleGroup({ view, edits }: InspectorContext) {
+const PLACEMENTS: { value: WebcamPlacement; label: string; hint: string }[] = [
+  { value: "bubble", label: "Bubble", hint: "A bubble you can drag anywhere" },
+  { value: "stack", label: "On top", hint: "Camera in a panel above the screen" },
+];
+
+function BubbleGroup({ project, view, edits }: InspectorContext) {
   const { webcam } = view;
   const off = !webcam.enabled;
   return (
@@ -28,6 +38,16 @@ function BubbleGroup({ view, edits }: InspectorContext) {
         onChange={(v) => edits.updateWebcam({ enabled: v })}
       />
       <div className={cn("ve-stack", off && "is-off")} aria-disabled={off} inert={off}>
+        {project.frame.aspect !== "auto" && (
+          <SegmentedControl<WebcamPlacement>
+            label="Placement"
+            full
+            size="sm"
+            value={webcam.layout ?? "bubble"}
+            onChange={(layout) => edits.updateWebcam({ layout })}
+            options={PLACEMENTS}
+          />
+        )}
         <SegmentedControl<WebcamShape>
           label="Shape"
           full

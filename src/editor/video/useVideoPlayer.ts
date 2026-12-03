@@ -8,6 +8,7 @@ import {
   speedAtSourceMs,
 } from "../../lib/spring";
 import type { VideoProject } from "../../lib/types";
+import { effectiveWatermark } from "../../lib/watermark";
 import { drawVideoComposite, onBackdropImageReady } from "../composite";
 import { SHUTTLE_MAX } from "./constants";
 import { shouldForgetPlayhead } from "./projectEdits";
@@ -193,11 +194,17 @@ export function useVideoPlayer({
   const drawFrame = useCallback((p: VideoProject, aiming: boolean, ms: number) => {
     const c = canvasRef.current;
     if (!c || c.width === 0) return;
-    drawVideoComposite(c, aiming ? { ...p, zooms: [] } : p, ms, {
-      video: videoRef.current,
-      webcam: webcamVideoRef.current,
-      monitors: monitorVideosRef.current,
-    });
+    drawVideoComposite(
+      c,
+      aiming ? { ...p, zooms: [] } : p,
+      ms,
+      {
+        video: videoRef.current,
+        webcam: webcamVideoRef.current,
+        monitors: monitorVideosRef.current,
+      },
+      { watermark: effectiveWatermark(p) },
+    );
   }, []);
 
   const renderAt = useCallback(

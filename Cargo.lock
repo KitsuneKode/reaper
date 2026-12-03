@@ -1549,6 +1549,7 @@ dependencies = [
  "chrono",
  "dirs",
  "reaper-audio",
+ "reaper-scene",
  "rustix",
  "serde",
  "serde_json",

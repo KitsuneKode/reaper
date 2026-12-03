@@ -10,6 +10,9 @@ export interface ExportOptions {
   max_height?: number;
   max_size_mb?: number;
   output_name?: string;
+  canvas_height?: number;
+  video_bitrate?: number;
+  watermark?: boolean;
 }
 export type AnnotationTool =
   | "select"
@@ -24,6 +27,8 @@ export type AnnotationTool =
   | "text";
 export type WebcamShape = "circle" | "squircle" | "rounded";
 export type WebcamLayoutMode = "bubble" | "fullscreen" | "split" | "hidden";
+export type WebcamPlacement = "bubble" | "stack";
+export type Reframe = "fit" | "follow";
 export type CursorStyle = "default" | "pointer" | "ibeam" | "dot";
 export type TransitionStyle = "cut" | "fade" | "dissolve" | "zoom-punch";
 
@@ -125,6 +130,7 @@ export interface FrameStyle {
   aspect: FrameAspect;
   browser_bar: boolean;
   tilt?: number;
+  reframe?: Reframe;
 }
 
 export type FrameAspect = "auto" | "16:9" | "1:1" | "4:5" | "9:16";
@@ -143,6 +149,7 @@ export interface WebcamConfig {
   crop_y?: number;
   bg_blur?: number;
   keyframes?: WebcamKeyframe[];
+  layout?: WebcamPlacement;
 }
 
 export type RedactStyle = "pixelate" | "blur" | "solid";
@@ -332,6 +339,8 @@ export interface VideoProject {
   monitor_tracks?: MonitorTrack[];
   monitor_switches?: MonitorSwitch[];
   monitor_transition_ms?: number;
+  format?: string | null;
+  watermark?: boolean;
 }
 
 export type ReaperProject = ScreenshotProject | VideoProject;

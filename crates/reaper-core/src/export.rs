@@ -1,5 +1,6 @@
+use crate::format::{self, LayoutInput, Rect};
 use crate::project::{exports_dir, BackdropConfig, VideoProject};
-use crate::telemetry::ZoomKeyframe;
+use crate::telemetry::{TelemetrySidecar, ZoomKeyframe};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,36 @@ pub struct ExportOptions {
     pub max_size_mb: Option<f64>,
     #[serde(default)]
     pub output_name: Option<String>,
+    /// Canvas height for fixed aspects (1440 and 2160 for long-form YouTube).
+    #[serde(default)]
+    pub canvas_height: Option<u32>,
+    /// Target video bitrate in bits per second when no size limit applies.
+    #[serde(default)]
+    pub video_bitrate: Option<u32>,
+    /// Overrides the project's "Shot on REAPER" choice for this export.
+    #[serde(default)]
+    pub watermark: Option<bool>,
+}
+
+impl ExportOptions {
+    /// The project as the renderers see it for this export: the mark resolved.
+    pub fn resolve(&self, project: &VideoProject) -> VideoProject {
+        let mut resolved = project.clone();
+        resolved.watermark = Some(self.watermark.or(project.watermark).unwrap_or(true));
+        resolved
+    }
+
+    fn layout(&self, project: &VideoProject) -> format::Layout {
+        let fixed = format::base_canvas(&project.frame.aspect).is_some();
+        format::export_layout(
+            &LayoutInput::of(project),
+            if fixed {
+                self.canvas_height
+            } else {
+                self.max_height
+            },
+        )
+    }
 }
 
 fn default_fps() -> u32 {
@@ -91,10 +122,23 @@ pub struct ExportAssets {
     pub webcam_mask_pgm: Option<PathBuf>,
     pub out_w: u32,
     pub out_h: u32,
+    pub frame_x: u32,
+    pub frame_y: u32,
     pub frame_w: u32,
     pub frame_h: u32,
     pub pad: u32,
-    pub webcam_size: u32,
+    pub webcam_rect: Rect,
+    /// The recording scaled so the follow crop is exactly the frame, and the per-frame
+    /// crop offsets `sendcmd` feeds the `crop@follow` filter.
+    pub follow: Option<FollowCrop>,
+    pub watermark: Option<(PathBuf, Rect)>,
+}
+
+pub struct FollowCrop {
+    pub full_w: u32,
+    pub full_h: u32,
+    pub commands: PathBuf,
+    pub first: (u32, u32),
 }
 
 impl Drop for ExportAssets {
@@ -142,13 +186,13 @@ fn write_backdrop_ppm(
     path: &Path,
     out_w: u32,
     out_h: u32,
-    pad: u32,
-    frame_w: u32,
-    frame_h: u32,
+    frame: Rect,
+    pixel_scale: f64,
     radius: f64,
     shadow: f64,
     bg: &BackdropConfig,
 ) -> Result<(), String> {
+    let (frame_w, frame_h) = (frame.w, frame.h);
     let ca = parse_hex_rgb(&bg.color_a, [15, 23, 42]);
     let cb = parse_hex_rgb(&bg.color_b, [29, 78, 216]);
     let cc = parse_hex_rgb(&bg.color_c, [124, 58, 237]);
@@ -160,11 +204,12 @@ fn write_backdrop_ppm(
     let mut buf = Vec::with_capacity(header.len() + (out_w * out_h * 3) as usize);
     buf.extend_from_slice(header.as_bytes());
 
-    let cx = pad as f64 + frame_w as f64 * 0.5;
-    let cy = pad as f64 + frame_h as f64 * 0.5 + shadow * 18.0;
-    let half_w = frame_w as f64 * 0.5;
-    let half_h = frame_h as f64 * 0.5;
-    let blur = (shadow * 42.0).max(1.0);
+    let cx = frame.x + frame_w * 0.5;
+    let cy = frame.y + frame_h * 0.5 + shadow * 18.0 * pixel_scale;
+    let half_w = frame_w * 0.5;
+    let half_h = frame_h * 0.5;
+    let blur = (shadow * 42.0 * pixel_scale).max(1.0);
+    let inset = frame.x > 0.0 || frame.y > 0.0;
     let max_alpha = (shadow * 0.62).clamp(0.0, 0.85);
     let r = radius.clamp(0.0, half_w.min(half_h));
 
@@ -182,7 +227,7 @@ fn write_backdrop_ppm(
                     lerp_rgb(cb, cc, (t - 0.52) / 0.48)
                 }
             };
-            if max_alpha > 0.01 && pad > 0 {
+            if max_alpha > 0.01 && inset {
                 let d = sdf_rounded_box(x as f64 - cx, y as f64 - cy, half_w, half_h, r);
                 if d < blur * 2.2 {
                     let s_alpha = if d <= 0.0 {
@@ -343,6 +388,116 @@ pub fn build_zoom_expressions(
     }
 }
 
+fn telemetry_of(project: &VideoProject) -> Option<TelemetrySidecar> {
+    if let Some(t) = &project.telemetry {
+        return Some(t.clone());
+    }
+    let path = crate::project::owned_media_path(project.telemetry_path.as_deref()?)?;
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn scene_zooms(zooms: &[ZoomKeyframe]) -> Vec<reaper_scene::SceneZoom> {
+    zooms
+        .iter()
+        .map(|z| reaper_scene::SceneZoom {
+            id: z.id.clone(),
+            start_ms: z.start_ms,
+            end_ms: z.end_ms,
+            target_x: z.target_x,
+            target_y: z.target_y,
+            scale: z.scale,
+            easing: format!("{:?}", z.easing).to_lowercase(),
+        })
+        .collect()
+}
+
+/// Output time (after cuts and speed) back to source seconds, the inverse of
+/// [`map_source_s_to_output_s`].
+pub fn map_output_s_to_source_s(out_s: f64, segments: &[(f64, f64)], speed: f64) -> f64 {
+    let mut kept = out_s.max(0.0) * speed;
+    for &(a, b) in segments {
+        let len = (b - a).max(0.0);
+        if kept <= len {
+            return a + kept;
+        }
+        kept -= len;
+    }
+    segments.last().map_or(0.0, |&(_, b)| b)
+}
+
+/// Per-frame offsets of the follow crop, as `sendcmd` lines for `crop@follow`. The same
+/// [`reaper_scene::ReframeTrack`] drives the preview and the GPU export.
+#[allow(clippy::too_many_arguments)]
+fn write_follow_commands(
+    path: &Path,
+    project: &VideoProject,
+    view: (f64, f64),
+    full: (u32, u32),
+    frame: (u32, u32),
+    fps: u32,
+    out_duration_s: f64,
+) -> Result<(u32, u32), String> {
+    let samples: Vec<reaper_scene::SceneCursorSample> = telemetry_of(project)
+        .map(|t| {
+            t.samples
+                .iter()
+                .map(|s| reaper_scene::SceneCursorSample {
+                    t_ms: s.t_ms,
+                    x: s.x,
+                    y: s.y,
+                    clicked: s.clicked && s.button.as_deref() != Some("dwell"),
+                    shape: s.shape.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let cursor = reaper_scene::CursorTrack::new(samples);
+    let track = reaper_scene::ReframeTrack::build(
+        project.trim.start_ms,
+        project.trim.end_ms,
+        &scene_zooms(&project.zooms),
+        cursor.samples(),
+        view,
+    );
+    let segments = kept_segments(
+        project.trim.start_ms,
+        project.trim.end_ms,
+        &project.trim.cuts,
+    );
+    let speed = project.trim.speed.clamp(0.5, 4.0);
+    let offset = |t_ms: f64| {
+        let [u0, v0, _, _] = track.view_rect(t_ms, view);
+        let x = (u0 * f64::from(full.0))
+            .round()
+            .clamp(0.0, f64::from(full.0 - frame.0));
+        let y = (v0 * f64::from(full.1))
+            .round()
+            .clamp(0.0, f64::from(full.1 - frame.1));
+        (x as u32, y as u32)
+    };
+    let frames = (out_duration_s * f64::from(fps)).ceil() as u64 + 1;
+    let mut text = String::new();
+    let mut last = None;
+    let mut first = (0, 0);
+    for n in 0..frames {
+        let t = n as f64 / f64::from(fps);
+        let src_ms = map_output_s_to_source_s(t, &segments, speed) * 1000.0;
+        let xy = offset(src_ms);
+        if n == 0 {
+            first = xy;
+        }
+        if last != Some(xy) {
+            text.push_str(&format!(
+                "{t:.6} crop@follow x {}, crop@follow y {};\n",
+                xy.0, xy.1
+            ));
+            last = Some(xy);
+        }
+    }
+    fs::write(path, text).map_err(|e| format!("failed to write reframe commands: {e}"))?;
+    Ok(first)
+}
+
 pub fn prepare_export_assets(
     project: &VideoProject,
     opts: &ExportOptions,
@@ -350,47 +505,47 @@ pub fn prepare_export_assets(
     let dir = std::env::temp_dir().join(format!("reaper-exp-{}", Uuid::new_v4().simple()));
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create export tmpdir: {e}"))?;
 
-    let mut frame_w = project.width.max(320);
-    let mut frame_h = project.height.max(180);
-    if let Some(max_h) = opts.max_height {
-        if frame_h > max_h && max_h >= 240 {
-            let ratio = max_h as f64 / frame_h as f64;
-            frame_w = ((frame_w as f64 * ratio).round() as u32 / 2) * 2;
-            frame_h = (max_h / 2) * 2;
-        }
-    }
-    frame_w = (frame_w / 2) * 2;
-    frame_h = (frame_h / 2) * 2;
-
-    let pad = (((project.frame.padding.round() as u32).clamp(0, 180)) / 2) * 2;
-    let out_w = ((frame_w + pad * 2) / 2) * 2;
-    let out_h = ((frame_h + pad * 2) / 2) * 2;
+    let layout = opts.layout(project);
+    let (out_w, out_h) = (layout.out_w, layout.out_h);
+    let frame_w = layout.frame.w as u32;
+    let frame_h = layout.frame.h as u32;
 
     let backdrop_ppm = dir.join("backdrop.ppm");
     let frame_mask_pgm = dir.join("frame_mask.pgm");
+    let radius = project.frame.radius * layout.scale;
 
     write_backdrop_ppm(
         &backdrop_ppm,
         out_w,
         out_h,
-        pad,
-        frame_w,
-        frame_h,
-        project.frame.radius,
+        layout.frame,
+        layout.scale,
+        radius,
         project.frame.shadow,
         &project.backdrop,
     )?;
-    write_rounded_mask_pgm(
-        &frame_mask_pgm,
-        frame_w,
-        frame_h,
-        project.frame.radius,
-        "rounded",
-    )?;
+    write_rounded_mask_pgm(&frame_mask_pgm, frame_w, frame_h, radius, "rounded")?;
 
-    let webcam_size =
-        (((out_h as f64 * project.webcam.size.clamp(0.10, 0.36)).round() as u32) / 2) * 2;
-    let webcam_mask_pgm = if project.webcam.enabled
+    let webcam = &project.webcam;
+    let (webcam_rect, webcam_radius, webcam_shape) = match layout.camera {
+        Some(panel) => (panel, radius, "rounded"),
+        None => {
+            let r =
+                format::bubble_rect(f64::from(out_w), f64::from(out_h), layout.safe, webcam, 1.0);
+            let w = to_even_px(r.w);
+            (
+                Rect {
+                    x: r.x.round(),
+                    y: r.y.round(),
+                    w,
+                    h: w,
+                },
+                w * 0.14,
+                webcam.shape.as_str(),
+            )
+        }
+    };
+    let webcam_mask_pgm = if webcam.enabled
         && project
             .webcam_path
             .as_deref()
@@ -399,12 +554,59 @@ pub fn prepare_export_assets(
         let p = dir.join("webcam_mask.pgm");
         write_rounded_mask_pgm(
             &p,
-            webcam_size.max(64),
-            webcam_size.max(64),
-            webcam_size as f64 * 0.22,
-            &project.webcam.shape,
+            webcam_rect.w as u32,
+            webcam_rect.h as u32,
+            webcam_radius,
+            webcam_shape,
         )?;
         Some(p)
+    } else {
+        None
+    };
+
+    let follow = if layout.view.0 < 1.0 - 1e-9 || layout.view.1 < 1.0 - 1e-9 {
+        let full_w = to_even_px(f64::from(frame_w) / layout.view.0).max(f64::from(frame_w)) as u32;
+        let full_h = to_even_px(f64::from(frame_h) / layout.view.1).max(f64::from(frame_h)) as u32;
+        let commands = dir.join("follow.cmd");
+        let segments = kept_segments(
+            project.trim.start_ms,
+            project.trim.end_ms,
+            &project.trim.cuts,
+        );
+        let kept_s: f64 = segments.iter().map(|(a, b)| (b - a).max(0.05)).sum();
+        let out_duration_s = (kept_s.max(0.1) / project.trim.speed.clamp(0.5, 4.0)).max(0.1);
+        let first = write_follow_commands(
+            &commands,
+            project,
+            layout.view,
+            (full_w, full_h),
+            (frame_w, frame_h),
+            target_fps(opts),
+            out_duration_s,
+        )?;
+        Some(FollowCrop {
+            full_w,
+            full_h,
+            commands,
+            first,
+        })
+    } else {
+        None
+    };
+
+    let watermark = if opts.watermark.or(project.watermark).unwrap_or(true) {
+        let png = dir.join("watermark.png");
+        fs::write(&png, format::WATERMARK_PNG)
+            .map_err(|e| format!("failed to write watermark: {e}"))?;
+        Some((
+            png,
+            format::mark_rect(
+                f64::from(out_w),
+                f64::from(out_h),
+                layout.safe,
+                &project.webcam,
+            ),
+        ))
     } else {
         None
     };
@@ -416,11 +618,26 @@ pub fn prepare_export_assets(
         webcam_mask_pgm,
         out_w,
         out_h,
+        frame_x: layout.frame.x as u32,
+        frame_y: layout.frame.y as u32,
         frame_w,
         frame_h,
-        pad,
-        webcam_size: webcam_size.max(64),
+        pad: layout.pad as u32,
+        webcam_rect,
+        follow,
+        watermark,
     })
+}
+
+fn to_even_px(v: f64) -> f64 {
+    ((v / 2.0).round() * 2.0).max(2.0)
+}
+
+fn target_fps(opts: &ExportOptions) -> u32 {
+    match opts.preset {
+        ExportPreset::Gif => opts.fps.clamp(10, 20),
+        _ => opts.fps.clamp(15, 120),
+    }
 }
 
 pub fn build_nvenc_export_args(
@@ -456,10 +673,7 @@ fn build_export_args_with_encoder(
     let kept_dur_s: f64 = segments.iter().map(|(a, b)| (b - a).max(0.05)).sum();
     let duration_s = kept_dur_s.max(0.1);
     let speed = project.trim.speed.clamp(0.5, 4.0);
-    let target_fps = match opts.preset {
-        ExportPreset::Gif => opts.fps.clamp(10, 20),
-        _ => opts.fps.clamp(15, 120),
-    };
+    let target_fps = target_fps(opts);
 
     let out_duration_s = (duration_s / speed).max(0.1);
     let mut args = vec![
@@ -513,6 +727,10 @@ fn build_export_args_with_encoder(
     if let Some(path) = mixed_audio {
         args.extend(["-i".into(), path.to_string_lossy().into_owned()]);
     }
+    let watermark_input = 3 + 2 * usize::from(has_webcam) + usize::from(mixed_audio.is_some());
+    if let Some((png, _)) = &assets.watermark {
+        args.extend(["-i".into(), png.to_string_lossy().into_owned()]);
+    }
 
     let mut fc = Vec::new();
     let v_src_label = if multi_seg {
@@ -532,19 +750,38 @@ fn build_export_args_with_encoder(
         "1:v"
     };
 
-    let mut v_chain = vec![format!(
-        "scale={}:{}:flags=lanczos",
-        assets.frame_w, assets.frame_h
-    )];
+    let (scaled_w, scaled_h) = assets
+        .follow
+        .as_ref()
+        .map_or((assets.frame_w, assets.frame_h), |f| (f.full_w, f.full_h));
+    let mut v_chain = vec![format!("scale={scaled_w}:{scaled_h}:flags=lanczos")];
     if (speed - 1.0).abs() > 0.01 {
         v_chain.push(format!("setpts=(PTS-STARTPTS)/{speed:.4}"));
     } else {
         v_chain.push("setpts=PTS-STARTPTS".into());
     }
+    let mut zooms = project.zooms.clone();
+    if let Some(follow) = &assets.follow {
+        v_chain.push("format=rgba".into());
+        v_chain.push(format!(
+            "sendcmd=f='{}',crop@follow=w={}:h={}:x={}:y={}:exact=1",
+            follow.commands.to_string_lossy().replace('\\', "/"),
+            assets.frame_w,
+            assets.frame_h,
+            follow.first.0,
+            follow.first.1,
+        ));
+        for z in &mut zooms {
+            if follow.full_w > assets.frame_w {
+                z.target_x = 0.5;
+            }
+            if follow.full_h > assets.frame_h {
+                z.target_y = 0.5;
+            }
+        }
+    }
 
-    if let Some((z_expr, cx_expr, cy_expr)) =
-        build_zoom_expressions(&project.zooms, &segments, speed)
-    {
+    if let Some((z_expr, cx_expr, cy_expr)) = build_zoom_expressions(&zooms, &segments, speed) {
         v_chain.push(format!(
             "scale=w='trunc(iw*({z_expr})/2)*2':h='trunc(ih*({z_expr})/2)*2':eval=frame:flags=bicubic"
         ));
@@ -568,18 +805,16 @@ fn build_export_args_with_encoder(
     fc.push("[2:v]format=gray[mask]".into());
     fc.push("[fg][mask]alphamerge[fg_round]".into());
     fc.push(format!(
-        "[0:v]format=rgba[bg];[bg][fg_round]overlay={p}:{p}:shortest=1[comp0]",
-        p = assets.pad
+        "[0:v]format=rgba[bg];[bg][fg_round]overlay={x}:{y}:shortest=1[comp0]",
+        x = assets.frame_x,
+        y = assets.frame_y,
     ));
 
-    let final_v_label = if has_webcam {
-        let ws = assets.webcam_size;
-        let wx = ((project.webcam.x.clamp(0.05, 0.95) * assets.out_w as f64) - ws as f64 * 0.5)
-            .clamp(8.0, (assets.out_w.saturating_sub(ws + 8)) as f64)
-            .round() as i32;
-        let wy = ((project.webcam.y.clamp(0.05, 0.95) * assets.out_h as f64) - ws as f64 * 0.5)
-            .clamp(8.0, (assets.out_h.saturating_sub(ws + 8)) as f64)
-            .round() as i32;
+    let composed_label = if has_webcam {
+        let ww = assets.webcam_rect.w as u32;
+        let wh = assets.webcam_rect.h as u32;
+        let wx = assets.webcam_rect.x as i32;
+        let wy = assets.webcam_rect.y as i32;
         let flip = if project.webcam.mirror { "hflip," } else { "" };
         let wc_src = if multi_seg {
             let mut wcat = String::new();
@@ -600,7 +835,7 @@ fn build_export_args_with_encoder(
             "setpts=PTS-STARTPTS,".into()
         };
         fc.push(format!(
-            "[{wc_src}]{w_pts}{flip}scale={ws}:{ws}:force_original_aspect_ratio=increase,crop={ws}:{ws},format=rgba[wc_raw]"
+            "[{wc_src}]{w_pts}{flip}scale={ww}:{wh}:force_original_aspect_ratio=increase,crop={ww}:{wh},format=rgba[wc_raw]"
         ));
         fc.push("[4:v]format=gray[wc_mask]".into());
         fc.push("[wc_raw][wc_mask]alphamerge[wc_bubble]".into());
@@ -610,6 +845,18 @@ fn build_export_args_with_encoder(
         "comp1"
     } else {
         "comp0"
+    };
+    let final_v_label = if let Some((_, mark)) = &assets.watermark {
+        fc.push(format!(
+            "[{watermark_input}:v]scale={w}:{h}:flags=lanczos,format=rgba[mark];[{composed_label}][mark]overlay={x}:{y}[marked]",
+            w = mark.w,
+            h = mark.h,
+            x = mark.x,
+            y = mark.y,
+        ));
+        "marked"
+    } else {
+        composed_label
     };
 
     if opts.preset == ExportPreset::Gif {
@@ -697,6 +944,11 @@ fn build_export_args_with_encoder(
             out_duration_s,
             if map_audio { audio_bps } else { 0 },
         )?));
+    } else if let Some(bps) = opts.video_bitrate.filter(|&b| b > 0) {
+        if !software_fallback {
+            args.extend(["-rc".into(), "vbr".into()]);
+        }
+        args.extend(video_bitrate_args(bps));
     } else {
         let quality_flag = if software_fallback { "-crf" } else { "-cq" };
         args.extend([quality_flag.into(), quality.into()]);
@@ -813,6 +1065,8 @@ where
 
     // Primary path: short-lived encoder-agnostic wgpu compositor + reaper-audio DSP worker
     // (covers Share/Sharp/Showcase AND GIF so cursors, clicks, and zooms are never dropped).
+    let resolved = opts.resolve(project);
+    let project = &resolved;
     if let Some(worker) = find_gpu_render_worker() {
         let proj_tmp =
             std::env::temp_dir().join(format!("reaper-job-{}.json", Uuid::new_v4().simple()));
@@ -837,6 +1091,12 @@ where
                 }
                 if let Some(limit) = opts.max_size_mb {
                     cmd.arg(limit.to_string());
+                }
+                if let Some(h) = opts.canvas_height {
+                    cmd.arg("--canvas-height").arg(h.to_string());
+                }
+                if let Some(bps) = opts.video_bitrate {
+                    cmd.arg("--bitrate").arg(bps.to_string());
                 }
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
@@ -923,6 +1183,25 @@ where
         }
     }
 
+    render_with_ffmpeg(project, opts, &tmp_path, cancel)?;
+
+    let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
+    Ok(ExportResult {
+        output_path: out_path.to_string_lossy().into_owned(),
+        size_bytes: size,
+        preset: opts.preset,
+    })
+}
+
+/// The fallback when no Vulkan worker is installed: one ffmpeg filtergraph with the same
+/// layout, reframe track and mark as the GPU export, writing `tmp_path`.
+pub fn render_with_ffmpeg(
+    project: &VideoProject,
+    opts: &ExportOptions,
+    tmp_path: &Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
     let assets = prepare_export_assets(project, opts)?;
     let source = Path::new(&project.video_path);
     let owned_mix = crate::project::owned_voiceovers(&project.audio_mix);
@@ -956,7 +1235,7 @@ where
     let args = build_export_args_with_encoder(
         project,
         opts,
-        &tmp_path,
+        tmp_path,
         &assets,
         false,
         mixed_audio.as_deref(),
@@ -967,25 +1246,25 @@ where
         return Err(EXPORT_CANCELLED.into());
     }
     let mut out = run_cancellable(Command::new("ffmpeg").args(&args), cancel)
-        .map_err(|e| cancelled_or(e, &tmp_path, "ffmpeg failed"))?;
+        .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg failed"))?;
 
     if !out.status.success() && opts.preset != ExportPreset::Gif {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
         let sw_args = build_export_args_with_encoder(
             project,
             opts,
-            &tmp_path,
+            tmp_path,
             &assets,
             false,
             mixed_audio.as_deref(),
             true,
         )?;
         out = run_cancellable(Command::new("ffmpeg").args(&sw_args), cancel)
-            .map_err(|e| cancelled_or(e, &tmp_path, "ffmpeg fallback failed"))?;
+            .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg fallback failed"))?;
     }
 
     if !out.status.success() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
         let err = String::from_utf8_lossy(&out.stderr);
         let tail = err
             .lines()
@@ -995,12 +1274,7 @@ where
         return Err(tail.to_string());
     }
 
-    let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
-    Ok(ExportResult {
-        output_path: out_path.to_string_lossy().into_owned(),
-        size_bytes: size,
-        preset: opts.preset,
-    })
+    Ok(())
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1194,6 +1468,8 @@ mod tests {
             monitor_switches: vec![],
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         let opts = ExportOptions {
             preset: ExportPreset::Sharp,
@@ -1201,6 +1477,9 @@ mod tests {
             max_height: Some(720),
             max_size_mb: None,
             output_name: Some("launch".into()),
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();
         assert!(assets.backdrop_ppm.exists());
@@ -1294,6 +1573,8 @@ mod tests {
             monitor_switches: vec![],
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         let opts = ExportOptions {
             preset: ExportPreset::Share,
@@ -1301,6 +1582,9 @@ mod tests {
             max_height: None,
             max_size_mb: None,
             output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();
         assert!(
@@ -1418,6 +1702,8 @@ mod tests {
             monitor_switches: vec![],
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         let opts = ExportOptions {
             preset: ExportPreset::Share,
@@ -1425,6 +1711,9 @@ mod tests {
             max_height: None,
             max_size_mb: None,
             output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();
         let args = build_nvenc_export_args(&proj, &opts, &out_mp4, &assets, true).unwrap();

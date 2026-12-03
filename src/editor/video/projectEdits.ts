@@ -99,10 +99,17 @@ export function resetTrim(trim: VideoTrimRange, durationMs: number): VideoTrimRa
   return { ...trim, start_ms: 0, end_ms: durationMs, cuts: [] };
 }
 
-export function zoomFocusAt(ox: number, oy: number, geo: OutputGeometry) {
+export function zoomFocusAt(
+  ox: number,
+  oy: number,
+  geo: OutputGeometry,
+  view: readonly [number, number, number, number] = [0, 0, 1, 1],
+) {
+  const fx = Math.max(0, Math.min(1, (ox - geo.frameX) / geo.frameW));
+  const fy = Math.max(0, Math.min(1, (oy - geo.frameY) / geo.frameH));
   return {
-    target_x: Math.max(0, Math.min(1, (ox - geo.frameX) / geo.frameW)),
-    target_y: Math.max(0, Math.min(1, (oy - geo.frameY) / geo.frameH)),
+    target_x: Math.max(0, Math.min(1, view[0] + fx * view[2])),
+    target_y: Math.max(0, Math.min(1, view[1] + fy * view[3])),
   };
 }
 

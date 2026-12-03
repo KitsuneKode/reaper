@@ -8,6 +8,7 @@ import type {
   WebcamConfig,
   ZoomKeyframe,
 } from "./types";
+import { bubbleRect, type Rect } from "./format";
 
 export interface CameraState {
   scale: number;
@@ -226,18 +227,16 @@ export function anchoredBubbleRect(
   wc: Pick<WebcamConfig, "x" | "y" | "size">,
   shrink: number,
   margin = 8,
+  bounds: Rect | null = null,
 ): BubbleRect {
-  const full = Math.round(outH * Math.max(0.1, Math.min(0.36, wc.size)));
-  const fx = Math.max(margin, Math.min(outW - full - margin, wc.x * outW - full / 2));
-  const fy = Math.max(margin, Math.min(outH - full - margin, wc.y * outH - full / 2));
-  const size = full * Math.max(0.2, Math.min(1, shrink));
-  const anchorRight = fx + full / 2 > outW / 2;
-  const anchorBottom = fy + full / 2 > outH / 2;
-  return {
-    x: anchorRight ? fx + full - size : fx,
-    y: anchorBottom ? fy + full - size : fy,
-    size,
-  };
+  const r = bubbleRect(outW, outH, bounds ?? { x: 0, y: 0, w: outW, h: outH }, wc, shrink, margin);
+  return { x: r.x, y: r.y, size: r.w };
+}
+
+export interface WebcamPlacementBounds {
+  safe?: Rect | null;
+  panel?: Rect | null;
+  panelRadius?: number;
 }
 
 export function skipCutAt(tMs: number, cuts: [number, number][]): number {
@@ -555,14 +554,22 @@ export function webcamLayoutAt(
   wc: WebcamConfig,
   tMs: number,
   zoomScale: number,
+  placement: WebcamPlacementBounds = {},
 ): WebcamLayout {
   const shrink = computeWebcamBubbleScale(zoomScale, wc.auto_shrink_on_zoom);
-  const r = anchoredBubbleRect(outW, outH, wc, shrink);
-  const baseRadius =
-    wc.shape === "circle" ? r.size / 2 : wc.shape === "squircle" ? r.size * 0.28 : r.size * 0.14;
+  const panel = placement.panel ?? null;
+  const bubble = anchoredBubbleRect(outW, outH, wc, shrink, 8, placement.safe ?? null);
+  const base = panel ?? { x: bubble.x, y: bubble.y, w: bubble.size, h: bubble.size };
+  const baseRadius = panel
+    ? Math.max(0, Math.min(placement.panelRadius ?? 0, panel.w / 2, panel.h / 2))
+    : wc.shape === "circle"
+      ? bubble.size / 2
+      : wc.shape === "squircle"
+        ? bubble.size * 0.28
+        : bubble.size * 0.14;
   const kfs = wc.keyframes;
   if (!kfs || kfs.length === 0) {
-    return { x: r.x, y: r.y, w: r.size, h: r.size, radius: baseRadius, opacity: 1 };
+    return { x: base.x, y: base.y, w: base.w, h: base.h, radius: baseRadius, opacity: 1 };
   }
   let bestMode: string | null = null;
   let bestW = 0;
@@ -579,16 +586,16 @@ export function webcamLayoutAt(
     }
   }
   if (!bestMode) {
-    return { x: r.x, y: r.y, w: r.size, h: r.size, radius: baseRadius, opacity: 1 };
+    return { x: base.x, y: base.y, w: base.w, h: base.h, radius: baseRadius, opacity: 1 };
   }
   const lerp = (a: number, b: number) => a + (b - a) * bestW;
   const margin = Math.max(12, Math.min(36, Math.min(outW, outH) * 0.035));
   if (bestMode === "fullscreen") {
     return {
-      x: lerp(r.x, margin),
-      y: lerp(r.y, margin),
-      w: lerp(r.size, Math.max(2, outW - margin * 2)),
-      h: lerp(r.size, Math.max(2, outH - margin * 2)),
+      x: lerp(base.x, margin),
+      y: lerp(base.y, margin),
+      w: lerp(base.w, Math.max(2, outW - margin * 2)),
+      h: lerp(base.h, Math.max(2, outH - margin * 2)),
       radius: lerp(baseRadius, 20),
       opacity: 1,
     };
@@ -596,25 +603,25 @@ export function webcamLayoutAt(
   if (bestMode === "split") {
     const panelW = Math.max(2, outW * 0.38 - margin);
     return {
-      x: lerp(r.x, outW - panelW - margin),
-      y: lerp(r.y, margin),
-      w: lerp(r.size, panelW),
-      h: lerp(r.size, Math.max(2, outH - margin * 2)),
+      x: lerp(base.x, outW - panelW - margin),
+      y: lerp(base.y, margin),
+      w: lerp(base.w, panelW),
+      h: lerp(base.h, Math.max(2, outH - margin * 2)),
       radius: lerp(baseRadius, 18),
       opacity: 1,
     };
   }
   if (bestMode === "hidden") {
     return {
-      x: r.x,
-      y: r.y,
-      w: r.size,
-      h: r.size,
+      x: base.x,
+      y: base.y,
+      w: base.w,
+      h: base.h,
       radius: baseRadius,
       opacity: Math.max(0, Math.min(1, 1 - bestW)),
     };
   }
-  return { x: r.x, y: r.y, w: r.size, h: r.size, radius: baseRadius, opacity: 1 };
+  return { x: base.x, y: base.y, w: base.w, h: base.h, radius: baseRadius, opacity: 1 };
 }
 
 export interface ActiveCaption {
