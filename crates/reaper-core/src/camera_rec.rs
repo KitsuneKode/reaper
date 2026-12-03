@@ -12,7 +12,10 @@ use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// How long a stopping segment may go without writing before it is killed.
 const STOP_GRACE: Duration = Duration::from_millis(3000);
+/// The longest a stopping segment is waited for while it is still writing.
+const STOP_CAP: Duration = Duration::from_secs(60);
 /// A first-frame time further than this from the spawn is a clock we can't use.
 const PLAUSIBLE_START_US: u64 = 30_000_000;
 
@@ -459,8 +462,9 @@ impl CameraRecorder {
         };
         segment.paused_at_screen_ms = paused_at_screen_ms;
         crate::capture::interrupt_child(&child);
+        let path = segment.path.clone();
         let reaper = std::thread::spawn(move || {
-            crate::capture::reap_child(&mut child, Instant::now() + STOP_GRACE);
+            crate::capture::reap_child_while_writing(&mut child, &[&path], STOP_GRACE, STOP_CAP);
         });
         self.stopping.push((Some(reaper), segment));
     }

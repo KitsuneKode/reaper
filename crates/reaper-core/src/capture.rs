@@ -526,13 +526,17 @@ impl ActiveRecording {
             request_gsr_stop(&mut monitor.child, &monitor.ipc_socket, ipc_id);
         }
 
-        let deadline = Instant::now() + Duration::from_millis(2500);
         for monitor in &mut self.extra_monitors {
-            reap_child(&mut monitor.child, deadline);
+            reap_child_while_writing(
+                &mut monitor.child,
+                &[&monitor.video_path],
+                STOP_QUIET,
+                STOP_CAP,
+            );
             let _ = fs::remove_file(&monitor.ipc_socket);
             let _ = fs::remove_file(&monitor.log_path);
         }
-        reap_child(&mut self.child, deadline);
+        reap_child_while_writing(&mut self.child, &[&self.video_path], STOP_QUIET, STOP_CAP);
         let _ = fs::remove_file(&self.ipc_socket);
     }
 
@@ -549,7 +553,17 @@ impl ActiveRecording {
     /// Marks an extra monitor whose recorder died with the moment it did, and restarts a
     /// camera that stopped on its own; the take goes on, and the journal records what is
     /// missing.
-    fn supervise(&mut self) {
+    /// Returns true when the disk is down to [`DISK_FLOOR`] and the take must stop.
+    fn supervise(&mut self) -> bool {
+        if let Some(free) = self
+            .video_path
+            .parent()
+            .and_then(free_bytes)
+            .filter(|&f| f <= DISK_FLOOR)
+        {
+            eprintln!("reaper: {free} bytes free; stopping the take before the disk fills");
+            return true;
+        }
         let now = self.current_elapsed_ms();
         let mut changed = false;
         for em in &mut self.extra_monitors {
@@ -583,6 +597,7 @@ impl ActiveRecording {
         if changed {
             self.write_journal();
         }
+        false
     }
 
     /// True once the screen has delivered its first frame and each extra monitor and the
@@ -674,6 +689,58 @@ pub(crate) fn reap_child(child: &mut Child, deadline: Instant) {
         }
         thread::sleep(remaining.min(Duration::from_millis(25)));
     }
+}
+
+/// How long a stopping recorder may go without writing before it is killed.
+const STOP_QUIET: Duration = Duration::from_secs(5);
+/// The longest a stopping recorder is waited for while it is still writing.
+const STOP_CAP: Duration = Duration::from_secs(120);
+
+/// Waits for a stopping `child` to exit. It is killed only once none of `files` has
+/// changed (size or modification time) for `quiet`, or at `cap`, so a muxer still
+/// finalizing a long take is never cut off.
+pub(crate) fn reap_child_while_writing(
+    child: &mut Child,
+    files: &[&Path],
+    quiet: Duration,
+    cap: Duration,
+) {
+    let stamp = || -> Vec<Option<(u64, std::time::SystemTime)>> {
+        files
+            .iter()
+            .map(|f| {
+                fs::metadata(f)
+                    .ok()
+                    .and_then(|m| Some((m.len(), m.modified().ok()?)))
+            })
+            .collect()
+    };
+    let start = Instant::now();
+    let (mut last, mut changed_at) = (stamp(), start);
+    while child_running(child) {
+        let now = Instant::now();
+        let seen = stamp();
+        if seen != last {
+            (last, changed_at) = (seen, now);
+        }
+        if now.duration_since(start) >= cap || now.duration_since(changed_at) >= quiet {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A take does not start with less free space than this.
+const DISK_TO_START: u64 = 2 << 30;
+/// A take stops itself, finalized, when free space falls to this.
+const DISK_FLOOR: u64 = 512 << 20;
+
+/// Free bytes this user can write on the filesystem holding `dir`; `None` when unknown.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(dir).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
 }
 
 struct ResetFlag<'a>(&'a AtomicBool);
@@ -1787,20 +1854,18 @@ impl RecorderController {
             let exited = active
                 .as_mut()
                 .is_some_and(|rec| rec.child.try_wait().is_ok_and(|status| status.is_some()));
-            if !exited && !self.stopping.load(Ordering::SeqCst) {
-                if let Some(rec) = active.as_mut() {
-                    rec.supervise();
-                }
-            }
-            if exited && !self.stopping.swap(true, Ordering::SeqCst) {
-                active.take()
+            let disk_full = !exited
+                && !self.stopping.load(Ordering::SeqCst)
+                && active.as_mut().is_some_and(ActiveRecording::supervise);
+            if (exited || disk_full) && !self.stopping.swap(true, Ordering::SeqCst) {
+                active.take().map(|rec| (rec, exited))
             } else {
                 None
             }
         };
-        if let Some(rec) = crashed {
+        if let Some((rec, interrupted)) = crashed {
             let _stop_guard = ResetFlag(&self.stopping);
-            let _ = self.finish_recording(rec, true);
+            let _ = self.finish_recording(rec, interrupted);
         }
 
         let guard = lock_unpoison(&self.active);
@@ -1963,6 +2028,12 @@ impl RecorderController {
         validate_and_select_audio(&mut opts, &inv)?;
 
         let mdir = media_dir();
+        if let Some(free) = free_bytes(&mdir).filter(|&f| f < DISK_TO_START) {
+            return Err(format!(
+                "Not enough disk space to record: {:.1} GB free, 2 GB needed",
+                free as f64 / f64::from(1u32 << 30)
+            ));
+        }
         let id = new_id("vid");
         let video_path = mdir.join(format!("{id}.mp4"));
         let telemetry_path = mdir.join(format!("{id}.kcap.json"));
@@ -2574,9 +2645,8 @@ impl RecorderController {
             samples: samples.clone(),
             keystrokes: keystrokes.clone(),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
-            let _ = write_file_durable(&rec.telemetry_path, json.as_bytes());
-        }
+        let telemetry_written = serde_json::to_string_pretty(&sidecar)
+            .is_ok_and(|json| write_file_durable(&rec.telemetry_path, json.as_bytes()).is_ok());
         let zooms = if rec.auto_zoom {
             generate_auto_zooms(&samples, duration_ms, 1.65)
         } else {
@@ -2654,7 +2724,8 @@ impl RecorderController {
                 })
                 .unwrap_or_default(),
             camera_sync: camera_take.as_ref().map(|t| t.sync.clone()),
-            telemetry_path: Some(rec.telemetry_path.to_string_lossy().into_owned()),
+            telemetry_path: telemetry_written
+                .then(|| rec.telemetry_path.to_string_lossy().into_owned()),
             cursor_baked_in: rec.cursor_baked_in,
             audio_tracks: rec.audio_tracks.clone(),
             first_frame_mono_us,
@@ -3766,6 +3837,55 @@ mod tests {
         drop(lock_unpoison(&ctrl.active).take());
         let _ = fs::remove_dir_all(&base);
         Ok(())
+    }
+
+    #[test]
+    fn a_stopping_recorder_is_killed_only_after_it_stops_writing() -> std::io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("reaper-reap-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir)?;
+        let out = dir.join("take.mp4");
+        let mut writing = Command::new("sh")
+            .args([
+                "-c",
+                "for i in $(seq 12); do echo frame >> \"$1\"; sleep 0.25; done",
+                "sh",
+            ])
+            .arg(&out)
+            .spawn()?;
+        let started = Instant::now();
+        reap_child_while_writing(
+            &mut writing,
+            &[&out],
+            Duration::from_millis(800),
+            Duration::from_secs(30),
+        );
+        assert!(
+            writing.wait()?.success(),
+            "a recorder still writing finishes on its own"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(2500));
+        assert_eq!(fs::read_to_string(&out)?.lines().count(), 12);
+
+        let mut silent = Command::new("sleep").arg("30").spawn()?;
+        let started = Instant::now();
+        reap_child_while_writing(
+            &mut silent,
+            &[&out],
+            Duration::from_millis(500),
+            Duration::from_secs(30),
+        );
+        assert!(!silent.wait()?.success(), "a silent one is killed");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn free_space_is_read_for_the_media_folder() {
+        let free = free_bytes(&std::env::temp_dir());
+        assert!(free.is_some_and(|f| f > 0), "{free:?}");
+        const { assert!(DISK_FLOOR < DISK_TO_START) };
     }
 
     #[test]
