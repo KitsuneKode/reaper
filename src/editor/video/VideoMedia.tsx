@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { mediaUrl } from "../../lib/bridge";
 import type { MonitorTrack } from "../../lib/types";
 import type { VideoSources } from "./media";
@@ -37,8 +38,97 @@ function MonitorVideo({ track, player }: { track: MonitorTrack; player: VideoPla
   );
 }
 
-function MainVideo({ src, player }: { src: string; player: VideoPlayer }) {
+/** How close a new source must be to the playhead before it replaces the one on screen. */
+const SWAP_SLOP_PLAYING_MS = 60;
+const SWAP_SLOP_PAUSED_MS = 4;
+/** A playing source is sought this far ahead, so it lands on the playhead as it decodes. */
+const SWAP_LEAD_MS = 120;
+const SWAP_RESEEK_MS = 250;
+/** A source that can't catch up in this long is dropped; the one on screen stays. */
+const SWAP_GIVE_UP_MS = 8000;
+
+function playQuietly(el: HTMLMediaElement) {
+  void el.play().catch(() => undefined);
+}
+
+/**
+ * Brings a new source (a proxy that just finished, a packed preview) to the playhead in
+ * the background, playing if the preview plays, and reports when it is close enough to
+ * take over without a black frame, a jump or a pause.
+ */
+function useWarmUp(player: VideoPlayer, onReady: (() => void) | undefined) {
+  const { playheadRef, playingRef, videoRef } = player;
+  const el = useRef<HTMLVideoElement>(null);
+  const onReadyRef = useRef(onReady);
+  useEffect(() => {
+    onReadyRef.current = onReady;
+  }, [onReady]);
+  const warming = onReady !== undefined;
+  useEffect(() => {
+    const v = el.current;
+    if (!warming || !v) return;
+    v.muted = true;
+    const started = performance.now();
+    let lastSeek = Number.NEGATIVE_INFINITY;
+    let frame = 0;
+    const check = () => {
+      const now = performance.now();
+      if (v.error || now - started > SWAP_GIVE_UP_MS) return;
+      frame = requestAnimationFrame(check);
+      if (v.readyState < 2 || v.seeking) return;
+      const playing = playingRef.current;
+      const rate = videoRef.current?.playbackRate ?? 1;
+      if (Math.abs(v.playbackRate - rate) > 1e-3) v.playbackRate = rate;
+      if (playing && v.paused) playQuietly(v);
+      if (!playing && !v.paused) v.pause();
+      const target = playheadRef.current;
+      const drift = v.currentTime * 1000 - target;
+      if (Math.abs(drift) <= (playing ? SWAP_SLOP_PLAYING_MS : SWAP_SLOP_PAUSED_MS)) {
+        cancelAnimationFrame(frame);
+        onReadyRef.current?.();
+        return;
+      }
+      if (now - lastSeek < SWAP_RESEEK_MS) return;
+      lastSeek = now;
+      v.currentTime = (target + (playing ? SWAP_LEAD_MS * rate : 0)) / 1000;
+    };
+    frame = requestAnimationFrame(check);
+    return () => cancelAnimationFrame(frame);
+  }, [warming, playheadRef, playingRef, videoRef]);
+  return el;
+}
+
+function MainVideo({
+  src,
+  player,
+  onReady,
+}: {
+  src: string;
+  player: VideoPlayer;
+  /** Set while this source warms up behind the one on screen. */
+  onReady?: () => void;
+}) {
   const { videoRef, playheadRef, playingRef, renderAt, applyMediaRate, clearBuffering } = player;
+  const warming = onReady !== undefined;
+  const warmRef = useWarmUp(player, onReady);
+  useEffect(() => {
+    if (warming) return;
+    applyMediaRate();
+    renderAt(playheadRef.current);
+  }, [warming, applyMediaRate, renderAt, playheadRef]);
+  if (warming) {
+    return (
+      <video
+        ref={warmRef}
+        src={src}
+        crossOrigin="anonymous"
+        className="hidden"
+        muted
+        playsInline
+        preload="auto"
+      />
+    );
+  }
   return (
     <video
       ref={videoRef}
@@ -65,6 +155,24 @@ function MainVideo({ src, player }: { src: string; player: VideoPlayer }) {
       onEnded={() => player.setPlayingBoth(false)}
     />
   );
+}
+
+/**
+ * The preview's main video. When its source changes (a proxy finishes while the take is
+ * open), the old source stays on screen until the new one holds the same frame, and
+ * playback carries on across the swap.
+ */
+function MainVideoSwap({ src, player }: { src: string; player: VideoPlayer }) {
+  const [current, setCurrent] = useState(src);
+  const sources = src === current ? [current] : [current, src];
+  return sources.map((s) => (
+    <MainVideo
+      key={s}
+      src={s}
+      player={player}
+      onReady={s === current ? undefined : () => setCurrent(s)}
+    />
+  ));
 }
 
 function MixAudio({ src, player }: { src: string; player: VideoPlayer }) {
@@ -95,7 +203,7 @@ export function VideoMedia({
   const webcamSrc = liveCamActive ? undefined : (sources.webcamFileSrc ?? undefined);
   return (
     <>
-      {sources.playbackSrc && <MainVideo src={sources.playbackSrc} player={player} />}
+      {sources.playbackSrc && <MainVideoSwap src={sources.playbackSrc} player={player} />}
       {sources.mixAudioSrc && <MixAudio src={sources.mixAudioSrc} player={player} />}
       <video
         ref={player.webcamVideoRef}
