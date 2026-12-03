@@ -5,8 +5,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk4::prelude::*;
 use gtk4::{
-    cairo, gdk, gio, glib, pango, Align, Application, ApplicationWindow, DrawingArea,
-    EventControllerKey, EventControllerMotion, Fixed, GestureDrag, Label, Overlay,
+    cairo, gdk, gio, glib, pango, Align, Application, ApplicationWindow, Box as GtkBox, Button,
+    DrawingArea, EventControllerKey, EventControllerMotion, Fixed, GestureDrag, Label, Orientation,
+    Overlay,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use serde::Deserialize;
@@ -260,6 +261,7 @@ impl Pixels {
 }
 
 struct FrozenFrame {
+    monitor_origin: (i32, i32),
     bounds: Rect,
     windows: Vec<SnapWindow>,
     pixels: Pixels,
@@ -373,8 +375,10 @@ impl FrozenFrame {
             .join()
             .map_err(|_| anyhow!("capture worker stopped"))??;
         let scale = f64::from(pixels.width) / f64::from(width.max(1));
+        let origin = (monitor.x, monitor.y);
         let windows = visible_windows(&monitor, bounds, clients?);
         Ok(Self {
+            monitor_origin: origin,
             bounds,
             windows,
             pixels,
@@ -400,6 +404,8 @@ pub enum Mode {
     Annotate,
     /// Copy to the clipboard with a shutter sound, nothing else.
     Quick,
+    /// Select a region, scroll underneath with a floating HUD, and stitch into one tall image.
+    Scroll,
 }
 
 /// What the selector hands back: the pixel crop and which corners are a window's own.
@@ -1074,7 +1080,326 @@ fn finish_capture(
         }
         Mode::Screenshot => store_screenshot(&mut bridge, &png, true)
             .map(|(source, status)| ShotResult::Screenshot { source, status }),
+        Mode::Scroll => Ok(ShotResult::Copied),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollRegion {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scale: f64,
+}
+
+impl ScrollRegion {
+    fn for_pick(origin: (i32, i32), bounds: Rect, pixel_size: (i32, i32), crop: [i32; 4]) -> Self {
+        let scale = (f64::from(pixel_size.0.max(1)) / bounds.width().max(1.0)).max(0.1);
+        let x0 = (f64::from(crop[0]) / scale).round() as i32;
+        let y0 = (f64::from(crop[1]) / scale).round() as i32;
+        let x1 = (f64::from(crop[0] + crop[2]) / scale).round() as i32;
+        let y1 = (f64::from(crop[1] + crop[3]) / scale).round() as i32;
+        Self {
+            x: origin.0 + x0,
+            y: origin.1 + y0,
+            w: (x1 - x0).max(2),
+            h: (y1 - y0).max(2),
+            scale,
+        }
+    }
+
+    fn geometry(self) -> String {
+        format!("{},{} {}x{}", self.x, self.y, self.w, self.h)
+    }
+}
+
+const SCROLL_HUD_BAND: i32 = 96;
+const SCROLL_SETTLE: Duration = Duration::from_millis(150);
+const SCROLL_MAX_FRAMES: usize = 32;
+
+fn scroll_hud_placement(region: ScrollRegion, monitor: (i32, i32, i32, i32)) -> (Edge, bool) {
+    let (_, my, _, mh) = monitor;
+    if region.y + region.h <= my + mh - SCROLL_HUD_BAND {
+        (Edge::Bottom, false)
+    } else if region.y >= my + SCROLL_HUD_BAND {
+        (Edge::Top, false)
+    } else {
+        (Edge::Bottom, true)
+    }
+}
+
+fn grim_scroll_frame(region: ScrollRegion, dest: &Path) -> Result<()> {
+    let status = status_within(
+        Command::new("grim")
+            .args([
+                "-s",
+                &format!("{:.4}", region.scale),
+                "-l",
+                "1",
+                "-g",
+                &region.geometry(),
+            ])
+            .arg(dest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        GRIM_BUDGET,
+    )?;
+    if !status.success() {
+        bail!("grim failed");
+    }
+    Ok(())
+}
+
+async fn capture_scroll_frame(
+    win: &ApplicationWindow,
+    hide_hud: bool,
+    region: ScrollRegion,
+    dest: PathBuf,
+) -> Result<PathBuf> {
+    if hide_hud {
+        win.set_opacity(0.0);
+        glib::timeout_future(SCROLL_SETTLE).await;
+    }
+    let out = dest.clone();
+    let res = gio::spawn_blocking(move || grim_scroll_frame(region, &out))
+        .await
+        .map_err(|_| anyhow!("scroll capture worker stopped"))
+        .and_then(|r| r);
+    if hide_hud {
+        win.set_opacity(1.0);
+    }
+    res.map(|()| dest)
+}
+
+fn open_scroll_hud(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    pending: &Rc<Cell<bool>>,
+    monitor: &gdk::Monitor,
+    region: ScrollRegion,
+    monitor_rect: (i32, i32, i32, i32),
+) {
+    let dir =
+        crate::bridge_client::runtime_dir().join(format!("scroll-{}", glib::uuid_string_random()));
+    if DirBuilder::new().mode(0o700).create(&dir).is_err() {
+        pending.set(false);
+        show_shot_status(app, "Couldn't start scroll capture");
+        return;
+    }
+    let (edge, hide_hud) = scroll_hud_placement(region, monitor_rect);
+
+    let win = ApplicationWindow::builder()
+        .application(app)
+        .title("Reaper scroll capture")
+        .decorated(false)
+        .resizable(false)
+        .build();
+    win.add_css_class("reaper-window");
+    crate::current_theme().apply_class(&win);
+    win.init_layer_shell();
+    win.set_monitor(Some(monitor));
+    win.set_layer(Layer::Overlay);
+    win.set_namespace(Some("reaper-scroll"));
+    win.set_anchor(edge, true);
+    win.set_margin(edge, 28);
+    win.set_exclusive_zone(-1);
+    win.set_keyboard_mode(KeyboardMode::None);
+
+    let bar = GtkBox::new(Orientation::Horizontal, 8);
+    bar.add_css_class("toast-card");
+    bar.set_margin_top(6);
+    bar.set_margin_bottom(6);
+    bar.set_margin_start(10);
+    bar.set_margin_end(10);
+
+    let status_lbl = Label::new(Some("Scroll · 1 frame"));
+    status_lbl.add_css_class("pill-timer");
+    let capture_btn = Button::with_label("+ Capture frame");
+    capture_btn.add_css_class("pill-btn");
+    let done_btn = Button::with_label("Done");
+    done_btn.add_css_class("pill-cta");
+    let cancel_btn = Button::with_label("Cancel");
+    cancel_btn.add_css_class("pill-btn");
+
+    bar.append(&status_lbl);
+    bar.append(&capture_btn);
+    bar.append(&done_btn);
+    bar.append(&cancel_btn);
+    win.set_child(Some(&bar));
+
+    let frames: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let working = Rc::new(Cell::new(true));
+    let temp_dir = Rc::new(dir);
+    let cleanup: Rc<dyn Fn()> = {
+        let busy = RefCell::new(Some(crate::BusyGuard::new()));
+        let pending = Rc::clone(pending);
+        let temp_dir = Rc::clone(&temp_dir);
+        Rc::new(move || {
+            if busy.borrow_mut().take().is_some() {
+                let _ = fs::remove_dir_all(temp_dir.as_ref());
+                pending.set(false);
+            }
+        })
+    };
+
+    {
+        let frames = Rc::clone(&frames);
+        let working = Rc::clone(&working);
+        let temp_dir = Rc::clone(&temp_dir);
+        let status_lbl = status_lbl.clone();
+        let capture_btn_c = capture_btn.clone();
+        let done_btn_c = done_btn.clone();
+        let win_w = win.downgrade();
+        capture_btn.connect_clicked(move |_| {
+            if working.get() || frames.borrow().len() >= SCROLL_MAX_FRAMES {
+                return;
+            }
+            let Some(win) = win_w.upgrade() else {
+                return;
+            };
+            working.set(true);
+            capture_btn_c.set_sensitive(false);
+            done_btn_c.set_sensitive(false);
+            let next_idx = frames.borrow().len() + 1;
+            let dest = temp_dir.join(format!("frame-{next_idx:02}.png"));
+            let frames = Rc::clone(&frames);
+            let working = Rc::clone(&working);
+            let status_lbl = status_lbl.clone();
+            let capture_btn = capture_btn_c.clone();
+            let done_btn = done_btn_c.clone();
+            glib::spawn_future_local(async move {
+                let res = capture_scroll_frame(&win, hide_hud, region, dest).await;
+                working.set(false);
+                match res {
+                    Ok(path) => {
+                        sfx::play(Sound::Shutter);
+                        frames.borrow_mut().push(path);
+                        let n = frames.borrow().len();
+                        status_lbl.set_text(&format!("Scroll · {n} frames"));
+                        capture_btn.set_sensitive(n < SCROLL_MAX_FRAMES);
+                    }
+                    Err(_) => {
+                        capture_btn.set_sensitive(true);
+                        status_lbl.set_text("Capture failed · try again");
+                    }
+                }
+                done_btn.set_sensitive(true);
+            });
+        });
+    }
+
+    {
+        let app = app.clone();
+        let client = Rc::clone(client);
+        let frames = Rc::clone(&frames);
+        let working = Rc::clone(&working);
+        let status_lbl = status_lbl.clone();
+        let capture_btn_c = capture_btn.clone();
+        let done_btn_c = done_btn.clone();
+        let cancel_btn_c = cancel_btn.clone();
+        let cleanup = Rc::clone(&cleanup);
+        let win_w = win.downgrade();
+        done_btn.connect_clicked(move |_| {
+            if working.get() {
+                return;
+            }
+            working.set(true);
+            capture_btn_c.set_sensitive(false);
+            done_btn_c.set_sensitive(false);
+            cancel_btn_c.set_sensitive(false);
+            status_lbl.set_text("Stitching…");
+            let list: Vec<String> = frames
+                .borrow()
+                .iter()
+                .filter_map(|p| p.to_str().map(str::to_owned))
+                .collect();
+            let mut bridge = client.borrow().clone();
+            let app = app.clone();
+            let client = Rc::clone(&client);
+            let cleanup = Rc::clone(&cleanup);
+            let win_w = win_w.clone();
+            glib::spawn_future_local(async move {
+                let res = gio::spawn_blocking(move || -> Result<ShotResult> {
+                    bridge.refresh_token();
+                    if list.len() < 2 {
+                        let first = list.first().context("no scroll frame captured")?;
+                        let bytes = fs::read(first)?;
+                        return store_screenshot(&mut bridge, &bytes, true)
+                            .map(|(source, status)| ShotResult::Screenshot { source, status });
+                    }
+                    let resp = bridge.scroll_stitch(&list).map_err(|e| anyhow!(e))?;
+                    let path = resp
+                        .get("image_path")
+                        .and_then(|v| v.as_str())
+                        .context("scroll stitch did not return an image path")?;
+                    let source = provenance::resolve(
+                        Path::new(path),
+                        &crate::pins_tray::media_dir(),
+                        &crate::pins_tray::pictures_dir(),
+                    );
+                    Ok(ShotResult::Screenshot {
+                        source,
+                        status: "Scroll capture stitched",
+                    })
+                })
+                .await
+                .map_err(|_| anyhow!("stitch worker stopped"))
+                .and_then(|r| r);
+                cleanup();
+                if let Some(w) = win_w.upgrade() {
+                    w.close();
+                }
+                deliver(&app, &client, Mode::Scroll, res);
+            });
+        });
+    }
+
+    {
+        let win_w = win.downgrade();
+        let working = Rc::clone(&working);
+        let frames = Rc::clone(&frames);
+        cancel_btn.connect_clicked(move |_| {
+            if working.get() && !frames.borrow().is_empty() {
+                return;
+            }
+            if let Some(w) = win_w.upgrade() {
+                w.close();
+            }
+        });
+    }
+
+    {
+        let cleanup = Rc::clone(&cleanup);
+        win.connect_close_request(move |_| {
+            cleanup();
+            glib::Propagation::Proceed
+        });
+    }
+
+    let app = app.clone();
+    let first = temp_dir.join("frame-01.png");
+    glib::spawn_future_local(async move {
+        glib::timeout_future(SCROLL_SETTLE).await;
+        let out = first.clone();
+        let res = gio::spawn_blocking(move || grim_scroll_frame(region, &out))
+            .await
+            .map_err(|_| anyhow!("scroll capture worker stopped"))
+            .and_then(|r| r);
+        match res {
+            Ok(()) => {
+                frames.borrow_mut().push(first);
+                working.set(false);
+                win.present();
+            }
+            Err(error) => {
+                cleanup();
+                win.destroy();
+                report_error(&app, Mode::Scroll, &error);
+            }
+        }
+    });
 }
 
 async fn capture_focused_output() -> Result<(gdk::Monitor, FrozenFrame)> {
@@ -1124,8 +1449,12 @@ pub fn open(
             let (output, frame) = capture_focused_output().await?;
             let pixels = frame.pixels.clone();
             let window_rounding = frame.rounding;
+            let origin = frame.monitor_origin;
+            let bounds = frame.bounds;
+            let pixel_size = (frame.pixels.width, frame.pixels.height);
             let shot_app = app.clone();
             let done = Rc::clone(&pending);
+            let out_mon = output.clone();
             show_selector(&app, &output, frame, move |selection| {
                 let Some(pick) = selection else {
                     done.set(false);
@@ -1142,6 +1471,17 @@ pub fn open(
                         power: 2.0,
                     }
                 };
+                if mode == Mode::Scroll {
+                    let region = ScrollRegion::for_pick(origin, bounds, pixel_size, pick.crop);
+                    let monitor_rect = (
+                        origin.0,
+                        origin.1,
+                        bounds.width().round() as i32,
+                        bounds.height().round() as i32,
+                    );
+                    open_scroll_hud(&shot_app, &client, &done, &out_mon, region, monitor_rect);
+                    return;
+                }
                 let bridge = client.borrow().clone();
                 glib::spawn_future_local(async move {
                     let busy = crate::BusyGuard::new();
@@ -1273,6 +1613,7 @@ fn report_error(app: &Application, mode: Mode, error: &anyhow::Error) {
     let message = match mode {
         Mode::Ocr => "Couldn't copy text from screenshot",
         Mode::Annotate => "Couldn't open the annotator",
+        Mode::Scroll => "Couldn't complete scroll capture",
         Mode::Quick | Mode::Screenshot => "Couldn't take screenshot",
     };
     show_shot_status(app, message);
@@ -1445,5 +1786,47 @@ mod tests {
         assert_eq!(png_size(&png), Some((37, 21)));
         assert_eq!(png_size(b"nope"), None);
         Ok(())
+    }
+
+    #[test]
+    fn scroll_region_maps_pixel_crops_to_logical_grim_geometry_at_any_scale() {
+        let bounds = Rect::between((0.0, 0.0), (1280.0, 800.0));
+        let r = ScrollRegion::for_pick((1920, 0), bounds, (1920, 1200), [150, 300, 901, 451]);
+        assert_eq!((r.x, r.y, r.w, r.h), (2020, 200, 601, 301));
+        assert!((r.scale - 1.5).abs() < 1e-9);
+        assert_eq!(r.geometry(), "2020,200 601x301");
+
+        let flat = Rect::between((0.0, 0.0), (2560.0, 1440.0));
+        let r = ScrollRegion::for_pick((-2560, 0), flat, (2560, 1440), [0, 0, 1, 1]);
+        assert_eq!((r.x, r.y, r.w, r.h), (-2560, 0, 2, 2));
+        assert!((r.scale - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scroll_hud_avoids_the_region_it_captures() {
+        let mon = (0, 0, 1280, 800);
+        let region = |y: i32, h: i32| ScrollRegion {
+            x: 100,
+            y,
+            w: 400,
+            h,
+            scale: 1.0,
+        };
+        assert_eq!(
+            scroll_hud_placement(region(50, 300), mon),
+            (Edge::Bottom, false)
+        );
+        assert_eq!(
+            scroll_hud_placement(region(400, 400), mon),
+            (Edge::Top, false)
+        );
+        assert_eq!(
+            scroll_hud_placement(region(0, 800), mon),
+            (Edge::Bottom, true)
+        );
+        assert_eq!(
+            scroll_hud_placement(region(1440 + 50, 300), (0, 1440, 1280, 800)),
+            (Edge::Bottom, false)
+        );
     }
 }

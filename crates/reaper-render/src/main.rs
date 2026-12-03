@@ -10,8 +10,8 @@ use reaper_render::{
     FrameRenderParams, GpuCompositor, OutputBitDepth, RgbaFrame, WebcamFrame,
 };
 use reaper_scene::{
-    cursor_shape_id, evaluate_frame, CameraPath, CursorTrack, EditDecisionList, ReframeTrack,
-    SceneCursorSample, SceneZoom,
+    cursor_shape_id, evaluate_frame, evaluate_transition, CameraPath, CursorTrack,
+    EditDecisionList, ReframeTrack, SceneCursorSample, SceneZoom,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -666,11 +666,6 @@ fn render_video_gpu(
         .as_deref()
         .map(Path::new)
         .filter(|path| proj.webcam.enabled && path.is_file());
-    let fade_ms = if matches!(proj.transition.as_str(), "fade" | "dissolve") {
-        ((proj.trim.end_ms - proj.trim.start_ms) as f64 * 0.18).min(360.0)
-    } else {
-        0.0
-    };
     let keys = telemetry
         .filter(|_| proj.show_keystrokes)
         .map(|t| t.keystrokes.as_slice())
@@ -790,6 +785,7 @@ fn render_video_gpu(
             );
             let view = reframe.view_rect(ev.source_t_ms, layout.view);
             let [u0, v0, vw, vh] = view;
+            let tr_fx = evaluate_transition(&edl, ev.source_t_ms, &proj.transition);
             let params = FrameRenderParams {
                 padding: layout.pad as f32,
                 content_size: Some(content_size),
@@ -805,7 +801,7 @@ fn render_video_gpu(
                 color_a,
                 color_b,
                 color_c,
-                scale: ev.scale as f32,
+                scale: (ev.scale * tr_fx.zoom_boost) as f32,
                 center_x: ((ev.center_x - u0) / vw) as f32,
                 center_y: ((ev.center_y - v0) / vh) as f32,
                 vel_x_uv: per_output_frame(ev.vel_x / vw, seg_speed, fps),
@@ -825,14 +821,8 @@ fn render_video_gpu(
                     .filter(|_| proj.click_ripples)
                     .map(|r| r as f32),
                 frame_index: out_frame_idx as u32,
-                scene_alpha: if fade_ms > 10.0 {
-                    ((ev.source_t_ms - proj.trim.start_ms as f64)
-                        .min(proj.trim.end_ms as f64 - ev.source_t_ms)
-                        / fade_ms)
-                        .clamp(0.0, 1.0) as f32
-                } else {
-                    1.0
-                },
+                scene_alpha: tr_fx.scene_alpha as f32,
+                dip_black: tr_fx.dip_black as f32,
                 source_t_ms: ev.source_t_ms,
                 webcam: (camera.width > 0).then(|| WebcamFrame {
                     image: camera.image(),
@@ -840,6 +830,7 @@ fn render_video_gpu(
                 }),
                 hud: active_keystroke(keys, ev.source_t_ms),
                 caption: active_caption(captions, ev.source_t_ms),
+                caption_style: Some(&proj.caption_style),
                 view_rect: view.map(|v| v as f32),
                 pixel_scale: layout.scale as f32,
                 safe_rect,
@@ -1444,6 +1435,105 @@ mod tests {
                 assert_eq!(stray, 0, "no white pixels outside the mark at {t}s");
             }
         }
+        Ok(())
+    }
+
+    /// White pixels outside the mark, as a bounding box `[x0, y0, x1, y1]`: the caption text.
+    fn caption_ink(frame: &[u8], mark: format::Rect) -> Option<[u32; 4]> {
+        let mut bbox: Option<[u32; 4]> = None;
+        for y in 0..1920 {
+            for x in 0..1080 {
+                let inside = f64::from(x) >= mark.x
+                    && f64::from(x) < mark.right()
+                    && f64::from(y) >= mark.y
+                    && f64::from(y) < mark.bottom();
+                if inside || !px(frame, 1080, x, y).iter().all(|&c| c > 200) {
+                    continue;
+                }
+                let b = bbox.get_or_insert([x, y, x, y]);
+                b[0] = b[0].min(x);
+                b[1] = b[1].min(y);
+                b[2] = b[2].max(x);
+                b[3] = b[3].max(y);
+            }
+        }
+        bbox
+    }
+
+    fn row_brightness(frame: &[u8], y: u32) -> f64 {
+        (40..1040)
+            .map(|x| {
+                px(frame, 1080, x, y)
+                    .iter()
+                    .map(|&c| f64::from(c))
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / 1000.0
+    }
+
+    #[test]
+    fn vertical_captions_cut_fades_and_mark_agree_between_gpu_and_ffmpeg_exports() -> Result<()> {
+        if !Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(" subtitles "))
+            .unwrap_or(false)
+        {
+            eprintln!("ffmpeg built without libass; burned captions are skipped by design");
+            return Ok(());
+        }
+        let dir = scratch("captions")?;
+        let source = synthetic_recording(&dir.0, 1920, 1080, 2.0)?;
+        let mut proj = project(&source, "9:16", "follow", "reels")?;
+        proj.trim.cuts = vec![[900, 1100]];
+        proj.transition = "fade".into();
+        proj.show_captions = true;
+        proj.captions = vec![reaper_core::project::CaptionCue {
+            id: "c1".into(),
+            start_ms: 0,
+            end_ms: 2000,
+            text: "Ship it from the timeline".into(),
+            words: vec![],
+        }];
+        let (gpu, ff) = export_both(&proj, &dir.0, None)?;
+        let size = (1080, 1920);
+        let layout = format::base_layout(&LayoutInput::of(&proj));
+        let safe = layout.safe;
+        let mark = format::mark_rect(1080.0, 1920.0, safe, &proj.webcam);
+        let mut tops = Vec::new();
+        for (name, path) in [("GPU", &gpu), ("ffmpeg", &ff)] {
+            for t in [0.5, 1.4] {
+                let frame = frame_at(path, t, size)?;
+                let [x0, y0, x1, y1] = caption_ink(&frame, mark)
+                    .with_context(|| format!("{name} shows no caption at {t}s"))?;
+                assert!(
+                    f64::from(x0) >= safe.x
+                        && f64::from(x1) < safe.right()
+                        && f64::from(y0) >= safe.y
+                        && f64::from(y1) < safe.bottom(),
+                    "{name} caption [{x0},{y0},{x1},{y1}] leaves the safe area {safe:?} at {t}s"
+                );
+                assert!(
+                    f64::from(y1) < mark.y,
+                    "{name} caption bottom {y1} reaches the mark at {} ({t}s)",
+                    mark.y
+                );
+                tops.push(y0);
+            }
+            let open = frame_at(path, 0.5, size)?;
+            let at_cut = frame_at(path, 0.9, size)?;
+            let (lit, dipped) = (row_brightness(&open, 960), row_brightness(&at_cut, 960));
+            assert!(
+                dipped < lit * 0.3,
+                "{name} does not dip to black at the cut ({dipped:.0} vs {lit:.0})"
+            );
+        }
+        let spread = tops.iter().max().unwrap_or(&0) - tops.iter().min().unwrap_or(&0);
+        assert!(
+            spread < 24,
+            "GPU and ffmpeg captions sit at different heights: {tops:?}"
+        );
         Ok(())
     }
 }

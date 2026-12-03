@@ -48,12 +48,13 @@ export const KEYMAP: ShortcutSection[] = [
     ],
   },
   {
-    title: "A selected zoom",
+    title: "A focused zoom, ramp, caption or camera range",
     items: [
       { keys: ["←", "→"], label: "Move by 0.1 s" },
       { keys: ["Shift", "←"], label: "Move by 1 s" },
-      { keys: ["Alt", "→"], label: "Lengthen or shorten the end" },
-      { keys: ["Enter"], label: "Open its settings" },
+      { keys: [MOD, "←"], label: "Move the start earlier or later" },
+      { keys: ["Alt", "→"], label: "Move the end earlier or later" },
+      { keys: ["Enter"], label: "Open a zoom's settings or cycle a ramp's speed" },
     ],
   },
   {

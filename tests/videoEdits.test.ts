@@ -9,6 +9,7 @@ import {
   insertZoom,
   patchKey,
   resetTrim,
+  retimeCue,
   shouldCoalesce,
   shouldForgetPlayhead,
   trimAtPlayhead,
@@ -169,5 +170,35 @@ describe("undo coalescing", () => {
     expect(shouldCoalesce("frame", "frame", 700, 600)).toBe(false);
     expect(shouldCoalesce("zooms", "trim", 50, 600)).toBe(false);
     expect(shouldCoalesce("", "title", 10, 600)).toBe(false);
+  });
+});
+
+describe("caption retiming", () => {
+  const cue = {
+    id: "c",
+    start_ms: 1_000,
+    end_ms: 3_000,
+    text: "one two",
+    words: [
+      { word: "one", start_ms: 1_000, end_ms: 1_400 },
+      { word: "two", start_ms: 2_200, end_ms: 3_000 },
+    ],
+  };
+
+  test("moving a cue shifts its transcribed word timing intact", () => {
+    const moved = retimeCue(cue, 5_000, 7_000);
+    expect(moved.words).toEqual([
+      { word: "one", start_ms: 5_000, end_ms: 5_400 },
+      { word: "two", start_ms: 6_200, end_ms: 7_000 },
+    ]);
+  });
+
+  test("resizing scales word timing and keeps words inside the cue", () => {
+    const shrunk = retimeCue(cue, 1_000, 2_000);
+    expect(shrunk.words).toEqual([
+      { word: "one", start_ms: 1_000, end_ms: 1_200 },
+      { word: "two", start_ms: 1_600, end_ms: 2_000 },
+    ]);
+    expect(retimeCue({ ...cue, words: [] }, 0, 500).words).toEqual([]);
   });
 });

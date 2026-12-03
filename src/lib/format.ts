@@ -269,7 +269,7 @@ export function placeInSafe(
   if (!safe) return { x, y };
   return {
     x: Math.min(Math.max(x, safe.x), Math.max(safe.x, safe.x + safe.w - w)),
-    y: Math.min(y, safe.y + safe.h - h - 12 * unit - room),
+    y: Math.max(Math.min(y, safe.y + safe.h - h - 12 * unit - room), safe.y + 12 * unit),
   };
 }
 

@@ -14,7 +14,7 @@ struct Uniforms {
     webcam_rect: vec4<f32>,     // x, y, w, h in output pixels
     webcam_flags: vec4<f32>,    // enabled, mirror, border, crop_zoom
     webcam_crop: vec4<f32>,     // crop_x, crop_y, shadow_strength, corner_radius_px
-    webcam_fx: vec4<f32>,       // opacity (0..1), bg_blur (0..1), unused, unused
+    webcam_fx: vec4<f32>,       // opacity (0..1), bg_blur (0..1), dip_black (0..1), unused
     hud_rect: vec4<f32>,
     caption_rect: vec4<f32>,
     hud_alpha: f32,
@@ -489,6 +489,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let rim = coverage - clamp(0.5 - (dist + 1.5), 0.0, 1.0);
             color = mix(color, vec3<f32>(1.0), rim * 0.22 * u.webcam_flags.z * u.scene_alpha * wc_opacity);
         }
+    }
+    let dip_black = clamp(u.webcam_fx.z, 0.0, 1.0);
+    if (dip_black > 0.001) {
+        color = mix(color, vec3<f32>(0.0), dip_black);
     }
     if (u.hud_alpha > 0.0) {
         let uv = (px - u.hud_rect.xy) / max(u.hud_rect.zw, vec2<f32>(1e-4));

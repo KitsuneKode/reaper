@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
   evaluateCamera,
+  evaluateTransitionAt,
   evaluateZoomAt,
   formatPillTimer,
   formatTimecode,
   sampleCursorAt,
 } from "./spring";
+import { clampRangeDrag, detectQuietSpans } from "../editor/video/timeline";
 import type { CursorSample, ZoomKeyframe } from "./types";
 
 describe("Reaper camera spring & auto-zoom evaluator", () => {
@@ -49,5 +51,44 @@ describe("Reaper camera spring & auto-zoom evaluator", () => {
     expect(cam.scale).toBeGreaterThan(1);
     expect(formatTimecode(4250)).toBe("00:04.2");
     expect(formatPillTimer(65000)).toBe("1:05");
+  });
+
+  test("evaluates cut, fade, dissolve, and zoom-punch transitions consistently with Rust", () => {
+    const trim = {
+      start_ms: 0,
+      end_ms: 10_000,
+      cuts: [[4_000, 5_000] as [number, number]],
+      speed: 1,
+    };
+    expect(evaluateTransitionAt(4_000, trim, "cut")).toEqual({
+      sceneAlpha: 1,
+      zoomBoost: 1,
+      dipBlack: 0,
+    });
+    const fadeCut = evaluateTransitionAt(3_999, trim, "fade");
+    expect(fadeCut.dipBlack).toBeGreaterThan(0.9);
+    expect(fadeCut.zoomBoost).toBe(1);
+    const fadeMid = evaluateTransitionAt(2_000, trim, "fade");
+    expect(fadeMid.dipBlack).toBe(0);
+    expect(fadeMid.sceneAlpha).toBe(1);
+    const dissolveCut = evaluateTransitionAt(5_001, trim, "dissolve");
+    expect(dissolveCut.sceneAlpha).toBeLessThan(0.3);
+    const punchCut = evaluateTransitionAt(4_000, trim, "zoom-punch");
+    expect(punchCut.zoomBoost).toBeGreaterThan(1.13);
+    expect(evaluateTransitionAt(0, trim, "zoom-punch").sceneAlpha).toBe(0);
+  });
+
+  test("detects uncut quiet spans and snaps dragged timeline ranges cleanly", () => {
+    const peaks = [
+      ...Array.from({ length: 10 }, () => 0.4),
+      ...Array.from({ length: 10 }, () => 0.01),
+      ...Array.from({ length: 10 }, () => 0.5),
+    ];
+    const spans = detectQuietSpans(peaks, 9_000, { start_ms: 0, end_ms: 9_000, cuts: [] });
+    expect(spans).toEqual([[3_000, 6_000]]);
+    const moved = clampRangeDrag("move", 1_000, 2_500, 960, 400, 0, 9_000, [2_000], 100);
+    expect(moved).toEqual({ start: 2_000, end: 3_500, snapMs: 2_000 });
+    const resized = clampRangeDrag("end", 1_000, 2_500, -2_400, 400, 0, 9_000, [], 100);
+    expect(resized.end).toBe(1_400);
   });
 });

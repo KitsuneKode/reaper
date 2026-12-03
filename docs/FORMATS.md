@@ -63,7 +63,12 @@ On Reels, TikTok and Shorts the canvas keeps clear of the platform's chrome: the
 caption and buttons along the bottom, and the action rail on the right. **Show safe area**
 draws these zones over the preview. They never appear in an export. Captions, the keystroke
 HUD and the webcam bubble stay inside the safe rectangle, and the mark sits in its
-bottom-right corner. The insets (`safe_insets` / `safeInsets`) approximate each app's current
+bottom-right corner. Top captions are pushed below the top bar, bottom ones above the bottom
+inset. The ffmpeg fallback burns captions with libass using the bundled Geist and the same
+placement rules (`subtitle_force_style`), so they land within a few pixels of the GPU export;
+its box has square corners. Cut transitions (fade dips to black, dissolve shows the backdrop)
+run in all three renderers and in every format; the fallback ramps them linearly where the
+others ease them, and it does not do the zoom punch at cuts. The insets (`safe_insets` / `safeInsets`) approximate each app's current
 layout. They are not published numbers.
 
 ## Webcam layouts

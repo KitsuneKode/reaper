@@ -265,6 +265,78 @@ export function chapterTitleAt(
   return z ? `Zoom ${z.scale.toFixed(1)}×` : null;
 }
 
+export interface TransitionFx {
+  sceneAlpha: number;
+  zoomBoost: number;
+  dipBlack: number;
+}
+
+function smoothstep01(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  return x * x * (3 - 2 * x);
+}
+
+export function evaluateTransitionAt(
+  tMs: number,
+  trim: VideoTrimRange,
+  transition: string | undefined,
+): TransitionFx {
+  const segs = editSegments(trim);
+  if (segs.length === 0 || !transition || transition === "cut") {
+    return { sceneAlpha: 1, zoomBoost: 1, dipBlack: 0 };
+  }
+  const firstStart = segs[0]?.[0] ?? trim.start_ms;
+  const lastEnd = segs[segs.length - 1]?.[1] ?? trim.end_ms;
+  const totalSpan = Math.max(0, lastEnd - firstStart);
+  const outerFade =
+    transition === "fade" || transition === "dissolve"
+      ? Math.min(360, totalSpan * 0.18)
+      : transition === "zoom-punch"
+        ? Math.min(160, totalSpan * 0.12)
+        : 0;
+  let sceneAlpha =
+    outerFade > 10
+      ? Math.max(0, Math.min(1, Math.min(tMs - firstStart, lastEnd - tMs) / outerFade))
+      : 1;
+  let zoomBoost = 1;
+  let dipBlack = 0;
+
+  if (segs.length > 1) {
+    const halfWindow =
+      transition === "fade"
+        ? 160
+        : transition === "dissolve"
+          ? 200
+          : transition === "zoom-punch"
+            ? 180
+            : 0;
+    if (halfWindow > 0) {
+      let bestStrength = 0;
+      for (let i = 0; i + 1 < segs.length; i++) {
+        const left = segs[i];
+        const right = segs[i + 1];
+        if (!left || !right) continue;
+        const wLeft = Math.min(halfWindow, Math.max(0, left[1] - left[0]) * 0.35);
+        const wRight = Math.min(halfWindow, Math.max(0, right[1] - right[0]) * 0.35);
+        if (tMs >= left[0] && tMs <= left[1] && wLeft > 1) {
+          const dist = Math.max(0, left[1] - tMs);
+          if (dist < wLeft) bestStrength = Math.max(bestStrength, smoothstep01(1 - dist / wLeft));
+        }
+        if (tMs >= right[0] && tMs <= right[1] && wRight > 1) {
+          const dist = Math.max(0, tMs - right[0]);
+          if (dist < wRight) bestStrength = Math.max(bestStrength, smoothstep01(1 - dist / wRight));
+        }
+      }
+      if (bestStrength > 0) {
+        if (transition === "fade") dipBlack = bestStrength * 0.96;
+        else if (transition === "dissolve") sceneAlpha *= 1 - bestStrength * 0.78;
+        else if (transition === "zoom-punch") zoomBoost = 1 + bestStrength * 0.14;
+      }
+    }
+  }
+  return { sceneAlpha, zoomBoost, dipBlack };
+}
+
 export function transitionOpacityAt(
   tMs: number,
   startMs: number,

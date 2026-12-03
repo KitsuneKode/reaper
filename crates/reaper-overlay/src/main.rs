@@ -380,9 +380,7 @@ fn move_pill_to_monitor(
     win.set_monitor(Some(target));
     if let Some(p) = pos.get() {
         let g = target.geometry();
-        let w = win.width().max(320);
-        let h = win.height().max(glass::PILL_HEIGHT as i32);
-        let clamped = clamp_pos(p, (g.width(), g.height()), (w, h));
+        let clamped = clamp_pos(p, (g.width(), g.height()), pill_extent(win));
         pos.set(Some(clamped));
         place_pill(win, Some(clamped));
     } else {
@@ -614,6 +612,54 @@ fn apply_parking(
     Some(saved)
 }
 
+fn pill_extent(win: &ApplicationWindow) -> (i32, i32) {
+    let w = win.width();
+    let h = win.height();
+    (
+        if w > 0 { w } else { 320 },
+        if h > 0 { h } else { glass::PILL_HEIGHT as i32 },
+    )
+}
+
+fn drop_pill_at_cursor(
+    win: &ApplicationWindow,
+    pos: &Rc<Cell<Option<PillPos>>>,
+    cursor: hypr::CursorPos,
+    grab_offset: (f64, f64),
+) {
+    let Some(drop_mon) = hypr_monitor_at_point(cursor.x, cursor.y) else {
+        return;
+    };
+    let cur_conn = pill_monitor(win).and_then(|m| m.connector());
+    if cur_conn.as_deref() == Some(drop_mon.name.as_str()) {
+        return;
+    }
+    let Some(gdk_mon) = monitor_named(&drop_mon.name) else {
+        return;
+    };
+    let (mx, my, mw, mh) = drop_mon.logical_rect();
+    pos.set(Some(drop_position(
+        cursor,
+        (mx, my, mw, mh),
+        grab_offset,
+        pill_extent(win),
+    )));
+    move_pill_to_monitor(win, pos, &gdk_mon);
+}
+
+fn drop_position(
+    cursor: hypr::CursorPos,
+    (mx, my, mw, mh): (i32, i32, i32, i32),
+    (gx, gy): (f64, f64),
+    (pw, ph): (i32, i32),
+) -> PillPos {
+    let raw = PillPos {
+        left: (cursor.x - f64::from(mx) - gx).round() as i32,
+        bottom: (f64::from(my + mh) - cursor.y - (f64::from(ph) - gy)).round() as i32,
+    };
+    clamp_pos(raw, (mw, mh), (pw, ph))
+}
+
 /// Puts the pill back where it was before the recording and shows it again if the recording
 /// hid it. Stopping from the pill hides it afterwards on purpose: Studio opens on stop.
 fn unpark(win: &ApplicationWindow, pos: &Rc<Cell<Option<PillPos>>>, saved: Parked) {
@@ -625,6 +671,15 @@ fn unpark(win: &ApplicationWindow, pos: &Rc<Cell<Option<PillPos>>>, saved: Parke
     if saved.hidden {
         win.set_visible(true);
     }
+}
+
+fn unpark_hidden(win: &ApplicationWindow, pos: &Rc<Cell<Option<PillPos>>>, saved: Parked) {
+    win.set_visible(false);
+    pos.set(saved.pos);
+    if let Some(m) = saved.monitor {
+        move_pill_to_monitor(win, pos, &m);
+    }
+    place_pill(win, pos.get());
 }
 
 fn overlay_socket_path() -> PathBuf {
@@ -1081,6 +1136,7 @@ impl ShotRequest {
             "ocr-shot" => Some(Self::Freeze(freeze_shot::Mode::Ocr)),
             "annotate-shot" => Some(Self::Freeze(freeze_shot::Mode::Annotate)),
             "quick-shot" => Some(Self::Freeze(freeze_shot::Mode::Quick)),
+            "scroll-shot" => Some(Self::Freeze(freeze_shot::Mode::Scroll)),
             "all-shot" => Some(Self::All),
             "window-shot" => Some(Self::Direct("window")),
             "monitor-shot" => Some(Self::Direct("screen")),
@@ -1094,6 +1150,7 @@ impl ShotRequest {
             Self::Freeze(freeze_shot::Mode::Ocr) => "ocr-shot",
             Self::Freeze(freeze_shot::Mode::Annotate) => "annotate-shot",
             Self::Freeze(freeze_shot::Mode::Quick) => "quick-shot",
+            Self::Freeze(freeze_shot::Mode::Scroll) => "scroll-shot",
             Self::All => "all-shot",
             Self::Direct("window") => "window-shot",
             Self::Direct(_) => "monitor-shot",
@@ -1231,6 +1288,7 @@ fn flag_command(arg: &str) -> Option<&'static str> {
         "--freeze-shot" => Some("freeze-shot"),
         "--ocr-shot" => Some("ocr-shot"),
         "--annotate-shot" => Some("annotate-shot"),
+        "--scroll-shot" => Some("scroll-shot"),
         "--window-shot" => Some("window-shot"),
         "--monitor-shot" => Some("monitor-shot"),
         "--shot-quick" => Some("quick-shot"),
@@ -1698,12 +1756,18 @@ fn rebuild_camera_popover(
 fn rebuild_shot_popover(box_w: &GtkBox, pop: &Popover, start: &Rc<dyn Fn(ShotRequest)>) {
     clear_box(box_w);
     box_w.append(&make_pop_heading("Screenshot"));
-    let items: [(Icon, &str, &str, ShotRequest); 5] = [
+    let items: [(Icon, &str, &str, ShotRequest); 6] = [
         (
             Icon::SourceArea,
             "Freeze & select",
             "Click a window or drag an area",
             ShotRequest::Freeze(freeze_shot::Mode::Screenshot),
+        ),
+        (
+            Icon::SourceArea,
+            "Scroll capture",
+            "Select a region, scroll & stitch",
+            ShotRequest::Freeze(freeze_shot::Mode::Scroll),
         ),
         (
             Icon::Text,
@@ -1882,16 +1946,70 @@ fn rebuild_pins_popover(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_ear_popover(
     box_w: &GtkBox,
     pop: &Popover,
     prefs: &Rc<RefCell<Prefs>>,
     window: &ApplicationWindow,
+    pos: &Rc<Cell<Option<PillPos>>>,
+    pos_path: &Path,
+    recording: bool,
     recenter: &Rc<dyn Fn()>,
     on_refresh: &Rc<dyn Fn()>,
 ) {
     clear_box(box_w);
     box_w.append(&make_pop_heading("Pill"));
+    let cur_conn = pill_monitor(window).and_then(|m| m.connector());
+    for mon in gdk_monitors() {
+        let Some(conn) = mon.connector() else {
+            continue;
+        };
+        if cur_conn.as_deref() == Some(conn.as_str()) {
+            continue;
+        }
+        let label = format!("Move to {conn}");
+        let win_m = window.clone();
+        let pos_m = Rc::clone(pos);
+        let path_m = pos_path.to_path_buf();
+        let prefs_m = Rc::clone(prefs);
+        let mon_m = mon.clone();
+        let conn_str = conn.to_string();
+        pick(
+            box_w,
+            pop,
+            on_refresh,
+            make_pop_item(Some(Icon::SourceMonitor), &label, None, false),
+            move || {
+                pos_m.set(None);
+                move_pill_to_monitor(&win_m, &pos_m, &mon_m);
+                save_pill_pos(&path_m, None);
+                if !recording {
+                    let mut p = prefs_m.borrow_mut();
+                    p.pill_display = Some(conn_str.clone());
+                    p.save();
+                }
+            },
+        );
+    }
+    let hide_on_rec = prefs.borrow().hide_during_recording;
+    let p_rec = Rc::clone(prefs);
+    pick(
+        box_w,
+        pop,
+        on_refresh,
+        make_pop_item(
+            None,
+            "Hide while recording",
+            Some("Instead of moving to another screen"),
+            hide_on_rec,
+        ),
+        move || {
+            let mut p = p_rec.borrow_mut();
+            p.hide_during_recording = !p.hide_during_recording;
+            p.save();
+        },
+    );
     let compact = prefs.borrow().compact;
     let p = Rc::clone(prefs);
     pick(
@@ -2288,10 +2406,9 @@ fn build_ui(
     ear.set_child(Some(&ear_box));
     let dismiss = Button::new();
     dismiss.add_css_class("pill-ear-close");
-    dismiss.set_halign(Align::Start);
+    dismiss.set_halign(Align::Center);
     dismiss.set_valign(Align::Start);
-    dismiss.set_margin_top(3);
-    dismiss.set_margin_start(2);
+    dismiss.set_margin_top(4);
     dismiss.update_property(&[A11y::Label("Hide pill")]);
     dismiss.set_tooltip_text(Some("Hide · reaper pill brings it back"));
     {
@@ -2328,13 +2445,8 @@ fn build_ui(
         });
     }
     ear.add_overlay(&dismiss);
-    ear.set_cursor_from_name(Some("grab"));
-    ear.update_property(&[A11y::Label("Move pill")]);
-    attach_custom_tooltip(
-        &ear,
-        "Move",
-        "Drag anywhere · fling down to hide · double-click to re-centre",
-    );
+    ear_box.set_cursor_from_name(Some("grab"));
+    ear_box.update_property(&[A11y::Label("Move pill")]);
     capsule.append(&ear);
 
     let body = Stack::new();
@@ -2427,8 +2539,99 @@ fn build_ui(
     live_dot.set_valign(Align::Center);
     let timer_lbl = Label::new(Some("00:00"));
     timer_lbl.add_css_class("pill-timer");
+    let mic_level = Rc::new(Cell::new(0.0_f64));
+    let vu_meter = DrawingArea::new();
+    vu_meter.set_content_width(22);
+    vu_meter.set_content_height(16);
+    vu_meter.set_valign(Align::Center);
+    vu_meter.set_visible(false);
+    {
+        let mic_level = Rc::clone(&mic_level);
+        vu_meter.set_draw_func(move |_, cr, w, h| {
+            let lvl = mic_level.get().clamp(0.0, 1.0);
+            let weights = [0.62_f64, 1.0, 0.84, 0.54];
+            let bar_w = 3.0_f64;
+            let gap = 2.5_f64;
+            let total_w = weights.len() as f64 * bar_w + (weights.len() - 1) as f64 * gap;
+            let x0 = (f64::from(w) - total_w) * 0.5;
+            let max_h = f64::from(h) - 2.0;
+            for (i, weight) in weights.iter().enumerate() {
+                let bh = (3.0 + lvl * weight * (max_h - 3.0)).clamp(3.0, max_h);
+                let bx = x0 + i as f64 * (bar_w + gap);
+                let by = (f64::from(h) - bh) * 0.5;
+                if lvl > 0.08 {
+                    cr.set_source_rgba(0.20, 0.83, 0.60, 0.92);
+                } else {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.34);
+                }
+                let r = bar_w * 0.5;
+                cr.new_sub_path();
+                cr.arc(bx + r, by + r, r, std::f64::consts::PI, 0.0);
+                cr.arc(bx + r, by + bh - r, r, 0.0, std::f64::consts::PI);
+                cr.close_path();
+                let _ = cr.fill();
+            }
+        });
+    }
     live.append(&live_dot);
     live.append(&timer_lbl);
+    live.append(&vu_meter);
+    let start_vu: Rc<dyn Fn()> = {
+        let st_c = Rc::clone(&state);
+        let cli_c = Rc::clone(&client);
+        let mic_level_c = Rc::clone(&mic_level);
+        let vu_c = vu_meter.clone();
+        let running = Rc::new(Cell::new(false));
+        let inflight = Rc::new(Cell::new(false));
+        Rc::new(move || {
+            if running.replace(true) {
+                return;
+            }
+            let st_c = Rc::clone(&st_c);
+            let cli_c = Rc::clone(&cli_c);
+            let mic_level_c = Rc::clone(&mic_level_c);
+            let vu_c = vu_c.clone();
+            let running = Rc::clone(&running);
+            let inflight = Rc::clone(&inflight);
+            glib::timeout_add_local(Duration::from_millis(140), move || {
+                let active = {
+                    let s = st_c.borrow();
+                    s.recording && s.mic_enabled && !s.paused && s.stop != StopState::Pending
+                };
+                if !active {
+                    running.set(false);
+                    mic_level_c.set(0.0);
+                    vu_c.queue_draw();
+                    return glib::ControlFlow::Break;
+                }
+                if !inflight.replace(true) {
+                    let bridge = cli_c.borrow().clone();
+                    let mic_level = Rc::clone(&mic_level_c);
+                    let vu = vu_c.clone();
+                    let inflight = Rc::clone(&inflight);
+                    glib::spawn_future_local(async move {
+                        let level = gio::spawn_blocking(move || bridge.audio_level(true))
+                            .await
+                            .ok()
+                            .flatten();
+                        inflight.set(false);
+                        let next = level.map_or(0.0, |lvl| {
+                            if lvl.mic_muted {
+                                0.0
+                            } else {
+                                f64::from(lvl.mic_level.max(lvl.mic_peak * 0.72)).clamp(0.0, 1.0)
+                            }
+                        });
+                        if (next - mic_level.get()).abs() > 0.001 {
+                            mic_level.set(next);
+                            vu.queue_draw();
+                        }
+                    });
+                }
+                glib::ControlFlow::Continue
+            });
+        })
+    };
     rec_box.append(&live);
     rec_box.append(&divider());
     let (pause_btn, pause_view) = pill_button(Icon::Pause, "Pause / Resume", "Pause the recording");
@@ -2485,11 +2688,13 @@ fn build_ui(
         let cam_btn = cam_btn.clone();
         let live_dot = live_dot.clone();
         let timer_lbl = timer_lbl.clone();
+        let vu_meter = vu_meter.clone();
         let pause_btn = pause_btn.clone();
         let stop_btn = stop_btn.clone();
         let stop_lbl = stop_lbl.clone();
         let prefs = Rc::clone(&prefs);
         let dismiss = dismiss.clone();
+        let start_vu = Rc::clone(&start_vu);
         Rc::new(move || {
             let st = state.borrow().clone();
             dismiss.set_visible(!st.recording);
@@ -2502,6 +2707,11 @@ fn build_ui(
             });
             if st.recording {
                 timer_lbl.set_text(&format_timer(st.elapsed_ms));
+                let live_mic = st.mic_enabled && !st.paused;
+                vu_meter.set_visible(live_mic);
+                if live_mic && st.stop != StopState::Pending {
+                    start_vu();
+                }
                 stop_btn.set_sensitive(st.stop != StopState::Pending);
                 pause_btn.set_sensitive(st.stop != StopState::Pending);
                 stop_lbl.set_text(match st.stop {
@@ -2670,8 +2880,10 @@ fn build_ui(
         let last_step: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         let flush_queued = Rc::new(Cell::new(false));
         let dragging = Rc::new(Cell::new(false));
+        let drag_moved = Rc::new(Cell::new(false));
         let drag_generation = Rc::new(Cell::new(0u32));
         let anchor: Rc<Cell<Option<(PillPos, hypr::CursorPos)>>> = Rc::new(Cell::new(None));
+        let last_cursor: Rc<Cell<Option<hypr::CursorPos>>> = Rc::new(Cell::new(None));
         let origin: Rc<Cell<Option<PillPos>>> = Rc::new(Cell::new(None));
         let grab_offset: Rc<Cell<(f64, f64)>> = Rc::new(Cell::new((0.0, 0.0)));
         let samples: Rc<RefCell<Vec<(Instant, f64)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2681,6 +2893,8 @@ fn build_ui(
             let latest = Rc::clone(&latest);
             let last_step = Rc::clone(&last_step);
             let anchor = Rc::clone(&anchor);
+            let last_cursor = Rc::clone(&last_cursor);
+            let drag_moved = Rc::clone(&drag_moved);
             let samples = Rc::clone(&samples);
             Rc::new(move || {
                 let offset = latest.take();
@@ -2689,6 +2903,13 @@ fn build_ui(
                 };
                 let next = match (anchor.get(), hypr::cursor_pos()) {
                     (Some((start, from)), Some(now)) => {
+                        if !drag_moved.get() {
+                            if (now.x - from.x).hypot(now.y - from.y) < 4.0 {
+                                return;
+                            }
+                            drag_moved.set(true);
+                        }
+                        last_cursor.set(Some(now));
                         let mut s = samples.borrow_mut();
                         s.push((Instant::now(), now.y));
                         let excess = s.len().saturating_sub(12);
@@ -2696,7 +2917,13 @@ fn build_ui(
                         drag_from_cursor(start, from, now)
                     }
                     _ => match offset {
-                        Some(d) => drag_target(p, d),
+                        Some(d) => {
+                            if !drag_moved.get() && d.0.hypot(d.1) < 4.0 {
+                                return;
+                            }
+                            drag_moved.set(true);
+                            drag_target(p, d)
+                        }
                         None => return,
                     },
                 };
@@ -2710,7 +2937,7 @@ fn build_ui(
             })
         };
         let restore_ear: Rc<dyn Fn()> = {
-            let ear = ear.downgrade();
+            let ear = ear_box.downgrade();
             let win = window.clone();
             let hit = glass_overlay.clone();
             let st = Rc::clone(&state);
@@ -2718,7 +2945,6 @@ fn build_ui(
             Rc::new(move || {
                 if let Some(ear) = ear.upgrade() {
                     ear.set_cursor_from_name(Some("grab"));
-                    ear.set_has_tooltip(true);
                 }
                 let pop_open = st.borrow().popover_open;
                 update_input_region(&win, &hit, pop_open, &last_region);
@@ -2728,11 +2954,13 @@ fn build_ui(
             let win = window.clone();
             let hit = glass_overlay.clone();
             let pos = Rc::clone(&pos);
-            let ear = ear.downgrade();
+            let ear = ear_box.downgrade();
             let latest = Rc::clone(&latest);
             let last_step = Rc::clone(&last_step);
             let dragging = Rc::clone(&dragging);
+            let drag_moved = Rc::clone(&drag_moved);
             let anchor = Rc::clone(&anchor);
+            let last_cursor = Rc::clone(&last_cursor);
             let origin = Rc::clone(&origin);
             let grab_offset = Rc::clone(&grab_offset);
             let samples = Rc::clone(&samples);
@@ -2740,25 +2968,35 @@ fn build_ui(
             let generation = Rc::clone(&drag_generation);
             let last_region = Rc::clone(&last_input_region);
             drag.connect_drag_begin(move |gesture, start_x, start_y| {
-                gesture.set_state(EventSequenceState::Claimed);
                 latest.set(None);
                 last_step.set(None);
+                drag_moved.set(false);
                 samples.borrow_mut().clear();
-                grab_offset.set((start_x, start_y));
-                if pos.get().is_none() {
+                let in_window = gesture.widget().and_then(|w| {
+                    w.compute_point(
+                        &win,
+                        &gtk4::graphene::Point::new(start_x as f32, start_y as f32),
+                    )
+                });
+                grab_offset.set(
+                    in_window.map_or((start_x, start_y), |p| (f64::from(p.x()), f64::from(p.y()))),
+                );
+                let cur_pos = pos.get().unwrap_or_else(|| {
                     let mw = monitor_size(&win).map_or(win.width(), |m| m.0);
-                    let start = PillPos {
+                    PillPos {
                         left: (mw - win.width()) / 2,
                         bottom: win.margin(Edge::Bottom),
-                    };
-                    pos.set(Some(start));
-                    place_pill(&win, Some(start));
+                    }
+                });
+                if pos.get().is_none() {
+                    pos.set(Some(cur_pos));
                 }
-                origin.set(pos.get());
-                anchor.set(pos.get().zip(hypr::cursor_pos()));
+                origin.set(Some(cur_pos));
+                let cur_cursor = hypr::cursor_pos();
+                last_cursor.set(cur_cursor);
+                anchor.set(cur_cursor.map(|c| (cur_pos, c)));
                 update_input_region(&win, &hit, true, &last_region);
                 if let Some(ear) = ear.upgrade() {
-                    ear.set_has_tooltip(false);
                     ear.set_cursor_from_name(Some("grabbing"));
                 }
                 dragging.set(true);
@@ -2782,7 +3020,12 @@ fn build_ui(
             let latest = Rc::clone(&latest);
             let step = Rc::clone(&step);
             let anchor = Rc::clone(&anchor);
-            drag.connect_drag_update(move |_, dx, dy| {
+            let drag_moved = Rc::clone(&drag_moved);
+            drag.connect_drag_update(move |gesture, dx, dy| {
+                if dx.hypot(dy) >= 4.0 {
+                    drag_moved.set(true);
+                    gesture.set_state(EventSequenceState::Claimed);
+                }
                 latest.set(Some((dx, dy)));
                 if drag_cadence(anchor.get().is_some()) == DragCadence::Ticker {
                     return;
@@ -2805,7 +3048,11 @@ fn build_ui(
         let remember_monitor: Rc<dyn Fn()> = {
             let win = window.clone();
             let prefs = Rc::clone(&prefs);
+            let st = Rc::clone(&state);
             Rc::new(move || {
+                if st.borrow().recording {
+                    return;
+                }
                 let connector = pill_monitor(&win).and_then(|m| m.connector().map(String::from));
                 let mut p = prefs.borrow_mut();
                 if connector.is_some() && p.pill_display != connector {
@@ -2820,47 +3067,38 @@ fn build_ui(
             let step = Rc::clone(&step);
             let restore = Rc::clone(&restore_ear);
             let dragging = Rc::clone(&dragging);
+            let drag_moved = Rc::clone(&drag_moved);
             let anchor = Rc::clone(&anchor);
+            let last_cursor = Rc::clone(&last_cursor);
             let grab_offset = Rc::clone(&grab_offset);
             let win = window.clone();
             let remember = Rc::clone(&remember_monitor);
             let st = Rc::clone(&state);
             drag.connect_drag_end(move |_, _, _| {
                 dragging.set(false);
-                step();
-                if let Some(now) = hypr::cursor_pos() {
-                    if let Some(drop_mon) = hypr_monitor_at_point(now.x, now.y) {
-                        let cur_conn = pill_monitor(&win).and_then(|m| m.connector());
-                        if cur_conn.as_deref() != Some(drop_mon.name.as_str()) {
-                            if let Some(gdk_mon) = monitor_named(&drop_mon.name) {
-                                let (mx, my, mw, mh) = drop_mon.logical_rect();
-                                let (gx, gy) = grab_offset.get();
-                                let (pw, ph) = (win.width().max(320), win.height().max(44));
-                                let raw = PillPos {
-                                    left: (now.x - f64::from(mx) - gx).round() as i32,
-                                    bottom: (f64::from(my + mh) - now.y - (f64::from(ph) - gy))
-                                        .round() as i32,
-                                };
-                                let clamped = clamp_pos(raw, (mw, mh), (pw, ph));
-                                pos.set(Some(clamped));
-                                move_pill_to_monitor(&win, &pos, &gdk_mon);
-                            }
-                        }
+                if drag_moved.get() {
+                    step();
+                    if let Some(now) = hypr::cursor_pos().or_else(|| last_cursor.get()) {
+                        drop_pill_at_cursor(&win, &pos, now, grab_offset.get());
                     }
                 }
                 restore();
                 anchor.set(None);
-                let flung = pos.get().is_some_and(|p| {
-                    fling_dismisses(&samples.borrow(), p.bottom, st.borrow().recording)
-                });
+                last_cursor.set(None);
+                let flung = drag_moved.get()
+                    && pos.get().is_some_and(|p| {
+                        fling_dismisses(&samples.borrow(), p.bottom, st.borrow().recording)
+                    });
                 if flung {
                     let back = origin.take().or(pos.get());
                     pos.set(back);
                     place_pill(&win, back);
                     win.set_visible(false);
                 }
-                save_pill_pos(&path, pos.get());
-                remember();
+                if drag_moved.get() {
+                    save_pill_pos(&path, pos.get());
+                    remember();
+                }
             });
         }
         {
@@ -2868,15 +3106,32 @@ fn build_ui(
             let path = pos_path.clone();
             let restore = Rc::clone(&restore_ear);
             let dragging = Rc::clone(&dragging);
+            let drag_moved = Rc::clone(&drag_moved);
+            let last_cursor = Rc::clone(&last_cursor);
+            let grab_offset = Rc::clone(&grab_offset);
+            let step = Rc::clone(&step);
+            let win = window.clone();
+            let remember = Rc::clone(&remember_monitor);
             drag.connect_cancel(move |_, _| {
+                let was_moved = drag_moved.get();
                 dragging.set(false);
+                if was_moved {
+                    step();
+                    if let Some(now) = hypr::cursor_pos().or_else(|| last_cursor.get()) {
+                        drop_pill_at_cursor(&win, &pos, now, grab_offset.get());
+                    }
+                }
                 latest.take();
                 anchor.set(None);
+                last_cursor.set(None);
                 restore();
-                save_pill_pos(&path, pos.get());
+                if was_moved {
+                    save_pill_pos(&path, pos.get());
+                    remember();
+                }
             });
         }
-        ear.add_controller(drag);
+        ear_box.add_controller(drag);
 
         let reset = GestureClick::new();
         let recenter = Rc::clone(&recenter);
@@ -2885,7 +3140,7 @@ fn build_ui(
                 recenter();
             }
         });
-        ear.add_controller(reset);
+        ear_box.add_controller(reset);
 
         let tuck = GestureClick::new();
         tuck.set_button(gdk::BUTTON_MIDDLE);
@@ -2896,7 +3151,7 @@ fn build_ui(
             let on = !prefs.borrow().compact;
             set(on);
         });
-        ear.add_controller(tuck);
+        ear_box.add_controller(tuck);
     }
     for (btn, on) in [(&fold_btn, true), (&expand_btn, false)] {
         let set = Rc::clone(&set_compact);
@@ -2935,19 +3190,32 @@ fn build_ui(
     };
 
     {
-        let (pop, content) = popover_for(&ear);
+        let (pop, content) = popover_for(&ear_box);
         let prefs = Rc::clone(&prefs);
         let win = window.clone();
+        let pos_c = Rc::clone(&pos);
+        let path_c = pos_path.clone();
+        let st_c = Rc::clone(&state);
         let recenter = Rc::clone(&recenter);
         let refresh = Rc::clone(&refresh_ui);
         let pop_c = pop.clone();
         track_popover(
             &pop,
             Rc::new(move || {
-                rebuild_ear_popover(&content, &pop_c, &prefs, &win, &recenter, &refresh);
+                rebuild_ear_popover(
+                    &content,
+                    &pop_c,
+                    &prefs,
+                    &win,
+                    &pos_c,
+                    &path_c,
+                    st_c.borrow().recording,
+                    &recenter,
+                    &refresh,
+                );
             }),
         );
-        on_secondary_click(&ear, move || pop.popup());
+        on_secondary_click(&ear_box, move || pop.popup());
     }
 
     for (index, source) in PillSource::ALL.into_iter().enumerate() {
@@ -3193,6 +3461,7 @@ fn build_ui(
         let pos_c = Rc::clone(&pos);
         let parked_c = Rc::clone(&parked);
         let pins_c = Rc::clone(&record_pins);
+        let prefs_c = Rc::clone(&prefs);
         let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         let start_record: Rc<dyn Fn()> = Rc::new(move || {
             st_c.borrow_mut().last_visible_at = Instant::now();
@@ -3219,7 +3488,11 @@ fn build_ui(
                 follow_monitor: snap.follow_monitor && snap.source == PillSource::Screen,
                 overlay_managed: true,
             };
-            let plan = plan_parking(&win_c, pos_c.get(), area);
+            let plan = if prefs_c.borrow().hide_during_recording {
+                park::Park::Hide
+            } else {
+                plan_parking(&win_c, pos_c.get(), area)
+            };
             let hide = plan == park::Park::Hide;
             let mut saved = apply_parking(&win_c, &pos_c, &plan);
             if let Some(s) = saved.as_mut() {
@@ -3358,11 +3631,12 @@ fn build_ui(
                             s.elapsed_ms = 0;
                         }
                         if let Some(saved) = parked_done.borrow_mut().take() {
-                            unpark(&win_done, &pos_done, saved);
+                            unpark_hidden(&win_done, &pos_done, saved);
+                        } else {
+                            win_done.set_visible(false);
                         }
                         restore_pins(pins_done.take());
                         ref_done();
-                        win_done.set_visible(false);
                         sfx::play(Sound::RecordStop);
                         notify_captures_changed();
                         open_studio_project(project.as_deref());
@@ -3379,6 +3653,9 @@ fn build_ui(
                             s.recording
                         };
                         if !still_recording {
+                            if let Some(saved) = parked_done.borrow_mut().take() {
+                                unpark(&win_done, &pos_done, saved);
+                            }
                             restore_pins(pins_done.take());
                         }
                         win_done.set_visible(true);
@@ -3849,6 +4126,72 @@ mod tests {
         assert_eq!(idle_exit_arg(&args(&["x", "--idle-exit", "30"])), 30);
         assert_eq!(idle_exit_arg(&args(&["x", "--idle-exit-secs", "45"])), 45);
         assert_eq!(idle_exit_arg(&args(&["x", "--idle-exit-secs=0"])), 0);
+    }
+
+    #[test]
+    fn cross_monitor_drop_keeps_the_grab_point_under_the_cursor_and_on_screen() {
+        let edp = (1920, 0, 1280, 800);
+        let at = |x: f64, y: f64| hypr::CursorPos { x, y };
+        assert_eq!(
+            drop_position(at(2000.0, 700.0), edp, (10.0, 22.0), (300, 44)),
+            PillPos {
+                left: 70,
+                bottom: 78
+            }
+        );
+        assert_eq!(
+            drop_position(at(3195.0, 2.0), edp, (10.0, 22.0), (300, 44)),
+            PillPos {
+                left: 980,
+                bottom: 756
+            }
+        );
+        assert_eq!(
+            drop_position(at(3195.0, 799.0), edp, (10.0, 22.0), (150, 44)),
+            PillPos {
+                left: 1130,
+                bottom: 0
+            },
+            "a compact pill reaches the right edge instead of a 320px phantom width"
+        );
+        assert_eq!(
+            drop_position(
+                at(-2560.0, -300.0),
+                (-2560, -1440, 2560, 1440),
+                (11.0, 30.0),
+                (420, 44)
+            ),
+            PillPos {
+                left: 0,
+                bottom: 286
+            }
+        );
+    }
+
+    #[test]
+    fn dismiss_button_sits_inside_the_pill_input_region() {
+        for (w, h) in [(420.0, 44.0), (150.0, 44.0), (96.0, 44.0)] {
+            let bands = pill_input_bands(w, h);
+            let inside = |x: f64, y: f64| {
+                bands.iter().any(|&(bx, by, bw, bh)| {
+                    x >= f64::from(bx)
+                        && x < f64::from(bx + bw)
+                        && y >= f64::from(by)
+                        && y < f64::from(by + bh)
+                })
+            };
+            let (cx, cy, r) = (EAR_WIDTH / 2.0, 4.0 + 9.0, 9.0);
+            for step in 0..36 {
+                let a = f64::from(step) * std::f64::consts::TAU / 36.0;
+                for k in [0.0, 0.5, 0.95] {
+                    let (x, y) = (cx + a.cos() * r * k, cy + a.sin() * r * k);
+                    assert!(
+                        inside(x, y),
+                        "dismiss point ({x:.1},{y:.1}) clicks through at {w}x{h}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

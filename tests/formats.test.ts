@@ -216,6 +216,13 @@ describe("safe areas", () => {
     expect(placeInSafe(1000, 1800, 300, 80, null, 0, 1)).toEqual({ x: 1000, y: 1800 });
   });
 
+  test("top captions are pushed below the platform's top bar", () => {
+    const safe = safeRect(1080, 1920, "reels");
+    const p = placeInSafe(390, 64, 300, 80, safe, 0, 2);
+    expect(p.y).toBe(safe.y + 24);
+    expect(inside({ ...p, w: 300, h: 80 }, safe)).toBe(true);
+  });
+
   test("the webcam bubble default stays inside the safe rect on every vertical", () => {
     for (const f of verticals) {
       const safe = safeRect(f.width, f.height, f.id);

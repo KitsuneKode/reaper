@@ -1,5 +1,5 @@
 import { timedSegments } from "../../lib/spring";
-import type { VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
+import type { CaptionCue, VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
 
 export const MIN_TRIM_MS = 400;
@@ -156,4 +156,21 @@ export function initialPlayheadFrom(
 
 export function shouldForgetPlayhead(ms: number, durationMs: number): boolean {
   return ms > durationMs * 0.96 || ms < 500;
+}
+
+export function retimeCue(cue: CaptionCue, startMs: number, endMs: number): CaptionCue {
+  const span = Math.max(1, cue.end_ms - cue.start_ms);
+  const dur = Math.max(1, endMs - startMs);
+  const map = (t: number) =>
+    Math.max(startMs, Math.min(endMs, Math.round(startMs + ((t - cue.start_ms) / span) * dur)));
+  return {
+    ...cue,
+    start_ms: startMs,
+    end_ms: endMs,
+    words: (cue.words ?? []).map((w) => ({
+      word: w.word,
+      start_ms: map(w.start_ms),
+      end_ms: map(w.end_ms),
+    })),
+  };
 }
