@@ -468,6 +468,43 @@ function snapshot(v: HTMLVideoElement): VideoFrame | null {
   }
 }
 
+let edgeSurface: Surface | null = null;
+
+/**
+ * The camera's blurred perimeter, as the export draws it: a light blur faded in from
+ * 55 % to 105 % of an ellipse 15 % taller than wide, at `amount` strength.
+ */
+function blurredEdge(
+  src: CanvasImageSource,
+  [sx, sy, sw, sh]: Region,
+  w: number,
+  h: number,
+  amount: number,
+): Surface | null {
+  const pw = Math.max(1, Math.ceil(w));
+  const ph = Math.max(1, Math.ceil(h));
+  if (!edgeSurface || edgeSurface.width !== pw || edgeSurface.height !== ph)
+    edgeSurface = createSurface(pw, ph);
+  const g = edgeSurface?.getContext("2d") as CanvasRenderingContext2D | null;
+  if (!edgeSurface || !g) return null;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalCompositeOperation = "source-over";
+  g.clearRect(0, 0, pw, ph);
+  g.filter = `blur(${amount * 0.018 * Math.max(pw, ph)}px)`;
+  g.drawImage(src, sx, sy, sw, sh, 0, 0, pw, ph);
+  g.filter = "none";
+  g.globalCompositeOperation = "destination-in";
+  g.translate(pw / 2, ph / 2);
+  g.scale(pw / 2, ph / 2 / 0.85);
+  const mask = g.createRadialGradient(0, 0, 0.55, 0, 0, 1.05);
+  mask.addColorStop(0, "rgba(0,0,0,0)");
+  mask.addColorStop(1, `rgba(0,0,0,${amount})`);
+  g.fillStyle = mask;
+  g.fillRect(-2, -2, 4, 4);
+  g.globalCompositeOperation = "source-over";
+  return edgeSurface;
+}
+
 /** The camera frame to draw: a live camera first, then the packed preview, then the camera file. */
 function cameraSource(
   webcam: HTMLVideoElement | null | undefined,
@@ -520,14 +557,23 @@ const staticLayers = new WeakMap<HTMLCanvasElement, StaticLayer>();
 
 export function staticLayerKey(
   project: Pick<VideoProject, "width" | "height" | "frame" | "backdrop"> &
-    Partial<Pick<VideoProject, "webcam">>,
+    Partial<Pick<VideoProject, "webcam" | "format">>,
   pixelW: number,
   pixelH: number,
 ): string {
   const { backdrop: b, frame: f } = project;
+  const g = outputGeometry(project);
   return [
     pixelW,
     pixelH,
+    project.format ?? "",
+    g.outW,
+    g.outH,
+    g.frameX,
+    g.frameY,
+    g.frameW,
+    g.frameH,
+    g.barH,
     project.width,
     project.height,
     b.kind,
@@ -862,8 +908,9 @@ function paintComposite(
       ctx.save();
       ctx.globalAlpha = alpha * wl.opacity;
       ctx.shadowColor = "rgba(0,0,0,0.4)";
-      ctx.shadowBlur = 24 * k;
-      ctx.shadowOffsetY = 8 * k;
+      const wcUnit = Math.min(outW, outH) / 1080;
+      ctx.shadowBlur = 24 * k * wcUnit;
+      ctx.shadowOffsetY = 8 * k * wcUnit;
       ctx.beginPath();
       ctx.roundRect(wl.x, wl.y, wl.w, wl.h, corner);
       ctx.fillStyle = "#151517";
@@ -894,12 +941,17 @@ function paintComposite(
         else sh = rw / boxAspect;
         const sx = rx + (rw - sw) / 2;
         const sy = ry + (rh - sh) / 2;
+        let [dx, dy] = [wl.x, wl.y];
         if (wc.mirror) {
           ctx.translate(wl.x + wl.w, wl.y);
           ctx.scale(-1, 1);
-          ctx.drawImage(camSrc.el, sx, sy, sw, sh, 0, 0, wl.w, wl.h);
-        } else {
-          ctx.drawImage(camSrc.el, sx, sy, sw, sh, wl.x, wl.y, wl.w, wl.h);
+          [dx, dy] = [0, 0];
+        }
+        ctx.drawImage(camSrc.el, sx, sy, sw, sh, dx, dy, wl.w, wl.h);
+        const blur = Math.max(0, Math.min(1, wc.bg_blur ?? 0));
+        if (blur > 0.01) {
+          const edge = blurredEdge(camSrc.el, [sx, sy, sw, sh], wl.w * k, wl.h * k, blur);
+          if (edge) ctx.drawImage(edge, dx, dy, wl.w, wl.h);
         }
       } else {
         drawCameraPlaceholder(ctx, wl.x, wl.y, Math.max(wl.w, wl.h));
@@ -912,7 +964,7 @@ function paintComposite(
         ctx.beginPath();
         ctx.roundRect(wl.x + 0.75, wl.y + 0.75, wl.w - 1.5, wl.h - 1.5, Math.max(0, corner - 0.75));
         ctx.strokeStyle = "rgba(255,255,255,0.22)";
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = Math.max(1, 1.5 * wcUnit);
         ctx.stroke();
         ctx.restore();
       }

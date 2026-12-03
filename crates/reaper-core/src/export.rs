@@ -146,6 +146,9 @@ pub struct FollowCrop {
     pub full_h: u32,
     pub commands: PathBuf,
     pub first: (u32, u32),
+    /// Each zoom's target inside the follow window, averaged over the zoom's span, in the
+    /// order of `project.zooms`.
+    pub zoom_targets: Vec<(f64, f64)>,
 }
 
 impl Drop for ExportAssets {
@@ -588,6 +591,9 @@ fn scene_zooms(zooms: &[ZoomKeyframe]) -> Vec<reaper_scene::SceneZoom> {
         .collect()
 }
 
+/// The follow crop's first offset and each zoom's target inside the window.
+type FollowPlan = ((u32, u32), Vec<(f64, f64)>);
+
 /// Per-frame offsets of the follow crop, as `sendcmd` lines for `crop@follow`. The same
 /// [`reaper_scene::ReframeTrack`] drives the preview and the GPU export.
 #[allow(clippy::too_many_arguments)]
@@ -599,7 +605,7 @@ fn write_follow_commands(
     full: (u32, u32),
     frame: (u32, u32),
     fps: u32,
-) -> Result<(u32, u32), String> {
+) -> Result<FollowPlan, String> {
     let samples: Vec<reaper_scene::SceneCursorSample> = telemetry_of(project)
         .map(|t| {
             t.samples
@@ -655,7 +661,29 @@ fn write_follow_commands(
         }
     }
     fs::write(path, text).map_err(|e| format!("failed to write reframe commands: {e}"))?;
-    Ok(first)
+    let (fw, fh) = (f64::from(frame.0.max(1)), f64::from(frame.1.max(1)));
+    let targets = project
+        .zooms
+        .iter()
+        .map(|z| {
+            const SAMPLES: u32 = 16;
+            let (mut sx, mut sy) = (0.0, 0.0);
+            for i in 0..SAMPLES {
+                let t = z.start_ms as f64
+                    + (z.end_ms.saturating_sub(z.start_ms)) as f64 * (f64::from(i) + 0.5)
+                        / f64::from(SAMPLES);
+                let (x, y) = offset(t);
+                sx += f64::from(x);
+                sy += f64::from(y);
+            }
+            let (x0, y0) = (sx / f64::from(SAMPLES), sy / f64::from(SAMPLES));
+            (
+                ((z.target_x * f64::from(full.0) - x0) / fw).clamp(0.0, 1.0),
+                ((z.target_y * f64::from(full.1) - y0) / fh).clamp(0.0, 1.0),
+            )
+        })
+        .collect();
+    Ok((first, targets))
 }
 
 pub fn prepare_export_assets(
@@ -788,7 +816,7 @@ pub fn prepare_export_assets(
         let full_w = to_even_px(f64::from(frame_w) / layout.view.0).max(f64::from(frame_w)) as u32;
         let full_h = to_even_px(f64::from(frame_h) / layout.view.1).max(f64::from(frame_h)) as u32;
         let commands = dir.join("follow.cmd");
-        let first = write_follow_commands(
+        let (first, zoom_targets) = write_follow_commands(
             &commands,
             project,
             &edl,
@@ -802,6 +830,7 @@ pub fn prepare_export_assets(
             full_h,
             commands,
             first,
+            zoom_targets,
         })
     } else {
         None
@@ -1062,12 +1091,12 @@ fn build_export_args_with_encoder(
             follow.first.0,
             follow.first.1,
         ));
-        for z in &mut zooms {
+        for (z, &(tx, ty)) in zooms.iter_mut().zip(&follow.zoom_targets) {
             if follow.full_w > assets.frame_w {
-                z.target_x = 0.5;
+                z.target_x = tx;
             }
             if follow.full_h > assets.frame_h {
-                z.target_y = 0.5;
+                z.target_y = ty;
             }
         }
     }
@@ -2496,6 +2525,52 @@ mod tests {
             dissolve.contains("[bgx0]format=rgba,fade=t=in"),
             "{dissolve}"
         );
+    }
+
+    #[test]
+    fn follow_zooms_aim_at_their_target_inside_the_moving_window() {
+        let raw = serde_json::json!({
+            "kind": "video", "id": "vid-follow", "revision": 0, "title": "f",
+            "created_at": "2026-12-03T00:00:00Z", "video_path": "/nonexistent.mp4",
+            "telemetry_path": null, "width": 2000, "height": 1000, "fps": 30,
+            "duration_ms": 6000,
+            "backdrop": {"kind": "solid", "preset_id": "custom", "color_a": "#000000",
+                "color_b": "#000000", "color_c": "#000000", "angle": 0},
+            "frame": {"padding": 0.0, "radius": 0.0, "shadow": 0.0, "inset": 0.0,
+                "aspect": "9:16", "browser_bar": false, "reframe": "follow"},
+            "trim": {"start_ms": 0, "end_ms": 6000, "cuts": [], "speed": 1.0},
+            "zooms": [
+                {"id": "a", "easing": "smooth", "start_ms": 1000, "end_ms": 3000, "scale": 2.0, "target_x": 0.98, "target_y": 0.5},
+                {"id": "b", "easing": "smooth", "start_ms": 4000, "end_ms": 5500, "scale": 2.0, "target_x": 0.5, "target_y": 0.5}
+            ],
+            "smooth_cursor": false, "click_ripples": false, "show_keystrokes": false,
+            "cursor_scale": 1.0, "cursor_baked_in": true, "webcam": {"enabled": false},
+            "audio_tracks": []
+        });
+        let project: VideoProject = serde_json::from_value(raw).unwrap();
+        let edl = reaper_audio::EditDecisionList::build(0, 6000, &[], 1.0);
+        let dir = std::env::temp_dir().join(format!("reaper-follow-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = write_follow_commands(
+            &dir.join("follow.cmd"),
+            &project,
+            &edl,
+            (0.4, 1.0),
+            (2000, 1000),
+            (800, 1000),
+            30,
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let (_, targets) = out.unwrap();
+        assert_eq!(targets.len(), 2);
+        let (edge_x, _) = targets[0];
+        assert!(
+            edge_x > 0.8,
+            "a target past the window's reach stays off centre: {edge_x}"
+        );
+        assert!(targets
+            .iter()
+            .all(|&(x, y)| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)));
     }
 
     #[test]

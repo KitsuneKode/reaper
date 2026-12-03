@@ -173,6 +173,7 @@ describe("staticLayerKey", () => {
       staticLayerKey({ ...project, frame: frame({ shadow: 0.5 }) }, 960, 540),
       staticLayerKey({ ...project, frame: frame({ browser_bar: true }) }, 960, 540),
       staticLayerKey({ ...project, frame: frame({ aspect: "1:1" }) }, 960, 540),
+      staticLayerKey({ ...project, format: "shorts" }, 960, 540),
     ];
     for (const v of variants) expect(v).not.toBe(key);
   });
