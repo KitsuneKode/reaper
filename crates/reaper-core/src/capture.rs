@@ -1006,6 +1006,75 @@ pub fn background_jobs_running() -> usize {
     BACKGROUND_JOBS.load(Ordering::SeqCst)
 }
 
+/// The first executable called `name` on `PATH`.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// The hardware encoders an ffmpeg build offers, with the binary they were read from.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct EncoderList {
+    binary: String,
+    size: u64,
+    modified_ns: i128,
+    nvenc: bool,
+    av1: bool,
+}
+
+/// ffmpeg's encoders, read from `cache` while `bin` is the binary they came from, and
+/// otherwise from `probe` (then saved to `cache`).
+fn ffmpeg_encoders(
+    cache: &Path,
+    bin: &Path,
+    probe: impl FnOnce(&Path) -> Option<String>,
+) -> EncoderList {
+    use std::os::unix::fs::MetadataExt;
+    let Some(real) = fs::canonicalize(bin).ok() else {
+        return EncoderList::default();
+    };
+    let Ok(meta) = fs::metadata(&real) else {
+        return EncoderList::default();
+    };
+    let identity = EncoderList {
+        binary: real.to_string_lossy().into_owned(),
+        size: meta.len(),
+        modified_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ..EncoderList::default()
+    };
+    let same_binary = |c: &EncoderList| {
+        c.binary == identity.binary
+            && c.size == identity.size
+            && c.modified_ns == identity.modified_ns
+    };
+    if let Some(cached) = fs::read(cache)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<EncoderList>(&raw).ok())
+        .filter(same_binary)
+    {
+        return cached;
+    }
+    let Some(list) = probe(&real) else {
+        return EncoderList::default();
+    };
+    let found = EncoderList {
+        nvenc: list.contains("hevc_nvenc") || list.contains("h264_nvenc"),
+        av1: list.contains("av1_nvenc"),
+        ..identity
+    };
+    if let Some(dir) = cache.parent() {
+        if fs::create_dir_all(dir).is_ok() {
+            if let Ok(json) = serde_json::to_vec(&found) {
+                let _ = write_file_durable(cache, &json);
+            }
+        }
+    }
+    found
+}
+
 fn stop_orphaned_recorder(pid: u32) {
     let signal = |sig: &str| {
         let _ = Command::new("kill")
@@ -1222,29 +1291,37 @@ impl RecorderController {
         )
     }
 
+    /// What this machine can do. Tools are looked up on `PATH` without starting anything,
+    /// and ffmpeg's encoder list is remembered for as long as the ffmpeg binary is the same
+    /// one, so opening the Studio starts no ffmpeg.
     pub fn capabilities(&self) -> CaptureCapabilities {
-        let has_cmd = |name: &str| {
-            Command::new("which")
-                .arg(name)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        let enc_list = Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        let ffmpeg = find_on_path("ffmpeg");
+        let cache = crate::project::data_dir()
+            .join("cache")
+            .join("ffmpeg-encoders.json");
+        let encoders = ffmpeg
+            .as_deref()
+            .map(|bin| {
+                ffmpeg_encoders(&cache, bin, |bin| {
+                    Command::new(bin)
+                        .args(["-hide_banner", "-encoders"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                })
+            })
             .unwrap_or_default();
         CaptureCapabilities {
-            has_grim: has_cmd("grim"),
-            has_slurp: has_cmd("slurp"),
-            has_gsr: has_cmd("gpu-screen-recorder"),
-            has_ffmpeg: has_cmd("ffmpeg"),
-            has_wl_copy: has_cmd("wl-copy"),
-            has_nvenc: enc_list.contains("hevc_nvenc") || enc_list.contains("h264_nvenc"),
-            has_av1: enc_list.contains("av1_nvenc"),
+            has_grim: find_on_path("grim").is_some(),
+            has_slurp: find_on_path("slurp").is_some(),
+            has_gsr: find_on_path("gpu-screen-recorder").is_some(),
+            has_ffmpeg: ffmpeg.is_some(),
+            has_wl_copy: find_on_path("wl-copy").is_some(),
+            has_nvenc: encoders.nvenc,
+            has_av1: encoders.av1,
             monitors: list_monitors().into_iter().map(|m| m.name).collect(),
             bridge_connected: true,
         }
@@ -3359,13 +3436,6 @@ mod tests {
         assert_eq!(marker_project_id("   "), "");
     }
 
-    #[test]
-    fn pdeathsig_command_executes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-        let status = pdeathsig_command("true").status()?;
-        assert!(status.success());
-        Ok(())
-    }
-
     /// The peaks as they were made before they streamed: every sample kept.
     fn exact_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
         let n = buckets.clamp(64, 1200);
@@ -3439,6 +3509,40 @@ mod tests {
         assert!(off <= 12, "{off} of 600 bars moved");
         Ok(())
     }
+
+    #[test]
+    fn the_encoder_list_is_read_once_per_ffmpeg_binary() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("reaper-enc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let bin = dir.join("ffmpeg");
+        fs::write(&bin, "#!/bin/sh\n")?;
+        let cache = dir.join("cache").join("encoders.json");
+        let mut probes = 0;
+        let mut read = |listing: &str| {
+            ffmpeg_encoders(&cache, &bin, |_| {
+                probes += 1;
+                Some(listing.to_string())
+            })
+        };
+        let first = read(" V....D h264_nvenc ");
+        assert!(first.nvenc && !first.av1);
+        let again = read(" V....D av1_nvenc ");
+        assert_eq!(again, first, "an unchanged ffmpeg is not asked again");
+        fs::write(&bin, "#!/bin/sh\n# a new build\n")?;
+        let rebuilt = read(" V....D av1_nvenc ");
+        assert!(rebuilt.av1 && !rebuilt.nvenc);
+        assert_eq!(probes, 2);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pdeathsig_command_executes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let status = pdeathsig_command("true").status()?;
+        assert!(status.success());
+        Ok(())
+    }
+
     #[test]
     fn dropping_active_replay_stops_and_reaps_child_and_socket(
     ) -> Result<(), Box<dyn std::error::Error>> {
