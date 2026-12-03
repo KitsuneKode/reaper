@@ -1,7 +1,8 @@
+import { springProgress } from "./spring";
 import type { MonitorSwitch, MonitorTrack, VideoProject } from "./types";
 
 export const DEFAULT_MONITOR_TRANSITION_MS = 320;
-export const MONITOR_SLIDE = 0.6;
+export const MONITOR_SLIDE = 0.14;
 
 export type MonitorProject = Pick<
   VideoProject,
@@ -21,11 +22,6 @@ export interface MonitorFrame {
   layers: MonitorLayer[];
 }
 
-export function easeOutCubic(p: number): number {
-  const t = Math.max(0, Math.min(1, p));
-  return 1 - (1 - t) ** 3;
-}
-
 export function hasMonitorTransitions(p: MonitorProject): boolean {
   return (p.monitor_tracks?.length ?? 0) > 1 && (p.monitor_switches?.length ?? 0) > 0;
 }
@@ -39,8 +35,12 @@ export function monitorDirection(
   to: MonitorTrack | undefined,
 ): { x: number; y: number } {
   if (!from || !to) return { x: 1, y: 0 };
-  const dx = to.x + to.width / 2 - (from.x + from.width / 2);
-  const dy = to.y + to.height / 2 - (from.y + from.height / 2);
+  const dx =
+    to.x + (to.logical_width ?? to.width) / 2 - (from.x + (from.logical_width ?? from.width) / 2);
+  const dy =
+    to.y +
+    (to.logical_height ?? to.height) / 2 -
+    (from.y + (from.logical_height ?? from.height) / 2);
   const len = Math.hypot(dx, dy);
   if (len < 1e-6) return { x: 1, y: 0 };
   return { x: dx / len, y: dy / len };
@@ -63,19 +63,20 @@ export function monitorTransitionAt(
   for (let i = 0; i < switches.length; i++) {
     const sw = switches[i]!;
     if (tMs < sw.t_ms) break;
+    if (!byName.has(sw.to_monitor) || sw.to_monitor === active) continue;
     const next = switches[i + 1];
     const window = Math.min(duration, next ? Math.max(0, next.t_ms - sw.t_ms) : duration);
     const local = tMs - sw.t_ms;
     if (window > 0 && local < window) {
       const progress = local / window;
-      const e = easeOutCubic(progress);
-      const dir = monitorDirection(byName.get(sw.from_monitor), byName.get(sw.to_monitor));
+      const e = springProgress(progress);
+      const dir = monitorDirection(byName.get(active), byName.get(sw.to_monitor));
       return {
         active: sw.to_monitor,
         progress,
         layers: [
           {
-            monitor: sw.from_monitor,
+            monitor: active,
             dx: -dir.x * slide * e,
             dy: -dir.y * slide * e,
             alpha: 1 - e,

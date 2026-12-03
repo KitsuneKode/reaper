@@ -461,7 +461,9 @@ function drawMonitorLayers(
     const v = monitors[layer.monitor];
     if (!isReady(v) || layer.alpha <= 0.001) continue;
     ctx.save();
-    ctx.globalAlpha *= layer.alpha;
+    ctx.globalAlpha *= drew ? layer.alpha : 1;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, W, H);
     ctx.translate(layer.dx * W, layer.dy * H);
     drawContained(ctx, v, W, H);
     ctx.restore();
