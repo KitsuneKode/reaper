@@ -2967,6 +2967,53 @@
     }
   }
 
+  .ve-zoom-group {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    padding: 0;
+    overflow: hidden;
+    border: 0;
+    border-radius: 7px;
+    background: color-mix(in oklab, var(--ve-zoom) 12%, var(--card));
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ve-zoom) 40%, transparent);
+    color: var(--ve-zoom-ink);
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: zoom-in;
+  }
+
+  .ve-track-zoom[data-music="true"] .ve-zoom-group {
+    bottom: 14px;
+  }
+
+  .ve-zoom-group-mark {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    border-radius: 2px;
+    background: color-mix(in oklab, var(--ve-zoom) 45%, transparent);
+  }
+
+  .ve-zoom-group-count {
+    position: relative;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: color-mix(in oklab, var(--card) 80%, transparent);
+  }
+
+  @media (hover: hover) {
+    .ve-zoom-group:hover {
+      background: color-mix(in oklab, var(--ve-zoom) 20%, var(--card));
+    }
+  }
+
   .ve-zoom-pill[aria-pressed="true"] {
     z-index: 2;
     background: var(--ve-zoom);

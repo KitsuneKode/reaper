@@ -35,13 +35,14 @@ import {
   takesInGroup,
   trimTakeEdge,
 } from "./voiceover";
-import { WAVE_H } from "./constants";
+import { TL_ZOOM_MAX, WAVE_H } from "./constants";
 import {
   type BlockDragMode,
   buildRuler,
   clampRangeDrag,
   filmTiles,
   filmTileWidth,
+  groupDenseRanges,
   MIN_ZOOM_MS,
   nudgeRange,
   pctOf,
@@ -593,10 +594,12 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   ducked,
   selectedId,
   dragConfig,
+  tlZoom,
   onSelect,
   onClear,
   onUpdateRange,
   onAddAt,
+  onZoomToRanges,
 }: {
   zooms: ZoomKeyframe[];
   geo: TrackGeometry;
@@ -604,11 +607,44 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   ducked: boolean;
   selectedId: string | null;
   dragConfig: RangeDragConfig;
+  tlZoom: number;
   onSelect: (z: ZoomKeyframe) => void;
   onClear: () => void;
   onUpdateRange: (id: string, startMs: number, endMs: number) => void;
   onAddAt: (ms: number) => void;
+  onZoomToRanges: (startMs: number, endMs: number, firstId: string) => void;
 }) {
+  const pxPerMs = geo.trackWidth / Math.max(1, geo.totalDur);
+  const groups = useMemo(
+    () =>
+      tlZoom < TL_ZOOM_MAX
+        ? groupDenseRanges(zooms, pxPerMs)
+        : zooms.map((z) => ({ items: [z], startMs: z.start_ms, endMs: z.end_ms })),
+    [zooms, pxPerMs, tlZoom],
+  );
+  const single = (z: ZoomKeyframe) => {
+    const Icon = z.auto ? Sparkles : ZoomIn;
+    return (
+      <RangeBlock
+        key={z.id}
+        data-range-id={z.id}
+        className="ve-zoom-pill"
+        startMs={z.start_ms}
+        endMs={z.end_ms}
+        minDur={MIN_ZOOM_MS}
+        totalDur={geo.totalDur}
+        trackWidth={geo.trackWidth}
+        dragConfig={dragConfig}
+        ariaPressed={z.id === selectedId}
+        ariaLabel={`${z.auto ? "Auto zoom" : "Zoom"} ${z.scale.toFixed(1)}× from ${formatTimecode(z.start_ms)} to ${formatTimecode(z.end_ms)}. Drag to move, drag an edge to resize, arrow keys nudge, Enter opens its settings.`}
+        onActivate={() => onSelect(z)}
+        onCommit={(s, e) => onUpdateRange(z.id, s, e)}
+      >
+        <Icon strokeWidth={2.25} aria-hidden="true" />
+        <span className="tnum">{z.scale.toFixed(1)}×</span>
+      </RangeBlock>
+    );
+  };
   return (
     <div
       className="ve-track ve-track-zoom"
@@ -640,27 +676,41 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
           </span>
         </Hint>
       )}
-      {zooms.map((z) => {
-        const Icon = z.auto ? Sparkles : ZoomIn;
-        return (
-          <RangeBlock
-            key={z.id}
-            className="ve-zoom-pill"
-            startMs={z.start_ms}
-            endMs={z.end_ms}
-            minDur={MIN_ZOOM_MS}
-            totalDur={geo.totalDur}
-            trackWidth={geo.trackWidth}
-            dragConfig={dragConfig}
-            ariaPressed={z.id === selectedId}
-            ariaLabel={`${z.auto ? "Auto zoom" : "Zoom"} ${z.scale.toFixed(1)}× from ${formatTimecode(z.start_ms)} to ${formatTimecode(z.end_ms)}. Drag to move, drag an edge to resize, arrow keys nudge, Enter opens its settings.`}
-            onActivate={() => onSelect(z)}
-            onCommit={(s, e) => onUpdateRange(z.id, s, e)}
-          >
-            <Icon strokeWidth={2.25} aria-hidden="true" />
-            <span className="tnum">{z.scale.toFixed(1)}×</span>
-          </RangeBlock>
-        );
+      {groups.flatMap((g) => {
+        const first = g.items[0];
+        if (!first) return [];
+        if (g.items.length === 1 || g.items.some((z) => z.id === selectedId)) {
+          return g.items.map(single);
+        }
+        const span = Math.max(1, g.endMs - g.startMs);
+        return [
+          <Hint key={`group-${first.id}`} label="Zoom to these ranges">
+            <button
+              type="button"
+              className="ve-zoom-group"
+              aria-label={`${g.items.length} zooms from ${formatTimecode(g.startMs)} to ${formatTimecode(g.endMs)}, too close to pick apart at this scale. Press Enter to zoom the timeline to them.`}
+              style={{
+                left: pctOf(g.startMs, geo.totalDur),
+                width: `max(22px, ${pctOf(span, geo.totalDur)})`,
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => onZoomToRanges(g.startMs, g.endMs, first.id)}
+            >
+              {g.items.map((z) => (
+                <span
+                  key={z.id}
+                  className="ve-zoom-group-mark"
+                  aria-hidden="true"
+                  style={{
+                    left: `${((z.start_ms - g.startMs) / span) * 100}%`,
+                    width: `max(1px, ${((z.end_ms - z.start_ms) / span) * 100}%)`,
+                  }}
+                />
+              ))}
+              <span className="ve-zoom-group-count tnum">{g.items.length}</span>
+            </button>
+          </Hint>,
+        ];
       })}
     </div>
   );

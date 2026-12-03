@@ -1,4 +1,4 @@
-import { memo, type RefObject, useEffect, useMemo, useState } from "react";
+import { memo, type RefObject, useCallback, useEffect, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
 import type { FlushSave } from "../../lib/saveQueue";
 import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
@@ -25,6 +25,16 @@ import { useVoiceOver, useVoiceOverPlayback } from "./useVoiceOver";
 import { migrateTakes } from "./voiceover";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
+
+const FOCUS_TRIES = 8;
+
+function focusWhenShown(root: RefObject<HTMLElement | null>, rangeId: string, tries = FOCUS_TRIES) {
+  requestAnimationFrame(() => {
+    const el = root.current?.querySelector<HTMLElement>(`[data-range-id="${CSS.escape(rangeId)}"]`);
+    if (el) el.focus({ preventScroll: true });
+    else if (tries > 1) focusWhenShown(root, rangeId, tries - 1);
+  });
+}
 
 interface VideoTimelineProps {
   project: VideoProject;
@@ -104,6 +114,14 @@ export const VideoTimeline = memo(function VideoTimeline({
     [voice.choose, voice.setGain, voice.remove, voice.trimTake],
   );
   const showVoiceTrack = takes.length > 0 || voice.phase.kind !== "idle";
+  const { fitTimelineTo, tracksRef } = layout;
+  const zoomToRanges = useCallback(
+    (startMs: number, endMs: number, firstId: string) => {
+      fitTimelineTo(startMs, endMs);
+      focusWhenShown(tracksRef, firstId);
+    },
+    [fitTimelineTo, tracksRef],
+  );
   const hover = useTimelineHover(player, layout.msAtClientX);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
   const [dragTrim, setDragTrim] = useState<VideoTrimRange | null>(null);
@@ -264,10 +282,12 @@ export const VideoTimeline = memo(function VideoTimeline({
               ducked={view.audioMix.auto_duck_music}
               selectedId={selection.selectedId}
               dragConfig={dragConfig}
+              tlZoom={layout.tlZoom}
               onSelect={edits.selectZoom}
               onClear={selection.clearSelection}
               onUpdateRange={edits.updateZoomRange}
               onAddAt={edits.addZoomAt}
+              onZoomToRanges={zoomToRanges}
             />
             <OverlayTrackRow
               captions={project.captions ?? []}
