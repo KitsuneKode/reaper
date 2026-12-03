@@ -64,6 +64,7 @@ package() {
   install -Dm755 target/release/reaper-render "$pkgdir/usr/bin/reaper-render"
   install -Dm755 target/release/reaper-mcp "$pkgdir/usr/bin/reaper-mcp"
   install -Dm755 bin/reaper "$pkgdir/usr/bin/reaper-studio"
+  ln -s reaper-studio "$pkgdir/usr/bin/reaper"
   if [ -x bin/reaper-iphone-cam ]; then
     install -Dm755 bin/reaper-iphone-cam "$pkgdir/usr/bin/reaper-iphone-cam"
   fi

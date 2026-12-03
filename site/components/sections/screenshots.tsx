@@ -10,14 +10,14 @@ export function Screenshots() {
           <SectionTitle id="screenshots">Screenshots, marked up before you paste them</SectionTitle>
           <Lede>
             Capture a region, a window or the whole screen, and Quick Annotate opens on the frozen
-            frame. Copy the text out with OCR, then copy, save or pin the result. Every shot also
-            lands in the library, where its marks stay editable.
+            frame. Mark it up, copy the text out with OCR, then copy, save or pin a flattened copy.
+            Open a screenshot in the studio editor instead and its marks stay editable.
           </Lede>
         </div>
         <div className="lg:col-span-6 lg:self-end">
           <ul
             className="grid grid-cols-2 gap-1 sm:grid-cols-5"
-            aria-label="Annotation tools and their keys"
+            aria-label="Quick Annotate tools and their keys"
           >
             {ANNOTATE_TOOLS.map((t) => (
               <li
@@ -31,16 +31,22 @@ export function Screenshots() {
           </ul>
         </div>
       </div>
-      <div className="mt-12 shot-frame">
-        <Shot
-          name="annotate"
-          widths={[720, 1200, 1800, 2400]}
-          width={2880}
-          height={1800}
-          sizes="(min-width: 76rem) 1200px, calc(100vw - 2rem)"
-          alt="A screenshot of a pull request open in Reaper's screenshot editor, with a numbered amber box around the passing checks and an arrow to the merge button"
-        />
-      </div>
+      <figure className="mt-12">
+        <div className="shot-frame">
+          <Shot
+            name="annotate"
+            widths={[720, 1200, 1800, 2400]}
+            width={2880}
+            height={1800}
+            sizes="(min-width: 76rem) 1200px, calc(100vw - 2rem)"
+            alt="A screenshot of a pull request open in Reaper's screenshot editor, with a numbered amber box around the passing checks and an arrow to the merge button"
+          />
+        </div>
+        <figcaption className="mt-3 text-sm text-pretty text-ink-3">
+          The studio’s screenshot editor. Marks stay editable here, and it adds a Spotlight tool (L)
+          that Quick Annotate doesn’t have.
+        </figcaption>
+      </figure>
     </Section>
   );
 }
