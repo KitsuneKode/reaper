@@ -7,7 +7,9 @@ use crate::project::{
     write_file_durable, BackdropConfig, CaptionStyle, FrameStyle, MonitorSwitch, MonitorTrack,
     ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
-use crate::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
+use crate::telemetry::{
+    generate_auto_zooms, CursorSample, KeystrokeEvent, PauseAcknowledgement, TelemetrySidecar,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -289,6 +291,7 @@ struct ActiveRecording {
     keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
     monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
     ipc_seq: AtomicU64,
+    pause_acknowledgements: Vec<PauseAcknowledgement>,
 }
 
 fn marker_project_id(contents: &str) -> &str {
@@ -361,6 +364,7 @@ struct RecordingMarker {
     connector: String,
     mode: &'static str,
     paused_since: Option<u64>,
+    stopping: bool,
     closed: bool,
 }
 
@@ -375,21 +379,48 @@ impl RecordingMarker {
                 .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
                 .collect::<String>()
         };
+        let epoch = |time: u64| format!("{}.{:06}", time / 1_000_000, time % 1_000_000);
+        let phase = if self.stopping {
+            "stopping"
+        } else if self.paused_since.is_some() {
+            "paused"
+        } else {
+            "recording"
+        };
         let line = format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             self.id,
-            self.since,
+            epoch(self.since),
             sanitize(&self.target),
             self.pid,
             u8::from(self.paused_since.is_some()),
             self.paused_total_ms,
             sanitize(&self.connector),
             self.mode,
-            self.paused_since.unwrap_or_default(),
+            self.paused_since.map_or_else(|| "0".to_owned(), epoch),
+            phase,
         );
         if let Err(error) = write_file_durable(&self.path, line.as_bytes()) {
             eprintln!("reaper: cannot publish recording state: {error}");
         }
+    }
+    fn switch(&mut self, name: &str, switches: &Mutex<Vec<TimedMonitorSwitch>>) {
+        if self.mode != "follow"
+            || self.closed
+            || self.stopping
+            || self.paused_since.is_some()
+            || self.connector == name
+        {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.connector, name.to_owned());
+        lock_unpoison(switches).push(TimedMonitorSwitch {
+            realtime_us: now_realtime_us(),
+            paused_offset_ms: self.paused_total_ms,
+            from_monitor: previous,
+            to_monitor: name.to_owned(),
+        });
+        self.publish();
     }
 }
 
@@ -403,6 +434,11 @@ fn now_realtime_us() -> u64 {
 impl ActiveRecording {
     fn stop_children(&mut self, primary_exited: bool) {
         self.stop_telemetry.store(true, Ordering::Relaxed);
+        {
+            let mut marker = lock_unpoison(&self.marker);
+            marker.stopping = true;
+            marker.publish();
+        }
 
         if !primary_exited {
             let id = self.next_ipc_id();
@@ -594,6 +630,35 @@ fn send_gsr_ipc(
         return Err(msg.to_string());
     }
     Ok(parsed)
+}
+
+fn confirm_recording_pause(
+    socket: &Path,
+    id: u64,
+    connector: &str,
+    paused: bool,
+    timeout: Duration,
+) -> Result<PauseAcknowledgement, String> {
+    let requested_realtime_us = now_realtime_us();
+    let request = || {
+        send_gsr_ipc(
+            socket,
+            id,
+            "set-paused",
+            Some(serde_json::json!(paused)),
+            timeout,
+        )
+    };
+    let reply = request().or_else(|_| request())?;
+    Ok(PauseAcknowledgement {
+        connector: connector.to_owned(),
+        paused,
+        requested_realtime_us,
+        acknowledged_realtime_us: now_realtime_us(),
+        effective_realtime_us: reply
+            .data
+            .and_then(|details| details.get("effective_realtime_us")?.as_u64()),
+    })
 }
 
 fn first_frame_path(video_path: &Path) -> PathBuf {
@@ -990,7 +1055,6 @@ fn spawn_hypr_event_listener(
     paused_total_ms: Arc<AtomicU64>,
     bounds: Rect,
     tracked_monitors: Vec<(String, Rect)>,
-    initial_monitor: Option<String>,
     marker: Arc<Mutex<RecordingMarker>>,
     track_cursor: bool,
     samples: Arc<Mutex<Vec<TimedCursorSample>>>,
@@ -1002,7 +1066,6 @@ fn spawn_hypr_event_listener(
         return;
     };
     thread::spawn(move || {
-        let mut current_monitor = initial_monitor;
         while !stop.load(Ordering::Relaxed) {
             let Ok(stream) = UnixStream::connect(&sock_path) else {
                 thread::sleep(Duration::from_millis(200));
@@ -1025,28 +1088,7 @@ fn spawn_hypr_event_listener(
                                 if !mon_name.is_empty()
                                     && tracked_monitors.iter().any(|(n, _)| n == mon_name)
                                 {
-                                    let mut marker = lock_unpoison(&marker);
-                                    if marker.mode == "follow"
-                                        && !marker.closed
-                                        && marker.paused_since.is_none()
-                                        && current_monitor.as_deref() != Some(mon_name)
-                                    {
-                                        marker.connector = mon_name.to_owned();
-                                        marker.publish();
-                                        if let Some(prev) =
-                                            current_monitor.replace(mon_name.to_string())
-                                        {
-                                            if let Ok(mut list) = monitor_switches.lock() {
-                                                list.push(TimedMonitorSwitch {
-                                                    realtime_us: now_realtime_us(),
-                                                    paused_offset_ms: paused_total_ms
-                                                        .load(Ordering::Relaxed),
-                                                    from_monitor: prev,
-                                                    to_monitor: mon_name.to_string(),
-                                                });
-                                            }
-                                        }
-                                    }
+                                    lock_unpoison(&marker).switch(mon_name, &monitor_switches);
                                 }
                             }
                             continue;
@@ -1097,7 +1139,10 @@ fn spawn_hypr_event_listener(
                                         None => continue,
                                     }
                                 } else {
-                                    (bounds, current_monitor.clone())
+                                    (
+                                        bounds,
+                                        tracked_monitors.first().map(|(name, _)| name.clone()),
+                                    )
                                 };
                                 let bx = active_bounds.x as f64;
                                 let by = active_bounds.y as f64;
@@ -1976,13 +2021,14 @@ impl RecorderController {
         let marker = Arc::new(Mutex::new(RecordingMarker {
             path: recording_marker_path(),
             id: id.clone(),
-            since: started_realtime_us / 1_000_000,
+            since: started_realtime_us,
             target: target_label.to_owned(),
             pid: child.id(),
             paused_total_ms: 0,
             connector: connector.unwrap_or_default(),
             mode,
             paused_since: None,
+            stopping: false,
             closed: false,
         }));
         lock_unpoison(&marker).publish();
@@ -1993,7 +2039,6 @@ impl RecorderController {
                 Arc::clone(&paused_total_ms),
                 logical_bounds,
                 tracked_monitors,
-                primary_monitor_name.clone(),
                 Arc::clone(&marker),
                 opts.track_cursor,
                 Arc::clone(&samples),
@@ -2037,6 +2082,7 @@ impl RecorderController {
             keystrokes,
             monitor_switches,
             ipc_seq: AtomicU64::new(0),
+            pause_acknowledgements: Vec::new(),
         });
         drop(guard);
         drop(reset);
@@ -2212,6 +2258,7 @@ impl RecorderController {
             duration_ms,
             samples: samples.clone(),
             keystrokes: keystrokes.clone(),
+            pause_acknowledgements: std::mem::take(&mut rec.pause_acknowledgements),
         };
         if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
             let _ = write_file_durable(&rec.telemetry_path, json.as_bytes());
@@ -2368,27 +2415,71 @@ impl RecorderController {
             drop(guard);
             return Ok(self.status());
         }
-        let ipc_ok = rec.ipc_socket.exists()
-            && send_gsr_ipc(
-                &rec.ipc_socket,
-                rec.next_ipc_id(),
-                "set-paused",
-                Some(serde_json::json!(next_paused)),
-                Duration::from_secs(2),
-            )
-            .is_ok();
-        if !ipc_ok && !signal_child(&rec.child, rustix::process::Signal::USR2) {
-            return Err("recorder process is no longer running".into());
-        }
-        for em in &rec.extra_monitors {
-            let _ = send_gsr_ipc(
-                &em.ipc_socket,
-                rec.next_ipc_id(),
-                "set-paused",
-                Some(serde_json::json!(next_paused)),
-                Duration::from_secs(2),
+        let sources: Vec<_> = std::iter::once((
+            rec.primary_monitor_name.as_deref().unwrap_or("primary"),
+            rec.ipc_socket.as_path(),
+        ))
+        .chain(
+            rec.extra_monitors
+                .iter()
+                .map(|monitor| (monitor.name.as_str(), monitor.ipc_socket.as_path())),
+        )
+        .collect();
+        if sources.iter().any(|(_, socket)| !socket.exists()) {
+            return Err(
+                "Pause requires an active recorder connection for every recorded display".into(),
             );
         }
+        let set_sources = |paused| {
+            thread::scope(|scope| {
+                let requests: Vec<_> = sources
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(connector, socket))| {
+                        let id = rec.next_ipc_id();
+                        (
+                            index,
+                            scope.spawn(move || {
+                                confirm_recording_pause(
+                                    socket,
+                                    id,
+                                    connector,
+                                    paused,
+                                    Duration::from_millis(800),
+                                )
+                            }),
+                        )
+                    })
+                    .collect();
+                requests
+                    .into_iter()
+                    .map(|(index, request)| {
+                        request
+                            .join()
+                            .unwrap_or_else(|_| Err("recorder pause worker stopped".into()))
+                            .map_err(|error| format!("{}: {error}", sources[index].0))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let changed = set_sources(next_paused);
+        let error = changed
+            .iter()
+            .find_map(|reply| reply.as_ref().err())
+            .cloned();
+        let mut acknowledgements: Vec<_> = changed.into_iter().filter_map(Result::ok).collect();
+        if let Some(error) = error {
+            let restored = set_sources(was_paused);
+            let inconsistent = restored.iter().any(Result::is_err);
+            acknowledgements.extend(restored.into_iter().filter_map(Result::ok));
+            rec.pause_acknowledgements.extend(acknowledgements);
+            return Err(if inconsistent {
+                format!("Could not confirm the recording state on every display. Stop to save the take. {error}")
+            } else {
+                format!("Could not change pause state. The prior state was restored. {error}")
+            });
+        }
+        rec.pause_acknowledgements.extend(acknowledgements);
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
             rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed);
@@ -2400,8 +2491,25 @@ impl RecorderController {
         {
             let mut marker = lock_unpoison(&rec.marker);
             marker.paused_total_ms = rec.paused_total_ms.load(Ordering::Relaxed);
-            marker.paused_since = next_paused.then(|| now_realtime_us() / 1_000_000);
-            marker.publish();
+            marker.paused_since = next_paused.then(now_realtime_us);
+            let next_monitor = if !next_paused && marker.mode == "follow" {
+                focused_monitor()
+                    .map(|monitor| monitor.name)
+                    .filter(|name| {
+                        rec.primary_monitor_name.as_ref() == Some(name)
+                            || rec
+                                .extra_monitors
+                                .iter()
+                                .any(|monitor| monitor.name == *name)
+                    })
+            } else {
+                None
+            };
+            if let Some(name) = next_monitor.filter(|name| name != &marker.connector) {
+                marker.switch(&name, &rec.monitor_switches);
+            } else {
+                marker.publish();
+            }
         }
         drop(guard);
         Ok(self.status())
@@ -3316,6 +3424,7 @@ mod tests {
                 connector: String::new(),
                 mode: "display",
                 paused_since: None,
+                stopping: false,
                 closed: false,
             })),
             sidecar_path: sidecar.clone(),
@@ -3357,6 +3466,7 @@ mod tests {
             keystrokes: Arc::default(),
             monitor_switches: Arc::default(),
             ipc_seq: AtomicU64::new(0),
+            pause_acknowledgements: Vec::new(),
         });
         fs::write(&video, [])?;
 
@@ -3603,6 +3713,41 @@ mod tests {
         assert!(validate_and_select_audio(&mut opts, &inv).is_err());
         opts.system_audio_device = Some("alsa_output.live".into());
         assert!(validate_and_select_audio(&mut opts, &inv).is_ok());
+    }
+
+    #[test]
+    fn pause_retries_the_same_absolute_command_after_an_applied_reply_is_lost(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let socket = std::env::temp_dir().join(format!("pause-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        let applied = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let state = Arc::clone(&applied);
+            scope.spawn(move || {
+                for attempt in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["name"], "set-paused");
+                    state.store(request["data"].as_bool().unwrap(), Ordering::Relaxed);
+                    if attempt == 1 {
+                        stream
+                            .write_all(
+                                b"{\"result\":\"ok\",\"data\":{\"effective_realtime_us\":1001}}\n",
+                            )
+                            .unwrap();
+                    }
+                }
+            });
+            let ack = confirm_recording_pause(&socket, 5, "DP-3", true, Duration::from_millis(100))
+                .unwrap();
+            assert!(applied.load(Ordering::Relaxed));
+            assert_eq!(ack.effective_realtime_us, Some(1001));
+            assert_eq!(ack.connector, "DP-3");
+        });
+        fs::remove_file(socket)?;
+        Ok(())
     }
 
     #[test]
