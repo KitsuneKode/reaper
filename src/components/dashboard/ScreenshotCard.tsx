@@ -67,9 +67,9 @@ function useShotCardActions(
       const res = await copyScreenshot(project);
       if (!res.copied) throw new Error("Clipboard unavailable");
       copied.show(true, 1400);
-      onToast("Copied to clipboard");
+      onToast("Copied the image. Paste it anywhere.");
     } catch (err) {
-      onToast(errorText(err, "Couldn’t copy"), { error: true });
+      onToast(errorText(err, "Couldn’t copy the screenshot. Try again."), { error: true });
     } finally {
       setBusy(null);
     }
@@ -91,7 +91,7 @@ function useShotCardActions(
       if (res.text !== project.ocr_text) onUpdate({ ...project, ocr_text: res.text });
       onToast(`Copied ${res.text.length.toLocaleString()} characters of text`);
     } catch (err) {
-      onToast(errorText(err, "Text recognition failed"), { error: true });
+      onToast(errorText(err, "Couldn’t copy the text. Try again."), { error: true });
     } finally {
       setBusy(null);
     }
@@ -112,7 +112,7 @@ function ShotFlash({ busy, copied }: { busy: ShotBusy; copied: boolean }) {
           exit={{ opacity: 0, transition: { duration: 0.16 } }}
           transition={SPRING_SNAPPY}
         >
-          {busy ? <Spinner /> : <Copy strokeWidth={2} />}
+          {busy ? <Spinner /> : <Copy strokeWidth={1.75} />}
           {FLASH_LABEL[state]}
         </m.span>
       )}
@@ -136,18 +136,17 @@ export function ScreenshotCard({
   const title = project.title || "Untitled";
 
   return (
-    <li className="shot-card">
-      <Hint label="Click to copy · double-click to edit">
+    <li className="shot-card select-none">
+      <Hint label="Open screenshot">
         <button
           type="button"
           className="shot-frame"
           style={{ aspectRatio: `${geo.outW} / ${geo.outH}` }}
-          aria-label={`Copy ${project.title || "screenshot"} to the clipboard`}
+          aria-label={`Open ${title}`}
           aria-busy={busy !== null}
           draggable={Boolean(filePath)}
           onDragStart={(e) => startFileDrag(e, filePath)}
-          onClick={() => void copy()}
-          onDoubleClick={onOpen}
+          onClick={onOpen}
         >
           <ProjectThumb project={project} />
           <ShotFlash busy={busy} copied={copied} />
@@ -173,7 +172,7 @@ export function ScreenshotCard({
         <IconAction label="Open in editor" onClick={onOpen}>
           <SquarePen strokeWidth={1.75} />
         </IconAction>
-        <IconAction label="Copy" onClick={() => void copy()} disabled={busy !== null}>
+        <IconAction label="Copy image" onClick={() => void copy()} disabled={busy !== null}>
           <Copy strokeWidth={1.75} />
         </IconAction>
         <IconAction

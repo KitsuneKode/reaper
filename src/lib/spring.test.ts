@@ -51,6 +51,9 @@ describe("Reaper camera spring & auto-zoom evaluator", () => {
     expect(cam.scale).toBeGreaterThan(1);
     expect(formatTimecode(4250)).toBe("00:04.2");
     expect(formatPillTimer(65000)).toBe("1:05");
+    expect(formatPillTimer(59 * 60_000 + 59_000)).toBe("59:59");
+    expect(formatPillTimer(3_600_000)).toBe("1:00:00");
+    expect(formatPillTimer(3_600_000 + 5 * 60_000 + 7_000)).toBe("1:05:07");
   });
 
   test("evaluates cut, fade, dissolve, and zoom-punch transitions consistently with Rust", () => {

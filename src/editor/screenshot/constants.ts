@@ -21,7 +21,7 @@ export const TOOLS: {
 }[] = [
   { id: "select", label: "Select", key: "V", Icon: MousePointer2 },
   { id: "arrow", label: "Arrow", key: "A", Icon: MoveUpRight },
-  { id: "rect", label: "Box", key: "R", Icon: Square },
+  { id: "rect", label: "Rectangle", key: "R", Icon: Square },
   { id: "ellipse", label: "Ellipse", key: "O", Icon: Circle },
   { id: "pen", label: "Pen", key: "P", Icon: Pen },
   { id: "highlight", label: "Highlight", key: "H", Icon: Highlighter },

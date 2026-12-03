@@ -2,7 +2,8 @@
 /* critique: one accent for state, inset panels instead of rules, Geist 400/500 only, gradients on brand plates only */
 @import "tailwindcss";
 @import "./tokens.css";
-@import "./brand.css";
+@import "../../tokens/key-utilities.css";
+@import "../../tokens/plate-utility.css";
 
 @custom-variant light (@media (prefers-color-scheme: light));
 
@@ -78,25 +79,12 @@
   max-width: var(--container-prose);
 }
 
-@utility plate {
-  background-color: var(--brand-plate-ground);
-  background-image:
-    radial-gradient(
-      60% 70% at 18% 0%,
-      color-mix(in oklab, var(--brand-plate-glow) var(--brand-plate-glow-strength), transparent),
-      transparent 70%
-    ),
-    radial-gradient(70% 80% at 92% 18%, var(--brand-plate-a), transparent 72%),
-    radial-gradient(80% 90% at 40% 110%, var(--brand-plate-b), transparent 70%),
-    linear-gradient(160deg, var(--brand-plate-c), var(--brand-plate-ground));
-}
-
 @utility sand {
   background-image: linear-gradient(
     135deg,
-    var(--brand-sand-a),
-    var(--brand-sand-b) 55%,
-    var(--brand-sand-c)
+    var(--brand-plate-sand-a),
+    var(--brand-plate-sand-b) 55%,
+    var(--brand-plate-sand-c)
   );
 }
 
@@ -121,81 +109,6 @@
   box-shadow: var(--elev-pop);
   overflow: hidden;
   background-color: var(--stage);
-}
-
-@utility key {
-  position: relative;
-  isolation: isolate;
-  background-color: transparent;
-  &::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    border-radius: inherit;
-    pointer-events: none;
-    background-color: var(--key-fill);
-    box-shadow: var(--key-shadow);
-    transition:
-      scale var(--dur-base) var(--ease-key),
-      filter var(--dur-base) var(--ease-key),
-      box-shadow var(--dur-base) var(--ease-key);
-  }
-  @media (hover: hover) and (pointer: fine) {
-    &:hover:not(:disabled)::before {
-      filter: var(--key-lit);
-    }
-  }
-  &:active:not(:disabled, [aria-haspopup])::before {
-    scale: 0.985;
-    transition-duration: var(--dur-press);
-  }
-  @media (prefers-reduced-motion: reduce) {
-    &::before {
-      transition: none;
-    }
-    &:active:not(:disabled)::before {
-      scale: 1;
-    }
-  }
-}
-
-@utility key-solid {
-  --key-fill: var(--ink-1);
-  --key-shadow: var(--elev-key);
-  --key-lit: brightness(1.06);
-  color: var(--canvas);
-  @media (prefers-color-scheme: light) {
-    --key-lit: brightness(1.25);
-  }
-}
-
-@utility key-soft {
-  --key-fill: var(--well);
-  --key-shadow: var(--elev-key-soft);
-  --key-lit: brightness(1.2);
-  color: var(--ink-1);
-  @media (prefers-color-scheme: light) {
-    --key-fill: var(--card);
-    --key-lit: brightness(0.97);
-  }
-}
-
-@utility key-line {
-  --key-fill: var(--canvas);
-  --key-shadow: var(--elev-key-line);
-  --key-lit: brightness(1.3);
-  color: var(--ink-1);
-  @media (prefers-color-scheme: light) {
-    --key-lit: brightness(0.97);
-  }
-}
-
-@utility key-accent {
-  --key-fill: var(--primary-fill);
-  --key-shadow: var(--elev-key-accent);
-  --key-lit: brightness(1.1);
-  color: var(--primary-foreground);
 }
 
 @utility kbd {

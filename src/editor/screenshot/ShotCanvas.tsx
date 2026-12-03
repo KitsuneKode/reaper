@@ -1,4 +1,6 @@
+import { ImageOff, RotateCcw } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
 import { useFitBox } from "../../hooks/useFitBox";
 import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../../lib/types";
 import { frameRadius, inkOn, needsRedactionCells, type RedactionCells } from "../annotations";
@@ -6,6 +8,7 @@ import { onBackdropImageReady } from "../composite";
 import { ShotPainter, shotFontsReady, type ShotSource } from "../shotRender";
 import { AnnotationShape, DraftOutline, SelectionOutline } from "./AnnotationShape";
 import type { ShotDrawing } from "./useShotDrawing";
+import type { ShotImageState } from "./useShotImage";
 
 export interface ShotDims {
   W: number;
@@ -19,6 +22,8 @@ export interface ShotDims {
 interface ShotCanvasProps {
   project: ScreenshotProject;
   source: ShotSource | null;
+  imageState: ShotImageState;
+  onRetryImage: () => void;
   cells: RedactionCells | null;
   dims: ShotDims;
   tool: AnnotationTool;
@@ -124,6 +129,8 @@ function useBackdropEpoch(kind: ScreenshotProject["backdrop"]["kind"]) {
 export function ShotCanvas({
   project,
   source,
+  imageState,
+  onRetryImage,
   cells,
   dims,
   tool,
@@ -194,6 +201,7 @@ export function ShotCanvas({
   return (
     <div
       ref={stageRef}
+      data-image={imageState}
       className="card stage relative flex h-59 shrink-0 items-center justify-center overflow-hidden sm:h-78 lg:h-auto lg:min-w-0 lg:flex-1"
     >
       <div className="relative" style={{ width: box.w, height: box.h }}>
@@ -249,6 +257,19 @@ export function ShotCanvas({
         </svg>
         <TextEditor drawing={drawing} dims={dims} color={editingColor} />
       </div>
+      {imageState === "failed" && (
+        <div className="shot-missing" role="alert">
+          <ImageOff strokeWidth={1.75} aria-hidden="true" />
+          <p className="shot-missing-title">Original screenshot unavailable</p>
+          <p className="shot-missing-body">
+            Your marks are kept. Put the file back in its folder, then retry.
+          </p>
+          <Button variant="secondary" size="sm" onClick={onRetryImage}>
+            <RotateCcw data-icon="inline-start" strokeWidth={1.75} />
+            Retry loading
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

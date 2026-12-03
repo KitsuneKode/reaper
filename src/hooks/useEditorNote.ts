@@ -27,7 +27,9 @@ export function useEditorNote(canReveal: boolean) {
               label: "Show in Files",
               run: () =>
                 void revealInFiles(path).catch((err) =>
-                  showToast(errorText(err, "Couldn’t open the folder"), { error: true }),
+                  showToast(errorText(err, "Couldn’t open the folder. Try again."), {
+                    error: true,
+                  }),
                 ),
             }
           : undefined,

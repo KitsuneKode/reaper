@@ -8,6 +8,7 @@ import type { VideoEdits } from "../useVideoEdits";
 import type { VideoPlayer } from "../useVideoPlayer";
 import type { VideoTasks } from "../useVideoTasks";
 import type { ZoomSelection } from "../useZoomSelection";
+import type { FilmSprite } from "../media";
 
 export interface InspectorContext {
   project: VideoProject;
@@ -17,7 +18,7 @@ export interface InspectorContext {
   player: VideoPlayer;
   camera: LiveCamera;
   tasks: VideoTasks;
-  frames: string[];
+  filmstrip: FilmSprite | null;
   format: FormatPreset | null;
   onFormat: (format: FormatPreset) => void;
   safeArea: boolean;

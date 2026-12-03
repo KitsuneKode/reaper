@@ -175,7 +175,7 @@ function ShortcutsSection() {
         {SHOT_SHORTCUTS.map(([label, keys]) => (
           <li key={label} className="row">
             <span>{label}</span>
-            <KbdGroup className="flex-wrap justify-end">
+            <KbdGroup className={keys.length > 5 ? "grid grid-cols-5" : "flex-wrap justify-end"}>
               {keys.map((k) => (
                 <Kbd key={k}>{k}</Kbd>
               ))}

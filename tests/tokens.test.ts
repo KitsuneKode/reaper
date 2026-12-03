@@ -4,9 +4,12 @@ import {
   oklchToRgba,
   renderCss,
   renderOverlay,
+  renderRust,
+  renderSite,
   springCurve,
   staleOutputs,
 } from "../scripts/gen-tokens";
+import { readFileSync } from "node:fs";
 import { legacyCounts, nativeTitleAttributes, ratchetErrors, scan } from "../scripts/token-ratchet";
 
 const tokens = loadTokens();
@@ -89,6 +92,52 @@ describe("design tokens", () => {
     const overlay = renderOverlay(tokens);
     expect(overlay).toContain("@define-color reaper_dark_primary rgb(104, 128, 248);");
     expect(overlay).toContain("@define-color reaper_light_primary");
+  });
+
+  test("the overlay gets warn and every glass role, in GTK CSS and in Rust", () => {
+    const glass = Object.keys(tokens.color.dark).filter((r) => r.startsWith("glass-"));
+    expect(glass.length).toBeGreaterThanOrEqual(7);
+    for (const role of ["warn", "primary-line", "danger-soft", ...glass]) {
+      expect(tokens.overlay).toContain(role);
+      expect(tokens.color.light[role]).toBeDefined();
+    }
+    const rust = renderRust(tokens);
+    for (const role of tokens.overlay) {
+      expect(
+        rust.match(new RegExp(`\\b${role.replaceAll("-", "_")}: TokenRgba \\{`, "g"))?.length,
+      ).toBe(2);
+    }
+    expect(rust).toContain("pub const DUR_EXIT_FAST_MS: u64 = 90;");
+  });
+
+  test("exits are one step faster than entries, and presses scale down a little", () => {
+    const d = tokens.duration;
+    expect([d["exit-fast"], d["exit-base"], d["exit-slow"]]).toEqual([90, 120, 180]);
+    expect(d["exit-fast"]).toBeLessThan(d.fast ?? 0);
+    expect(d["exit-slow"]).toBeLessThan(d.slow ?? 0);
+    expect(tokens.scale).toEqual({ press: 0.985, "press-ghost": 0.97 });
+  });
+
+  test("the studio and the site share the plate and the key values in both themes", () => {
+    const css = renderCss(tokens);
+    const site = renderSite(tokens);
+    for (const out of [css, site]) {
+      expect(out.match(/--brand-plate-a: oklch\(/g)?.length).toBe(2);
+      expect(out.match(/--key-soft-fill: /g)?.length).toBe(2);
+      expect(out).toContain("--scale-press: 0.985;");
+    }
+    expect(site).toContain("@media (prefers-color-scheme: light)");
+  });
+
+  test("the key utilities have no theme selector and the accent key uses the fill", () => {
+    const keys = readFileSync(new URL("../tokens/key-utilities.css", import.meta.url), "utf8");
+    expect(keys).not.toMatch(/data-theme|prefers-color-scheme/);
+    expect(keys).toMatch(/@utility key-accent \{\n {2}--key-fill: var\(--primary-fill\);/);
+    for (const css of ["../src/styles/app.css", "../site/app/globals.css"]) {
+      const src = readFileSync(new URL(css, import.meta.url), "utf8");
+      expect(src).toContain('@import "../../tokens/key-utilities.css";');
+      expect(src).not.toContain("@utility key");
+    }
   });
 
   test("generated files are up to date", () => {

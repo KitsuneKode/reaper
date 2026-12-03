@@ -44,22 +44,22 @@ export function LibrarySidebar(props: LibrarySidebarProps) {
     props.onToast(text, { error: true }),
   );
   const ready = capabilities.bridge_connected;
+  const engine = ready
+    ? "Engine ready"
+    : props.checkingEngine
+      ? "Checking connection…"
+      : "Engine offline";
 
   return (
     <Sidebar variant="inset" collapsible="icon">
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton
-              size="lg"
-              tooltip={ready ? "Reaper · engine ready" : "Reaper · engine starting"}
-            >
+            <SidebarMenuButton size="lg" tooltip={`Reaper · ${engine.toLowerCase()}`}>
               <BrandMark size={24} />
               <span className="flex min-w-0 flex-col leading-tight">
                 <span className="truncate font-medium">Reaper</span>
-                <span className="truncate text-2xs text-ink-3">
-                  {ready ? "Engine ready" : "Engine starting"}
-                </span>
+                <span className="truncate text-2xs text-ink-3">{engine}</span>
               </span>
               <span className="lib-engine ml-auto" data-ok={ready ? "true" : "false"} />
             </SidebarMenuButton>

@@ -37,7 +37,7 @@ export function WatermarkToggle({ on, onChange, disabled }: WatermarkToggleProps
           onClick={toggle}
         >
           <span className="wm-box" aria-hidden="true">
-            <Check className="wm-check" strokeWidth={2.5} />
+            <Check className="wm-check" strokeWidth={1.75} />
           </span>
           <span className="wm-label">
             Shot on <span className="wm-brand">REAPER</span>

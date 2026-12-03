@@ -9,7 +9,15 @@ import type { DashboardProps, Space } from "./types";
 
 type CaptureControlsProps = DashboardProps & { space: Space };
 
-function RecordingControls({ status, busy, onQuickRecord, onTogglePause }: DashboardProps) {
+const STOP_LABEL = { idle: "Stop", saving: "Saving…", failed: "Retry stop" } as const;
+
+function RecordingControls({
+  status,
+  busy,
+  stopState,
+  onQuickRecord,
+  onTogglePause,
+}: DashboardProps) {
   return (
     <div className="capture">
       <Hint label={status.paused ? "Resume" : "Pause"}>
@@ -24,7 +32,7 @@ function RecordingControls({ status, busy, onQuickRecord, onTogglePause }: Dashb
       </Hint>
       <Button variant="recording" disabled={busy} onClick={onQuickRecord}>
         {busy ? <Spinner data-icon="inline-start" /> : <span className="stop-glyph" />}
-        <span>Stop</span>
+        <span>{STOP_LABEL[stopState]}</span>
         <span className="mono tnum">{formatPillTimer(status.elapsed_ms)}</span>
       </Button>
     </div>
@@ -36,7 +44,7 @@ function PrimaryGlyph({ busy, record }: { busy: boolean; record: boolean }) {
   return record ? (
     <span className="rec-dot" aria-hidden="true" />
   ) : (
-    <Camera data-icon="inline-start" strokeWidth={1.9} />
+    <Camera data-icon="inline-start" strokeWidth={1.75} />
   );
 }
 
@@ -63,7 +71,7 @@ function IdleControls(props: CaptureControlsProps) {
           onClick={record ? onQuickRecord : onQuickScreenshot}
         >
           <PrimaryGlyph busy={busy} record={record} />
-          {record ? "Record" : "Capture"}
+          {record ? "Record" : "Screenshot"}
         </Button>
         <Popover>
           <PopoverTrigger
@@ -75,7 +83,7 @@ function IdleControls(props: CaptureControlsProps) {
               />
             }
           >
-            <ChevronDown strokeWidth={2} />
+            <ChevronDown strokeWidth={1.75} />
           </PopoverTrigger>
           <PopoverContent align="end" sideOffset={8} className="w-76">
             <CaptureMenu {...props} />
