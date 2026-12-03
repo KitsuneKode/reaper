@@ -2,6 +2,7 @@ import { ArrowLeft, Copy, Download, Redo2, ScanText, Undo2 } from "lucide-react"
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { BrandMark } from "../../components/Brand";
 import { Hint } from "../../components/hint";
 import { RevealButton } from "../../components/RevealButton";
 import { revealPathOf } from "../../lib/files";
@@ -33,6 +34,7 @@ function TaskButton({
   label,
   hint,
   icon,
+  unavailable,
   onClick,
 }: {
   task: ShotTask;
@@ -40,14 +42,15 @@ function TaskButton({
   primary?: boolean;
   label: string;
   hint?: string;
+  unavailable?: string | null;
   icon: ReactNode;
   onClick: () => void;
 }) {
   return (
-    <Hint label={hint ?? label} side="bottom">
+    <Hint label={unavailable ?? hint ?? label} side="bottom">
       <Button
         variant={primary ? "default" : "secondary"}
-        disabled={busy !== null}
+        disabled={busy !== null || Boolean(unavailable)}
         aria-busy={busy === task}
         aria-label={label}
         onClick={onClick}
@@ -74,6 +77,7 @@ export function ShotHeader({
   onRedo,
 }: ShotHeaderProps) {
   const marks = project.annotations.length;
+  const unavailable = output.imageReady ? null : "Waiting for the original screenshot";
   const sourcePath = canReveal ? revealPathOf(project) : null;
   return (
     <header className="flex h-11 shrink-0 items-center justify-between gap-2 pl-1 pr-1 md:gap-3">
@@ -89,6 +93,11 @@ export function ShotHeader({
             <ArrowLeft strokeWidth={1.75} />
           </Button>
         </Hint>
+        <BrandMark size={22} />
+        <span className="ve-crumb ve-hide-sm ml-0.5">Screenshots</span>
+        <span className="ve-crumb-sep ve-hide-sm" aria-hidden="true">
+          /
+        </span>
         <div className="flex min-w-0 flex-1 flex-col">
           <input
             aria-label="Title"
@@ -142,9 +151,10 @@ export function ShotHeader({
         <TaskButton
           task="ocr"
           busy={output.busy}
-          label="OCR"
-          hint="Extract text with OCR and copy"
+          label="Copy text"
+          hint="Copy text (OCR)"
           icon={<ScanText data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />}
+          unavailable={unavailable}
           onClick={() => void output.recognizeText()}
         />
         <TaskButton
@@ -153,6 +163,7 @@ export function ShotHeader({
           label="Save"
           hint="Save as PNG"
           icon={<Download data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />}
+          unavailable={unavailable}
           onClick={() => void output.exportImage(false)}
         />
         <TaskButton
@@ -161,7 +172,8 @@ export function ShotHeader({
           primary
           label="Copy"
           hint="Copy to clipboard"
-          icon={<Copy data-icon="inline-start" className="jiggle-icon" strokeWidth={2} />}
+          icon={<Copy data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />}
+          unavailable={unavailable}
           onClick={() => void output.exportImage(true)}
         />
       </div>

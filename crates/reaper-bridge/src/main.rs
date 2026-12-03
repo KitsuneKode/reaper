@@ -80,6 +80,18 @@ struct ExportPayload {
     accept_fallback_gaps: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct TranscribePayload {
+    #[serde(default)]
+    draft: bool,
+}
+
+#[derive(Deserialize)]
+struct CancelPayload {
+    #[serde(default)]
+    job: Option<u64>,
+}
+
 #[derive(Deserialize)]
 struct AudioMixPayload {
     project_id: String,
@@ -988,6 +1000,22 @@ fn project_peaks_json(vp: &VideoProject, media: &Path) -> Option<String> {
     generated.and_then(|path| read_confined_peaks(&path, media))
 }
 
+/// The take's filmstrip sprite and grid as the studio reads it: 200 with the grid, 503
+/// while it is being made (the studio asks again), 200 null when the take has no video.
+fn project_filmstrip_response(vp: &VideoProject, media: &Path) -> (u16, String) {
+    match reaper_core::filmstrip::ensure(vp, media) {
+        Ok(f) => (
+            200,
+            serde_json::to_string(&f).unwrap_or_else(|_| "null".into()),
+        ),
+        Err(reaper_core::filmstrip::FilmstripError::Busy) => (
+            503,
+            serde_json::json!({"error": "The filmstrip is still being made."}).to_string(),
+        ),
+        Err(reaper_core::filmstrip::FilmstripError::Unavailable) => (200, "null".into()),
+    }
+}
+
 fn wpctl_volume(target: &str) -> (f64, bool) {
     let Ok(out) = reaper_core::capture::pdeathsig_command("wpctl")
         .args(["get-volume", target])
@@ -1169,7 +1197,10 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
         {
             RequestLane::Heavy
         }
-        Method::Get if path.starts_with("/api/projects/") && path.ends_with("/peaks") => {
+        Method::Get
+            if path.starts_with("/api/projects/")
+                && (path.ends_with("/peaks") || path.ends_with("/filmstrip")) =>
+        {
             RequestLane::Heavy
         }
         _ => RequestLane::Control,
@@ -1198,14 +1229,37 @@ struct ExportTracker {
     job: u64,
     active: bool,
     project_id: Option<String>,
+    revision: Option<u64>,
+    preset: Option<ExportPreset>,
     progress: Option<ExportProgress>,
     outcome: Option<&'static str>,
     error: Option<String>,
     output_path: Option<String>,
+    size_bytes: Option<u64>,
+    fallback: bool,
+    fallback_gaps: Vec<reaper_core::render_plan::FallbackGap>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
 impl ExportTracker {
+    /// Job numbers start from the bridge's start time, so a job number never names two
+    /// exports across a bridge restart and a client can tell its job from a new one.
+    fn starting_at(first_job: u64) -> Self {
+        Self {
+            job: first_job,
+            ..Self::default()
+        }
+    }
+
+    /// The project revision and preset an export was asked for, kept on its job.
+    fn describe(&mut self, job: u64, revision: u64, preset: ExportPreset) {
+        if self.active && self.job == job {
+            self.revision = Some(revision);
+            self.preset = Some(preset);
+            self.seq = self.seq.saturating_add(1);
+        }
+    }
+
     fn begin(&mut self, project_id: &str) -> Option<(u64, Arc<AtomicBool>)> {
         if self.active {
             return None;
@@ -1224,9 +1278,14 @@ impl ExportTracker {
             stage: "starting".into(),
             bytes: 0,
         });
+        self.revision = None;
+        self.preset = None;
         self.outcome = None;
         self.error = None;
         self.output_path = None;
+        self.size_bytes = None;
+        self.fallback = false;
+        self.fallback_gaps.clear();
         self.cancel = Some(Arc::clone(&cancel));
         Some((self.job, cancel))
     }
@@ -1252,6 +1311,8 @@ impl ExportTracker {
             Ok(res) => {
                 self.outcome = Some("done");
                 self.output_path = Some(res.output_path.clone());
+                self.size_bytes = Some(res.size_bytes);
+                self.fallback = res.fallback;
             }
             Err(e) if e == EXPORT_CANCELLED => self.outcome = Some("cancelled"),
             Err(e) => {
@@ -1261,7 +1322,31 @@ impl ExportTracker {
         }
     }
 
-    fn request_cancel(&self) -> Option<u64> {
+    /// Like [`Self::finish`], keeping the effects a fallback export waits for consent on.
+    fn finish_checked(
+        &mut self,
+        job: u64,
+        result: Result<reaper_core::ExportResult, ExportFailure>,
+    ) {
+        let gaps = match &result {
+            Err(ExportFailure::NeedsConsent { gaps, .. }) => Some(gaps.clone()),
+            _ => None,
+        };
+        let result = result.map_err(|e| e.message());
+        let ours = self.active && self.job == job;
+        self.finish(job, &result);
+        if let (true, Some(gaps)) = (ours, gaps) {
+            self.outcome = Some("needs_consent");
+            self.fallback_gaps = gaps;
+        }
+    }
+
+    /// Cancels the running export, but only the one asked for when a job is named: a
+    /// cancel meant for a job that already ended never stops the next one.
+    fn request_cancel(&self, job: Option<u64>) -> Option<u64> {
+        if job.is_some_and(|j| j != self.job) {
+            return None;
+        }
         let flag = self.cancel.as_ref().filter(|_| self.active)?;
         flag.store(true, Ordering::Relaxed);
         Some(self.job)
@@ -1273,10 +1358,15 @@ impl ExportTracker {
             "job": self.job,
             "active": self.active,
             "project_id": self.project_id,
+            "revision": self.revision,
+            "preset": self.preset,
             "progress": self.progress,
             "outcome": self.outcome,
             "error": self.error,
             "output_path": self.output_path,
+            "size_bytes": self.size_bytes,
+            "fallback": self.fallback,
+            "fallback_gaps": self.fallback_gaps,
         })
     }
 }
@@ -1462,6 +1552,12 @@ fn epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn random_hex(byte_len: usize) -> Result<String, String> {
@@ -1693,6 +1789,36 @@ fn json_ok<T: serde::Serialize>(
             origin,
         ),
     }
+}
+
+fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+}
+
+fn theme_word(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "dark" => Some("dark"),
+        "light" => Some("light"),
+        _ => None,
+    }
+}
+
+/// The desktop's light or dark mode for the studio's Auto theme: the adapter's
+/// `reaper/appearance.json`, else kuwai's `kuwai/theme` word, the same order the overlay
+/// reads. None when neither says, and the studio then follows the system's colour scheme.
+fn desktop_appearance(state: &Path) -> Option<&'static str> {
+    let adapter = std::fs::read_to_string(state.join("reaper/appearance.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| v.get("mode")?.as_str().and_then(theme_word));
+    adapter.or_else(|| {
+        std::fs::read_to_string(state.join("kuwai/theme"))
+            .ok()
+            .and_then(|text| theme_word(&text))
+    })
 }
 
 fn resolve_dist_dir() -> Option<PathBuf> {
@@ -2834,12 +2960,19 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 .trim_start_matches("/api/projects/")
                 .trim_end_matches("/transcribe");
             let projects = projects_dir();
+            let draft = serde_json::from_str::<TranscribePayload>(&body)
+                .unwrap_or_default()
+                .draft;
             match load_project(&projects, id) {
                 Ok(ReaperProject::Video(v)) => match transcribe_video_project(&v) {
                     Ok(cues) if cues.is_empty() => json_response(
                         422,
                         serde_json::json!({"error": "No speech was recognized; your captions were left unchanged"})
                             .to_string(),
+                        origin_ref,
+                    ),
+                    Ok(cues) if draft => json_ok(
+                        &serde_json::json!({"captions": cues, "draft": true}),
                         origin_ref,
                     ),
                     Ok(cues) => match publish_captions(&projects, &v, &cues) {
@@ -2904,11 +3037,19 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                             return;
                         }
                     };
+                    state
+                        .export_tracker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .describe(job, v.revision, payload.options.preset);
                     let st_bg = Arc::clone(&state);
                     let opts_bg = payload.options;
+                    let accept_gaps = payload.accept_fallback_gaps;
                     let project_id = v.id.clone();
+                    let revision = v.revision;
+                    let preset = opts_bg.preset;
                     std::thread::spawn(move || {
-                        let export_res = export_video_with_progress(&v, &opts_bg, &cancel, |progress| {
+                        let checked = export_video_checked(&v, &opts_bg, accept_gaps, &cancel, |progress| {
                             st_bg
                                 .export_tracker
                                 .lock()
@@ -2919,7 +3060,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                             .export_tracker
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .finish(job, &export_res);
+                            .finish_checked(job, checked);
                     });
                     json_response(
                         202,
@@ -2927,6 +3068,8 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                             "job": job,
                             "active": true,
                             "project_id": project_id,
+                            "revision": revision,
+                            "preset": preset,
                         })
                         .to_string(),
                         origin_ref,
@@ -2937,14 +3080,19 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
         (Method::Post, "/api/export/cancel") => {
+            let asked = serde_json::from_str::<CancelPayload>(&body).ok().and_then(|c| c.job);
             let job = state
                 .export_tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .request_cancel();
+                .request_cancel(asked);
             json_ok(&serde_json::json!({"cancelled": job.is_some(), "job": job}), origin_ref)
         }
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
+        (Method::Get, "/api/appearance") => json_ok(
+            &serde_json::json!({"mode": state_home().as_deref().and_then(desktop_appearance)}),
+            origin_ref,
+        ),
         (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
         (Method::Get, p)
             if p.starts_with("/api/projects/")
@@ -3003,6 +3151,19 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                     project_peaks_json(&vp, &media_dir()).unwrap_or_else(|| "null".into()),
                     origin_ref,
                 ),
+                Ok(_) => json_response(200, "null".into(), origin_ref),
+                Err(e) => json_response(404, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+            }
+        }
+        (Method::Get, p) if p.starts_with("/api/projects/") && p.ends_with("/filmstrip") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/filmstrip");
+            match load_project(&projects_dir(), id) {
+                Ok(ReaperProject::Video(vp)) => {
+                    let (status, body) = project_filmstrip_response(&vp, &media_dir());
+                    json_response(status, body, origin_ref)
+                }
                 Ok(_) => json_response(200, "null".into(), origin_ref),
                 Err(e) => json_response(404, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
             }
@@ -3878,7 +4039,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         catalog_seq: AtomicU64::new(1),
         open_state: Mutex::new(OpenState::default()),
         status_events: Mutex::new(StatusEvents::default()),
-        export_tracker: Mutex::new(ExportTracker::default()),
+        export_tracker: Mutex::new(ExportTracker::starting_at(epoch_millis())),
         admission: Mutex::new(()),
         mic_meter: MicMeter::new(),
     });
@@ -4071,6 +4232,27 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_desktop_appearance_comes_from_the_adapter_then_kuwai() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("reaper-appearance-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("reaper")).unwrap();
+        std::fs::create_dir_all(dir.join("kuwai")).unwrap();
+        assert_eq!(desktop_appearance(&dir), None);
+        std::fs::write(dir.join("kuwai/theme"), "light\n").unwrap();
+        assert_eq!(desktop_appearance(&dir), Some("light"));
+        std::fs::write(dir.join("reaper/appearance.json"), r#"{"mode":"dark"}"#).unwrap();
+        assert_eq!(desktop_appearance(&dir), Some("dark"));
+        std::fs::write(dir.join("reaper/appearance.json"), r#"{"mode":"sepia"}"#).unwrap();
+        assert_eq!(desktop_appearance(&dir), Some("light"));
+        std::fs::write(dir.join("kuwai/theme"), "<b>dark</b>").unwrap();
+        assert_eq!(desktop_appearance(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4572,7 +4754,7 @@ mod tests {
     #[test]
     fn export_tracker_serializes_jobs_and_ignores_stale_updates() {
         let mut t = ExportTracker::default();
-        assert_eq!(t.request_cancel(), None);
+        assert_eq!(t.request_cancel(None), None);
         let (job, cancel) = t.begin("a").unwrap();
         assert!(
             t.begin("b").is_none(),
@@ -4586,7 +4768,7 @@ mod tests {
         t.update(job, progress(40));
         assert_eq!(t.event()["progress"]["frame"], 40);
 
-        assert_eq!(t.request_cancel(), Some(job));
+        assert_eq!(t.request_cancel(None), Some(job));
         assert!(cancel.load(Ordering::Relaxed));
         let seq = t.seq;
         t.finish(job, &Err(EXPORT_CANCELLED.into()));
@@ -4594,7 +4776,11 @@ mod tests {
         let ev = t.event();
         assert_eq!(ev["active"], false);
         assert_eq!(ev["outcome"], "cancelled");
-        assert_eq!(t.request_cancel(), None, "cancel after finish is a no-op");
+        assert_eq!(
+            t.request_cancel(None),
+            None,
+            "cancel after finish is a no-op"
+        );
         t.update(job, progress(99));
         assert_eq!(t.event()["progress"]["frame"], 40);
 
@@ -4654,6 +4840,19 @@ mod tests {
             .unwrap()
             .begin("fixture")
             .unwrap();
+        let other = format!(r#"{{"job":{}}}"#, job + 1);
+        let stale = cancel
+            .replace(
+                "Content-Length: 2",
+                &format!("Content-Length: {}", other.len()),
+            )
+            .replace("\r\n\r\n{}", &format!("\r\n\r\n{other}"));
+        let missed = serve_one(&state, &server, &stale);
+        assert!(missed.contains(r#""cancelled":false"#), "{missed}");
+        assert!(
+            !flag.load(Ordering::Relaxed),
+            "a cancel for another job stops nothing"
+        );
         let running = serve_one(&state, &server, cancel);
         assert!(running.contains(r#""cancelled":true"#), "{running}");
         assert!(running.contains(&format!(r#""job":{job}"#)));
@@ -4913,6 +5112,25 @@ mod tests {
     }
 
     #[test]
+    fn a_filmstrip_is_made_on_the_heavy_lane_and_a_take_without_video_gets_null() {
+        let base = scratch("reaper-filmstrip-test");
+        let media = base.0.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let none = peaks_fixture("vid_f", &base.0.join("missing.mp4"), None);
+        assert_eq!(
+            project_filmstrip_response(&none, &media),
+            (200, "null".into())
+        );
+        let traversal = peaks_fixture("../vid", &base.0.join("missing.mp4"), None);
+        assert_eq!(project_filmstrip_response(&traversal, &media).1, "null");
+        assert_eq!(
+            request_lane(&Method::Get, "/api/projects/vid_f/filmstrip"),
+            RequestLane::Heavy,
+            "a filmstrip pass must not tie up a control worker"
+        );
+    }
+
+    #[test]
     fn mic_meter_levels_are_bounded_and_smoothed() {
         let silence = [0u8; 800];
         assert_eq!(mic_block_levels(&silence, 0.0, 0.0), (0.0, 0.0));
@@ -5022,16 +5240,91 @@ mod tests {
     }
 
     #[test]
+    fn a_transcription_is_saved_unless_the_studio_asks_for_a_draft() {
+        let parse = |body: &str| {
+            serde_json::from_str::<TranscribePayload>(body)
+                .unwrap_or_default()
+                .draft
+        };
+        assert!(!parse("{}"));
+        assert!(!parse(""));
+        assert!(!parse("not json"));
+        assert!(parse(r#"{"draft":true}"#));
+    }
+
+    #[test]
+    fn a_cancel_names_its_job_and_never_stops_the_next_one() {
+        let mut t = ExportTracker::starting_at(1_700_000_000_000);
+        let (first, first_flag) = t.begin("a").unwrap();
+        assert!(
+            first > 1_700_000_000_000,
+            "job numbers start from the bridge's start time"
+        );
+        t.describe(first, 7, ExportPreset::Sharp);
+        let ev = t.event();
+        assert_eq!(ev["revision"], 7);
+        assert_eq!(ev["preset"], "sharp");
+        t.finish(first, &Err("encoder exploded".into()));
+        let (second, second_flag) = t.begin("b").unwrap();
+        assert_eq!(t.event()["revision"], serde_json::Value::Null);
+        assert_eq!(
+            t.request_cancel(Some(first)),
+            None,
+            "a late cancel for the old job"
+        );
+        assert!(!second_flag.load(Ordering::Relaxed));
+        assert!(!first_flag.load(Ordering::Relaxed));
+        assert_eq!(t.request_cancel(Some(second)), Some(second));
+        assert!(second_flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_export_that_needs_consent_names_what_it_would_leave_out() {
+        let mut t = ExportTracker::default();
+        let (job, _) = t.begin("a").unwrap();
+        let gaps = vec![reaper_core::render_plan::FallbackGap {
+            id: "tilt",
+            label: "3D tilt",
+        }];
+        t.finish_checked(
+            job,
+            Err(ExportFailure::NeedsConsent {
+                gpu_error: None,
+                gaps,
+            }),
+        );
+        let ev = t.event();
+        assert_eq!(ev["active"], false);
+        assert_eq!(ev["outcome"], "needs_consent");
+        assert_eq!(ev["fallback_gaps"][0]["label"], "3D tilt");
+        let (next, _) = t.begin("a").unwrap();
+        t.finish_checked(
+            next,
+            Ok(reaper_core::ExportResult {
+                output_path: "/out.mp4".into(),
+                size_bytes: 42,
+                preset: ExportPreset::Share,
+                fallback: true,
+            }),
+        );
+        let ev = t.event();
+        assert_eq!(ev["outcome"], "done");
+        assert_eq!(ev["size_bytes"], 42);
+        assert_eq!(ev["fallback"], true);
+        assert_eq!(ev["fallback_gaps"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
     fn export_cancel_closes_once_the_export_reports_done() {
         let mut tracker = ExportTracker::default();
         let (job, flag) = tracker.begin("fixture").unwrap();
         tracker.update(job, progress(50));
-        assert_eq!(tracker.request_cancel(), Some(job));
+        assert_eq!(tracker.request_cancel(None), Some(job));
         flag.store(false, Ordering::Relaxed);
         let mut done = progress(100);
         done.stage = "done".into();
         tracker.update(job, done);
-        assert_eq!(tracker.request_cancel(), None);
+        assert_eq!(tracker.request_cancel(None), None);
         assert!(!flag.load(Ordering::Relaxed));
     }
 }

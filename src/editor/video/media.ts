@@ -1,18 +1,21 @@
 import { drawDemoStudioFrame } from "../../lib/artwork";
-import { fetchProjectPeaks, mediaUrl } from "../../lib/bridge";
+import { fetchProjectFilmstrip, fetchProjectPeaks, mediaUrl } from "../../lib/bridge";
 import { DEMO_SILENCES } from "../../lib/presets";
-import type { VideoProject } from "../../lib/types";
-import { clampAspect, filmTimes } from "./timeline";
+import type { FilmstripGrid, VideoProject } from "../../lib/types";
+import type { PreviewQuality } from "./previewSettings";
 
-const FILM_THUMB_H = 72;
 const MAX_DECODE_MS = 10 * 60 * 1000;
-const SEEK_TIMEOUT_MS = 4000;
 
-export function videoSources(project: VideoProject, mixRev: number) {
+/** What the preview plays. Full quality plays the original recording and the camera file. */
+export function videoSources(project: VideoProject, mixRev: number, quality: PreviewQuality) {
   const demo = Boolean(project.demo_mode);
+  const full = quality === "full";
   const mixUrl = demo ? null : mediaUrl(project.preview_audio_path);
-  const videoSrc = demo ? null : mediaUrl(project.proxy_path || project.video_path);
-  const packedSrc = demo || !project.webcam_path ? null : mediaUrl(project.preview_video?.path);
+  const videoSrc = demo
+    ? null
+    : mediaUrl(full ? project.video_path : project.proxy_path || project.video_path);
+  const packedSrc =
+    demo || full || !project.webcam_path ? null : mediaUrl(project.preview_video?.path);
   return {
     videoSrc,
     playbackSrc: packedSrc ?? videoSrc,
@@ -93,115 +96,144 @@ export async function loadPeaks(
   return decodePeaks(videoSrc, signal).catch(() => null);
 }
 
-function grabFrame(canvas: HTMLCanvasElement): string | null {
+/** Same grid as the bridge makes (crates/reaper-core/src/filmstrip.rs). */
+const SPRITE_TILE_W = 160;
+const SPRITE_COLS = 10;
+const SPRITE_MAX_TILES = 300;
+const SPRITE_MIN_INTERVAL_MS = 500;
+
+/** A decoded sprite and the bytes CSS paints it from; the caller makes (and frees) the URL. */
+export interface FilmSpriteSource {
+  /** What the hover card draws a tile from. */
+  image: CanvasImageSource;
+  blob: Blob | null;
+  dataUrl: string | null;
+  cols: number;
+  count: number;
+  tileW: number;
+  tileH: number;
+  intervalMs: number;
+}
+
+export interface FilmSprite extends FilmSpriteSource {
+  /** What CSS paints the tiles from. */
+  url: string;
+}
+
+export function spriteGrid(
+  width: number,
+  height: number,
+  durationMs: number,
+): Omit<FilmstripGrid, "path"> {
+  const interval = Math.max(SPRITE_MIN_INTERVAL_MS, Math.ceil(durationMs / SPRITE_MAX_TILES));
+  const count = Math.max(1, Math.min(SPRITE_MAX_TILES, Math.ceil(durationMs / interval)));
+  const raw = Math.max(2, Math.round((SPRITE_TILE_W * Math.max(1, height)) / Math.max(1, width)));
+  const tileH = Math.min(320, Math.max(32, raw + (raw % 2)));
+  const cols = Math.min(SPRITE_COLS, count);
+  return {
+    cols,
+    rows: Math.ceil(count / cols),
+    count,
+    tile_w: SPRITE_TILE_W,
+    tile_h: tileH,
+    interval_ms: interval,
+  };
+}
+
+/** The tile closest to `ms`. */
+export function spriteTileAt(sprite: Pick<FilmSprite, "count" | "intervalMs">, ms: number): number {
+  const i = Math.round(Math.max(0, ms) / Math.max(1, sprite.intervalMs));
+  return Math.min(sprite.count - 1, i);
+}
+
+export function spriteTileRect(
+  sprite: Pick<FilmSprite, "cols" | "tileW" | "tileH">,
+  index: number,
+): [number, number, number, number] {
+  const col = index % sprite.cols;
+  const row = Math.floor(index / sprite.cols);
+  return [col * sprite.tileW, row * sprite.tileH, sprite.tileW, sprite.tileH];
+}
+
+/** Paints tile `index` to cover a `w`×`h` box, centred, as a CSS background. */
+export function spriteTileStyle(
+  sprite: Pick<FilmSprite, "url" | "cols" | "count" | "tileW" | "tileH">,
+  index: number,
+  w: number,
+  h: number,
+): { backgroundImage: string; backgroundSize: string; backgroundPosition: string } {
+  const s = Math.max(w / sprite.tileW, h / sprite.tileH);
+  const rows = Math.ceil(sprite.count / sprite.cols);
+  const [x, y] = spriteTileRect(sprite, index);
+  const dx = (w - sprite.tileW * s) / 2 - x * s;
+  const dy = (h - sprite.tileH * s) / 2 - y * s;
+  return {
+    backgroundImage: `url(${sprite.url})`,
+    backgroundSize: `${sprite.cols * sprite.tileW * s}px ${rows * sprite.tileH * s}px`,
+    backgroundPosition: `${dx}px ${dy}px`,
+  };
+}
+
+function demoSprite(width: number, height: number, durationMs: number): FilmSpriteSource | null {
+  const grid = spriteGrid(width, height, durationMs);
+  const canvas = document.createElement("canvas");
+  canvas.width = grid.cols * grid.tile_w;
+  canvas.height = grid.rows * grid.tile_h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const tile = document.createElement("canvas");
+  tile.width = grid.tile_w;
+  tile.height = grid.tile_h;
+  const tctx = tile.getContext("2d");
+  if (!tctx) return null;
+  for (let i = 0; i < grid.count; i++) {
+    drawDemoStudioFrame(tctx, grid.tile_w, grid.tile_h, i * grid.interval_ms);
+    const [x, y] = spriteTileRect({ cols: grid.cols, tileW: grid.tile_w, tileH: grid.tile_h }, i);
+    ctx.drawImage(tile, x, y);
+  }
+  let dataUrl: string;
   try {
-    return canvas.toDataURL("image/jpeg", 0.72);
+    dataUrl = canvas.toDataURL("image/jpeg", 0.8);
   } catch {
     return null;
   }
+  return {
+    image: canvas,
+    blob: null,
+    dataUrl,
+    cols: grid.cols,
+    count: grid.count,
+    tileW: grid.tile_w,
+    tileH: grid.tile_h,
+    intervalMs: grid.interval_ms,
+  };
 }
 
-function renderDemoFilmstrip(tw: number, th: number, times: number[]): string[] {
-  const canvas = document.createElement("canvas");
-  canvas.width = tw;
-  canvas.height = th;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return [];
-  const out: string[] = [];
-  for (const t of times) {
-    drawDemoStudioFrame(ctx, tw, th, t);
-    const url = grabFrame(canvas);
-    if (!url) break;
-    out.push(url);
-  }
-  return out;
-}
-
-function seekVideo(v: HTMLVideoElement, ms: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const finish = (ok: boolean) => {
-      window.clearTimeout(timer);
-      v.removeEventListener("seeked", onSeeked);
-      v.removeEventListener("error", onError);
-      resolve(ok);
-    };
-    const onSeeked = () => finish(true);
-    const onError = () => finish(false);
-    const timer = window.setTimeout(() => finish(false), SEEK_TIMEOUT_MS);
-    v.addEventListener("seeked", onSeeked);
-    v.addEventListener("error", onError);
-    v.currentTime = ms / 1000;
-  });
-}
-
-function whenLoaded(v: HTMLVideoElement): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (v.readyState >= 1) {
-      resolve();
-      return;
-    }
-    v.addEventListener("loadeddata", () => resolve(), { once: true });
-    v.addEventListener("error", () => resolve(), { once: true });
-  });
-}
-
-async function grabFrames(
-  v: HTMLVideoElement,
-  canvas: HTMLCanvasElement,
-  ctx: CanvasRenderingContext2D,
-  times: number[],
-  signal: AbortSignal,
-): Promise<string[]> {
-  const out: string[] = [];
-  for (const t of times) {
-    if (signal.aborted) return [];
-    const ok = await seekVideo(v, t);
-    if (signal.aborted) return [];
-    if (!ok || v.videoWidth === 0) continue;
-    ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-    const url = grabFrame(canvas);
-    if (!url) break;
-    out.push(url);
-  }
-  return out;
-}
-
-async function extractVideoFilmstrip(
-  videoSrc: string,
-  times: number[],
-  tw: number,
-  th: number,
-  signal: AbortSignal,
-): Promise<string[]> {
-  const canvas = document.createElement("canvas");
-  canvas.width = tw;
-  canvas.height = th;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return [];
-  const v = document.createElement("video");
-  v.crossOrigin = "anonymous";
-  v.muted = true;
-  v.playsInline = true;
-  v.preload = "auto";
-  v.src = videoSrc;
-  try {
-    await whenLoaded(v);
-    return await grabFrames(v, canvas, ctx, times, signal);
-  } finally {
-    v.removeAttribute("src");
-    v.load();
-  }
-}
-
+/**
+ * The take's filmstrip sprite, made once by the bridge (one ffmpeg pass), downloaded once
+ * and decoded once here; the strip, the clip thumbnail and the hover card all read it.
+ */
 export async function loadFilmstrip(
-  project: Pick<VideoProject, "width" | "height" | "duration_ms" | "demo_mode">,
-  videoSrc: string | null,
+  project: Pick<VideoProject, "id" | "width" | "height" | "duration_ms" | "demo_mode">,
   signal: AbortSignal,
-): Promise<string[]> {
-  const th = FILM_THUMB_H;
-  const tw = Math.round(th * clampAspect(project.width, project.height));
-  const times = filmTimes(project.duration_ms);
-  if (project.demo_mode) return renderDemoFilmstrip(tw, th, times);
-  if (!videoSrc) return [];
-  return extractVideoFilmstrip(videoSrc, times, tw, th, signal);
+): Promise<FilmSpriteSource | null> {
+  if (project.demo_mode) return demoSprite(project.width, project.height, project.duration_ms);
+  const grid = await fetchProjectFilmstrip(project.id, signal);
+  const remote = grid ? mediaUrl(grid.path) : null;
+  if (!grid || !remote || signal.aborted) return null;
+  const res = await window.fetch(remote, { signal }).catch(() => null);
+  if (!res?.ok || signal.aborted) return null;
+  const blob = await res.blob();
+  const image = await createImageBitmap(blob).catch(() => null);
+  if (!image || signal.aborted) return null;
+  return {
+    image,
+    blob,
+    dataUrl: null,
+    cols: grid.cols,
+    count: grid.count,
+    tileW: grid.tile_w,
+    tileH: grid.tile_h,
+    intervalMs: grid.interval_ms,
+  };
 }

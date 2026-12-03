@@ -1,3 +1,4 @@
+import type { StopState } from "../../hooks/useCaptureActions";
 import type { LibrarySpace } from "../../lib/files";
 import type {
   CaptureCapabilities,
@@ -6,6 +7,7 @@ import type {
   ReaperProject,
   RecordingStatus,
   ThemeMode,
+  ThemePref,
 } from "../../lib/types";
 
 export type Space = LibrarySpace;
@@ -17,6 +19,8 @@ export interface DashboardProps {
   capabilities: CaptureCapabilities;
   status: RecordingStatus;
   busy: boolean;
+  /** A stop in flight ("saving") or one that failed and can be retried. */
+  stopState: StopState;
   windows: HyprWindow[];
   source: CaptureSource;
   selectedWindow: string | null;
@@ -24,9 +28,11 @@ export interface DashboardProps {
   webcamEnabled: boolean;
   autoZoom: boolean;
   theme: ThemeMode;
+  themePref: ThemePref;
   checkingEngine: boolean;
   lastExportPath: string | null;
   onThemeChange: (t: ThemeMode) => void;
+  onThemePrefChange: (p: ThemePref) => void;
   onRetryEngine: () => void;
   onSourceChange: (s: CaptureSource) => void;
   onSelectWindow: (addr: string | null) => void;

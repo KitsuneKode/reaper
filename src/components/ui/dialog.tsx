@@ -1,5 +1,8 @@
 import * as React from "react";
 import { Dialog as DialogPrimitive } from "@animate-ui/react/primitives/base-ui/dialog";
+import { Dialog as BaseDialog } from "@base-ui/react/dialog";
+import { m } from "motion/react";
+import { DURATION_S, EASE } from "@/lib/motionTokens";
 import { cn } from "@/lib/utils";
 
 import { Button } from "@/components/ui/button";
@@ -31,19 +34,41 @@ function DialogOverlay({ className, ...props }: DialogPrimitive.Backdrop.Props) 
   );
 }
 
+const FADE_IN = { duration: DURATION_S.base, ease: EASE.out };
+const FADE_OUT = { duration: DURATION_S.fast, ease: EASE.out };
+const INSTANT = { duration: 0 };
+
+/**
+ * A pointer-opened dialog fades in 180 ms and out 120 ms and never moves or blurs, so
+ * reduced motion changes nothing. A keyboard-opened one ("instant") is there on the
+ * next frame and gone on the next.
+ */
 function DialogContent({
   className,
   children,
   showCloseButton = true,
+  entrance = "fade",
   ...props
-}: DialogPrimitive.Popup.Props & {
+}: BaseDialog.Popup.Props & {
   showCloseButton?: boolean;
+  entrance?: "fade" | "instant";
 }) {
+  const instant = entrance === "instant";
+  const enter = instant ? INSTANT : FADE_IN;
+  const exit = instant ? INSTANT : FADE_OUT;
   return (
     <DialogPortal>
-      <DialogOverlay />
-      <DialogPrimitive.Popup
+      <DialogOverlay transition={enter} exitTransition={exit} />
+      <BaseDialog.Popup
         data-slot="dialog-content"
+        data-entrance={entrance}
+        render={
+          <m.div
+            initial={instant ? false : { opacity: 0 }}
+            animate={{ opacity: 1, transition: enter }}
+            exit={{ opacity: 0, transition: exit }}
+          />
+        }
         className={cn(
           "fixed top-1/2 left-1/2 z-50 grid w-11/12 max-w-sm -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-line-strong outline-none",
           className,
@@ -60,7 +85,7 @@ function DialogContent({
             <span className="sr-only">Close</span>
           </DialogPrimitive.Close>
         )}
-      </DialogPrimitive.Popup>
+      </BaseDialog.Popup>
     </DialogPortal>
   );
 }

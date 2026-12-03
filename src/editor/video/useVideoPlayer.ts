@@ -8,9 +8,12 @@ import {
   speedAtSourceMs,
 } from "../../lib/spring";
 import { cameraTimeMs } from "../../lib/cameraSync";
+import { monitorsInUse } from "../../lib/monitorTransition";
 import type { CameraSync, VideoProject } from "../../lib/types";
 import { effectiveWatermark } from "../../lib/watermark";
-import { drawVideoComposite, onBackdropImageReady } from "../composite";
+import { readJsonPref, writeJsonPref } from "../../lib/prefs";
+import { drawRawFrame, drawVideoComposite, onBackdropImageReady } from "../composite";
+import { FRAME_CLOCK_KEY, formatFrameTimecode } from "./previewSettings";
 import { SHUTTLE_MAX } from "./constants";
 import { shouldForgetPlayhead } from "./projectEdits";
 import {
@@ -54,12 +57,39 @@ function eachMonitor(
   videos: MonitorVideos,
   project: Pick<VideoProject, "monitor_tracks">,
   sourceMs: number,
-  fn: (v: HTMLVideoElement, trackMs: number) => void,
+  fn: (v: HTMLVideoElement, trackMs: number, name: string) => void,
 ) {
   const tracks = new Map(project.monitor_tracks?.map((t) => [t.name, t]));
   for (const [name, v] of Object.entries(videos)) {
-    if (v) fn(v, monitorTrackMs(sourceMs, tracks.get(name)));
+    if (v) fn(v, monitorTrackMs(sourceMs, tracks.get(name)), name);
   }
+}
+
+/** Plays and aligns the monitor videos the preview draws now or within MONITOR_PRESTART_MS. */
+function playMonitorsInUse(
+  videos: MonitorVideos,
+  project: VideoProject,
+  sourceMs: number,
+  slopMs: number,
+) {
+  const inUse = monitorsInUse(project, sourceMs);
+  eachMonitor(videos, project, sourceMs, (mv, trackMs, name) => {
+    if (!inUse.has(name)) {
+      if (!mv.paused) mv.pause();
+      return;
+    }
+    if (mv.readyState < 1) return;
+    alignMedia(mv, trackMs, slopMs);
+    if (mv.paused) playQuietly(mv);
+  });
+}
+
+/** Seeks only the monitor videos the preview draws at (or just after) `sourceMs`. */
+function seekMonitorsInUse(videos: MonitorVideos, project: VideoProject, sourceMs: number) {
+  const inUse = monitorsInUse(project, sourceMs);
+  eachMonitor(videos, project, sourceMs, (mv, trackMs, name) => {
+    if (inUse.has(name) && mv.readyState >= 1) mv.currentTime = trackMs / 1000;
+  });
 }
 
 function playQuietly(el: HTMLMediaElement) {
@@ -211,6 +241,14 @@ export function useVideoPlayer({
   const [muted, setMuted] = useState(false);
   const [shuttleState, setShuttleState] = useState<ShuttleState>(IDLE_SHUTTLE);
   const { value: osd, show: showOsd } = useFlash<string>();
+  const [frameClock, setFrameClockState] = useState(() =>
+    readJsonPref(FRAME_CLOCK_KEY, (v): v is boolean => typeof v === "boolean", false),
+  );
+  const frameClockRef = useRef(frameClock);
+  const [comparing, setComparing] = useState(false);
+  const compareRef = useRef(false);
+  /** Composite frames drawn so far, for the stats panel's preview fps. */
+  const drawCountRef = useRef(0);
   const buffering = useDelayedFlag(SPINNER_DELAY_MS);
 
   const projectRef = useRef(project);
@@ -248,6 +286,11 @@ export function useVideoPlayer({
   const drawFrame = useCallback((p: VideoProject, aiming: boolean, ms: number) => {
     const c = canvasRef.current;
     if (!c || c.width === 0) return;
+    drawCountRef.current += 1;
+    if (compareRef.current) {
+      drawRawFrame(c, videoRef.current);
+      return;
+    }
     drawVideoComposite(
       c,
       aiming ? { ...p, zooms: [] } : p,
@@ -279,7 +322,10 @@ export function useVideoPlayer({
       const x = (ms / Math.max(1, p.duration_ms)) * trackWidthRef.current;
       followPlayhead(x);
       if (playheadElRef.current) playheadElRef.current.style.transform = `translate3d(${x}px,0,0)`;
-      if (timecodeElRef.current) timecodeElRef.current.textContent = formatTimecode(ms);
+      if (timecodeElRef.current)
+        timecodeElRef.current.textContent = frameClockRef.current
+          ? formatFrameTimecode(ms, p.fps)
+          : formatTimecode(ms);
       const ch = chapterTitleAt(ms, p.chapters, p.zooms);
       if (ch === chapterRef.current) return;
       chapterRef.current = ch;
@@ -315,9 +361,7 @@ export function useVideoPlayer({
       playheadRef.current = clamped;
       const vid = videoRef.current;
       if (vid && vid.readyState >= 1) vid.currentTime = clamped / 1000;
-      eachMonitor(monitorVideosRef.current, projectRef.current, clamped, (mv, trackMs) => {
-        if (mv.readyState >= 1) mv.currentTime = trackMs / 1000;
-      });
+      seekMonitorsInUse(monitorVideosRef.current, projectRef.current, clamped);
       alignWebcam(webcamVideoRef.current, projectRef.current.camera_sync, clamped, 0.001);
       syncMixAudio(clamped, true);
       renderAt(clamped);
@@ -649,10 +693,7 @@ export function useVideoPlayer({
       syncMixAudio(at);
       playQuietly(mix);
     }
-    eachMonitor(monitors, projectRef.current, at, (mv, trackMs) => {
-      alignMedia(mv, trackMs, 120);
-      playQuietly(mv);
-    });
+    playMonitorsInUse(monitors, projectRef.current, at, 120);
   }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio, playbackRate]);
 
   useEffect(() => {
@@ -688,9 +729,7 @@ export function useVideoPlayer({
       }
       playheadRef.current = next;
       syncMixAudio(next);
-      eachMonitor(monitorVideosRef.current, p, next, (mv, trackMs) => {
-        if (mv.readyState >= 1) alignMedia(mv, trackMs, 150);
-      });
+      playMonitorsInUse(monitorVideosRef.current, p, next, 150);
       followWebcam(
         webcamVideoRef.current,
         p.camera_sync,
@@ -779,6 +818,27 @@ export function useVideoPlayer({
     };
   }, [persistPlayhead]);
 
+  const setFrameClock = useCallback(
+    (on: boolean) => {
+      frameClockRef.current = on;
+      setFrameClockState(on);
+      writeJsonPref(FRAME_CLOCK_KEY, on);
+      syncUi(playheadRef.current);
+    },
+    [syncUi],
+  );
+
+  /** Holds the original recording on screen in place of the edit, for an A/B look. */
+  const setCompare = useCallback(
+    (on: boolean) => {
+      if (compareRef.current === on) return;
+      compareRef.current = on;
+      setComparing(on);
+      renderAt(playheadRef.current);
+    },
+    [renderAt],
+  );
+
   const showSpinner = buffering.on;
   const markBuffering = buffering.arm;
   const clearBuffering = buffering.clear;
@@ -794,6 +854,11 @@ export function useVideoPlayer({
       showSpinner,
       markBuffering,
       clearBuffering,
+      frameClock,
+      setFrameClock,
+      comparing,
+      setCompare,
+      drawCountRef,
       projectRef,
       playheadRef,
       playingRef,
@@ -846,6 +911,10 @@ export function useVideoPlayer({
       showSpinner,
       markBuffering,
       clearBuffering,
+      frameClock,
+      setFrameClock,
+      comparing,
+      setCompare,
       flashOsd,
       renderAt,
       syncUi,

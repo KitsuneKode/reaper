@@ -447,6 +447,8 @@ function drawCursor(
 
 export interface CompositeMedia {
   video?: HTMLVideoElement | null;
+  /** A still of the screen (a filmstrip tile) drawn in place of the video. */
+  still?: { source: CanvasImageSource; region: [number, number, number, number] } | null;
   webcam?: HTMLVideoElement | null;
   monitors?: Record<string, HTMLVideoElement | null>;
 }
@@ -523,6 +525,19 @@ function drawMonitorLayers(
     drew = true;
   }
   return drew;
+}
+
+/** The recording as captured, letterboxed on black: the "before" of an A/B compare. */
+export function drawRawFrame(canvas: HTMLCanvasElement, video: HTMLVideoElement | null) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (isReady(video)) drawContained(ctx, video, canvas.width, canvas.height);
+  ctx.restore();
 }
 
 type Surface = OffscreenCanvas | HTMLCanvasElement;
@@ -882,6 +897,9 @@ function paintComposite(
   } else if (packed) {
     const [sx, sy, sw, sh] = packed.screen;
     ctx.drawImage(packed.source, sx, sy, sw, sh, 0, 0, fullW, fullH);
+  } else if (media.still) {
+    const [sx, sy, sw, sh] = media.still.region;
+    ctx.drawImage(media.still.source, sx, sy, sw, sh, 0, 0, fullW, fullH);
   } else if (isReady(vid) && !project.demo_mode) {
     ctx.drawImage(vid, 0, 0, fullW, fullH);
   } else if (project.demo_mode) {

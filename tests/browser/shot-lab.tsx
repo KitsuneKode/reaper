@@ -41,7 +41,7 @@ function Stage({
   const projectRef = useRef(project);
   const g = shotGeometry(project);
   const u = shotUnit(g.W, g.H);
-  const source = useShotImage(src);
+  const { image: source, state: imageState, retry } = useShotImage(src);
   const cells = useRedactionCells(source, g.W, g.H);
   const history = useShotHistory(projectRef, setProject);
   const drawing = useShotDrawing({
@@ -75,6 +75,8 @@ function Stage({
       <ShotCanvas
         project={project}
         source={source}
+        imageState={imageState}
+        onRetryImage={retry}
         cells={cells}
         dims={{ ...g, u }}
         tool="select"
