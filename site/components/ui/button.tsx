@@ -3,7 +3,7 @@ import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 const keyVariants = cva(
-  "key inline-flex shrink-0 items-center justify-center gap-2 font-medium whitespace-nowrap select-none disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0",
+  "key inline-flex shrink-0 items-center justify-center gap-2 font-medium whitespace-nowrap select-none [&_svg]:size-4 [&_svg]:shrink-0",
   {
     variants: {
       variant: {

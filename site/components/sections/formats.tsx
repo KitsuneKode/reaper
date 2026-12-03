@@ -95,7 +95,7 @@ export function Formats() {
           </thead>
           <tbody className="text-ink-1">
             {FORMAT_ROWS.map((r) => (
-              <tr key={r.name} className="even:bg-well light:even:bg-card">
+              <tr key={r.name}>
                 <th scope="row" className="px-5 py-2.5 font-medium">
                   {r.name}
                 </th>

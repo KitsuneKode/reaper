@@ -9,7 +9,7 @@ function Commands({ text, label }: { text: string; label: string }) {
   return (
     <div className="rounded-xl bg-card light:bg-well">
       <div className="flex items-center justify-between gap-4 px-5 pt-4">
-        <p className="font-mono text-xs text-ink-3">Terminal</p>
+        <p className="text-xs text-ink-3">Terminal</p>
         <CopyButton text={text} label={label} />
       </div>
       <pre className="overflow-x-auto px-5 pt-3 pb-5 font-mono text-sm/6 text-ink-1">

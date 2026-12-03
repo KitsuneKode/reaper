@@ -26,7 +26,7 @@ export function Nav() {
             <li key={l.href}>
               <a
                 href={l.href}
-                className="inline-flex min-h-11 items-center rounded-md px-3 text-sm text-ink-2 transition-colors duration-150 hover:text-ink-1"
+                className="inline-flex min-h-11 items-center rounded-md px-3 text-sm text-ink-2 transition-ink hover:text-ink-1"
               >
                 {l.label}
               </a>
@@ -36,7 +36,7 @@ export function Nav() {
         <div className="flex items-center gap-2">
           <a
             href={SITE.repo}
-            className="hidden min-h-11 items-center rounded-md px-3 text-sm text-ink-2 transition-colors duration-150 hover:text-ink-1 sm:inline-flex"
+            className="hidden min-h-11 items-center rounded-md px-3 text-sm text-ink-2 transition-ink hover:text-ink-1 sm:inline-flex"
           >
             GitHub
           </a>
