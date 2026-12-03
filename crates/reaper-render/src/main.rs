@@ -1611,7 +1611,13 @@ mod tests {
     fn flash_expr(times_ms: &[f64]) -> String {
         times_ms
             .iter()
-            .map(|t| format!("between(T,{:.4},{:.4})", t / 1000.0 - 0.001, t / 1000.0 + 0.090))
+            .map(|t| {
+                format!(
+                    "between(T,{:.4},{:.4})",
+                    t / 1000.0 - 0.001,
+                    t / 1000.0 + 0.090
+                )
+            })
             .collect::<Vec<_>>()
             .join("+")
     }
@@ -1639,17 +1645,25 @@ mod tests {
                 "geq=lum='if(gt({},0),235,40)':cb=150:cr=110",
                 flash_expr(&SYNC_FLASHES_MS)
             ))
-            .args(["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args([
+                "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            ])
             .arg(&screen)
             .status()?;
-        ensure!(status.success(), "ffmpeg could not make the synthetic screen");
+        ensure!(
+            status.success(),
+            "ffmpeg could not make the synthetic screen"
+        );
         let camera_times: Vec<f64> = SYNC_FLASHES_MS
             .iter()
             .map(|&t| reaper_scene::camera_time_ms(Some(sync), t))
             .filter(|at| at.live)
             .map(|at| (at.camera_ms * 30.0 / 1000.0 + 1e-6).floor() * 1000.0 / 30.0)
             .collect();
-        ensure!(camera_times.len() == SYNC_FLASHES_MS.len(), "every flash is filmed");
+        ensure!(
+            camera_times.len() == SYNC_FLASHES_MS.len(),
+            "every flash is filmed"
+        );
         let camera = dir.join("camera.mp4");
         let status = Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
@@ -1662,7 +1676,10 @@ mod tests {
             .args(["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"])
             .arg(&camera)
             .status()?;
-        ensure!(status.success(), "ffmpeg could not make the synthetic camera");
+        ensure!(
+            status.success(),
+            "ffmpeg could not make the synthetic camera"
+        );
         Ok((screen, camera))
     }
 
@@ -1671,9 +1688,21 @@ mod tests {
         let out = Command::new("ffmpeg")
             .args(["-loglevel", "error", "-i"])
             .arg(path)
-            .args(["-vf", "scale=64:36:flags=area,format=gray", "-f", "rawvideo", "pipe:1"])
+            .args([
+                "-vf",
+                "scale=64:36:flags=area,format=gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
             .output()?;
-        Ok(out.stdout.chunks_exact(64 * 36).map(<[u8]>::to_vec).collect())
+        Ok(out
+            .stdout
+            .as_chunks::<{ 64 * 36 }>()
+            .0
+            .iter()
+            .map(|f| f.to_vec())
+            .collect())
     }
 
     /// Start times (ms) of the runs where `level` crosses `threshold`.
@@ -1697,13 +1726,17 @@ mod tests {
         let out = Command::new("ffmpeg")
             .args(["-loglevel", "error", "-i"])
             .arg(path)
-            .args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"])
+            .args([
+                "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1",
+            ])
             .output()?;
         let block = 48;
         let levels: Vec<f64> = out
             .stdout
-            .chunks_exact(2)
-            .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]]).unsigned_abs()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f64::from(i16::from_le_bytes(*b).unsigned_abs()))
             .collect::<Vec<_>>()
             .chunks(block)
             .map(|c| c.iter().copied().fold(0.0, f64::max))
@@ -1779,7 +1812,11 @@ mod tests {
                 camera_on.len(),
                 expected.len()
             );
-            ensure!(tone_on.len() == expected.len(), "{name}: found {} tones", tone_on.len());
+            ensure!(
+                tone_on.len() == expected.len(),
+                "{name}: found {} tones",
+                tone_on.len()
+            );
             let mut worst_cam: f64 = 0.0;
             let mut worst_tone: f64 = 0.0;
             for (i, want) in expected.iter().enumerate() {
@@ -1794,8 +1831,14 @@ mod tests {
             eprintln!(
                 "{name}: camera vs screen worst {worst_cam:.1} ms, tone vs screen worst {worst_tone:.1} ms"
             );
-            ensure!(worst_cam <= frame_ms + 0.5, "{name}: camera off by {worst_cam:.1} ms");
-            ensure!(worst_tone <= frame_ms + 0.5, "{name}: tone off by {worst_tone:.1} ms");
+            ensure!(
+                worst_cam <= frame_ms + 0.5,
+                "{name}: camera off by {worst_cam:.1} ms"
+            );
+            ensure!(
+                worst_tone <= frame_ms + 0.5,
+                "{name}: tone off by {worst_tone:.1} ms"
+            );
         }
 
         proj.camera_sync = None;
@@ -1821,9 +1864,11 @@ mod tests {
             .iter()
             .filter(|s| camera_on.iter().any(|c| (c - *s).abs() <= frame_ms + 0.5))
             .count();
-        eprintln!("screen clock (no sync): {aligned} of {} flashes aligned", screen_on.len());
+        eprintln!(
+            "screen clock (no sync): {aligned} of {} flashes aligned",
+            screen_on.len()
+        );
         ensure!(aligned == 0, "the screen clock should miss every flash");
         Ok(())
     }
 }
-

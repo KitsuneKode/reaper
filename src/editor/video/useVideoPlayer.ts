@@ -30,8 +30,8 @@ const OSD_MS = 900;
 const SPINNER_DELAY_MS = 300;
 const HOLD_RATE = 2;
 const WEBCAM_RESEEK_S = 0.15;
-const WEBCAM_NUDGE_PER_S = 4;
-const WEBCAM_NUDGE_MAX = 0.25;
+const WEBCAM_NUDGE_PER_S = 6;
+const WEBCAM_NUDGE_MAX = 0.5;
 const WEBCAM_TAIL_S = 0.05;
 const REVERSE_SAFETY_MS = 250;
 const REVERSE_MAX_STEP_MS = 250;
@@ -134,9 +134,15 @@ function nextFrameMs(
     const at = presentedMs ?? vid.currentTime * 1000;
     const skipped = skipCutAt(at, p.trim.cuts);
     if (skipped !== at) vid.currentTime = skipped / 1000;
-    return skipped;
+    return { ms: skipped, jumped: skipped !== at };
   }
-  return skipCutAt(from + Math.min(64, dt) * rate, p.trim.cuts);
+  return { ms: skipCutAt(from + Math.min(64, dt) * rate, p.trim.cuts), jumped: false };
+}
+
+/** The screen frame on display, or -1 while the screen is still seeking to it. */
+function screenShownMs(vid: HTMLVideoElement | null, presentedMs: number | undefined) {
+  if (presentedMs !== undefined) return presentedMs;
+  return vid && !vid.seeking && !vid.paused ? vid.currentTime * 1000 : -1;
 }
 
 type FrameTick = (now: number, presentedMs?: number) => void;
@@ -634,14 +640,25 @@ export function useVideoPlayer({
     const vid = videoRef.current;
     let cancel: (() => void) | null = null;
     let last = performance.now();
+    let cameraWaitsFor: number | null = null;
     const tick: FrameTick = (now, presentedMs) => {
       const p = projectRef.current;
       const segSpeed = speedAtSourceMs(playheadRef.current, p.trim);
       const rate = playbackRate(segSpeed);
       const vidEl = videoRef.current;
       if (vidEl && Math.abs(vidEl.playbackRate - rate) > 0.01) applyMediaRate(segSpeed);
-      const next = nextFrameMs(p, vidEl, playheadRef.current, now - last, rate, presentedMs);
+      const { ms: next, jumped } = nextFrameMs(
+        p,
+        vidEl,
+        playheadRef.current,
+        now - last,
+        rate,
+        presentedMs,
+      );
       last = now;
+      if (jumped) cameraWaitsFor = next;
+      else if (cameraWaitsFor !== null && screenShownMs(vidEl, presentedMs) > cameraWaitsFor)
+        cameraWaitsFor = null;
       if (next >= p.trim.end_ms) {
         stopAtEnd(p.trim.end_ms);
         return;
@@ -651,7 +668,13 @@ export function useVideoPlayer({
       eachMonitor(monitorVideosRef.current, (mv) => {
         if (mv.readyState >= 1) alignMedia(mv, next, 150);
       });
-      followWebcam(webcamVideoRef.current, p.camera_sync, next, rate, vidEl?.seeking);
+      followWebcam(
+        webcamVideoRef.current,
+        p.camera_sync,
+        next,
+        rate,
+        cameraWaitsFor !== null || Boolean(vidEl?.seeking),
+      );
       renderAt(next);
       syncUi(next);
       schedule();
