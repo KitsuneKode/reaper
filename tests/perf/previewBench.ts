@@ -63,9 +63,14 @@ function instrument() {
   w.__bench = log;
 }
 
+/** Marks the preview's main video; builds before `data-preview` get the largest one. */
 async function mainVideo(page: Page) {
   await page.waitForFunction(() => {
-    const v = document.querySelector<HTMLVideoElement>('video[data-preview="main"]');
+    const marked = document.querySelector<HTMLVideoElement>('video[data-preview="main"]');
+    const loaded = [...document.querySelectorAll("video")].filter((v) => v.readyState >= 2);
+    const v =
+      marked ??
+      loaded.toSorted((a, b) => b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight)[0];
     if (!v || v.readyState < 2) return false;
     v.dataset.benchMain = "";
     return true;
