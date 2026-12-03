@@ -53,5 +53,6 @@ bind = SUPER ALT, K, exec, reaper studio
 ## Guides
 
 - [AI Agent CLI & HTTP API](docs/AGENT-API.md) — Let AI agents analyze silences, patch edits, compose, and render NVENC launch videos.
+- [Formats, reframing & the Shot on REAPER mark](docs/FORMATS.md) — Reels/TikTok/Shorts/YouTube/X/LinkedIn presets, follow-reframe for vertical, safe areas, the export mark and its font credit (Knewave, OFL).
 - [iPhone as Camera on Linux](docs/IPHONE-CAMERA.md) — Use your iPhone over USB (`iproxy`) or Wi-Fi (`v4l2loopback` / RTSP) as your Webcam Face Bubble.
 - [Real-World Linux Video Editor Edge Cases & Troubleshooting](docs/TROUBLESHOOTING.md) — Every Wayland, Hyprland, NVIDIA, PipeWire, and FFmpeg pitfall solved in Reaper.
