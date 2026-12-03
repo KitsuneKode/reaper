@@ -11,6 +11,8 @@ import {
   type VideoProject,
   type VideoTrimRange,
   type WebcamConfig,
+  type WebcamKeyframe,
+  type WebcamLayoutMode,
   type ZoomKeyframe,
 } from "../../lib/types";
 import {
@@ -379,8 +381,18 @@ export function useVideoEdits({
     (patch: Partial<WebcamConfig>) =>
       updateProject(
         { webcam: { ...(projectRef.current.webcam ?? DEFAULT_WEBCAM), ...patch } },
-        fieldsKey("webcam", patch),
+        "keyframes" in patch ? undefined : fieldsKey("webcam", patch),
       ),
+    [projectRef, updateProject],
+  );
+
+  const setWebcamKeyframeMode = useCallback(
+    (id: string, mode: WebcamLayoutMode) => {
+      const wc = projectRef.current.webcam ?? DEFAULT_WEBCAM;
+      const keyframes: WebcamKeyframe[] = [];
+      for (const kf of wc.keyframes ?? []) keyframes.push(kf.id === id ? { ...kf, mode } : kf);
+      updateProject({ webcam: { ...wc, keyframes } });
+    },
     [projectRef, updateProject],
   );
 
@@ -455,6 +467,7 @@ export function useVideoEdits({
       updateSelectedZoom,
       aimSelectedZoom,
       updateWebcam,
+      setWebcamKeyframeMode,
       previewWebcam,
       commitWebcam,
       updateAudioMix,
@@ -488,6 +501,7 @@ export function useVideoEdits({
       updateSelectedZoom,
       aimSelectedZoom,
       updateWebcam,
+      setWebcamKeyframeMode,
       previewWebcam,
       commitWebcam,
       updateAudioMix,

@@ -6,6 +6,7 @@ import {
   memo,
   type PointerEvent,
   type ReactNode,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -21,6 +22,7 @@ import type {
   VideoTrimRange,
   VoiceOverClip,
   WebcamKeyframe,
+  WebcamLayoutMode,
   ZoomKeyframe,
 } from "../../lib/types";
 import { LiveWaveform } from "@/components/ui/live-waveform";
@@ -716,6 +718,14 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   );
 });
 
+const CAM_MODES: readonly WebcamLayoutMode[] = ["bubble", "fullscreen", "split", "hidden"];
+const CAM_MODE_LABEL: Record<WebcamLayoutMode, string> = {
+  bubble: "Bubble",
+  fullscreen: "Full",
+  split: "Split",
+  hidden: "Hidden",
+};
+
 export const OverlayTrackRow = memo(function OverlayTrackRow({
   captions,
   webcamKeyframes,
@@ -724,6 +734,7 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
   onSeek,
   onUpdateCaptionRange,
   onUpdateWebcamRange,
+  onSetWebcamMode,
 }: {
   captions: readonly CaptionCue[];
   webcamKeyframes: readonly WebcamKeyframe[];
@@ -732,8 +743,22 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
   onSeek: (ms: number) => void;
   onUpdateCaptionRange: (id: string, startMs: number, endMs: number) => void;
   onUpdateWebcamRange: (id: string, startMs: number, endMs: number) => void;
+  onSetWebcamMode: (id: string, mode: WebcamLayoutMode) => void;
 }) {
+  const [selectedCam, setSelectedCam] = useState<string | null>(null);
+  const [layoutFor, setLayoutFor] = useState<string | null>(null);
+  const pillRefs = useRef(new Map<string, HTMLButtonElement>());
+  const layoutsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (layoutFor) layoutsRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+  }, [layoutFor]);
   if (captions.length === 0 && webcamKeyframes.length === 0) return null;
+  const editing = webcamKeyframes.find((kf) => kf.id === layoutFor) ?? null;
+  const closeLayouts = (refocus: boolean) => {
+    const id = layoutFor;
+    setLayoutFor(null);
+    if (refocus && id) pillRefs.current.get(id)?.focus();
+  };
   return (
     <div
       className={cn(
@@ -749,6 +774,10 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
           label={`Camera ${kf.mode} (${formatTimecode(kf.start_ms)}–${formatTimecode(kf.end_ms)}) · drag to retime`}
         >
           <RangeBlock
+            ref={(el) => {
+              if (el) pillRefs.current.set(kf.id, el);
+              else pillRefs.current.delete(kf.id);
+            }}
             className="ve-cam-pill"
             startMs={kf.start_ms}
             endMs={kf.end_ms}
@@ -756,15 +785,59 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
             totalDur={geo.totalDur}
             trackWidth={geo.trackWidth}
             dragConfig={dragConfig}
-            ariaLabel={`Camera ${kf.mode} at ${formatTimecode(kf.start_ms)}`}
-            onActivate={() => onSeek(kf.start_ms)}
+            ariaPressed={kf.id === selectedCam}
+            ariaLabel={`Camera ${CAM_MODE_LABEL[kf.mode]} from ${formatTimecode(kf.start_ms)} to ${formatTimecode(kf.end_ms)}. ${kf.id === selectedCam ? "Enter changes its layout." : "Enter selects it."}`}
+            onActivate={() => {
+              if (kf.id === selectedCam) {
+                setLayoutFor(kf.id);
+                return;
+              }
+              setSelectedCam(kf.id);
+              onSeek(kf.start_ms);
+            }}
             onCommit={(s, e) => onUpdateWebcamRange(kf.id, s, e)}
           >
             <Video strokeWidth={2} className="size-3 shrink-0" aria-hidden="true" />
-            <span className="truncate">{kf.mode}</span>
+            <span className="truncate">{CAM_MODE_LABEL[kf.mode]}</span>
           </RangeBlock>
         </Hint>
       ))}
+      {editing && (
+        <div
+          ref={layoutsRef}
+          className="ve-cam-layouts"
+          role="radiogroup"
+          tabIndex={-1}
+          aria-label={`Layout from ${formatTimecode(editing.start_ms)} to ${formatTimecode(editing.end_ms)}`}
+          style={{ left: pctOf(editing.start_ms, geo.totalDur) }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeLayouts(true);
+            }
+          }}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) closeLayouts(false);
+          }}
+        >
+          {CAM_MODES.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={editing.mode === mode}
+              onClick={() => {
+                if (mode !== editing.mode) onSetWebcamMode(editing.id, mode);
+                closeLayouts(true);
+              }}
+            >
+              {CAM_MODE_LABEL[mode]}
+            </button>
+          ))}
+        </div>
+      )}
       {captions.map((c) => (
         <Hint
           key={c.id}
