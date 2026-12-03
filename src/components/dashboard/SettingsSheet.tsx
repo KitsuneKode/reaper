@@ -105,9 +105,11 @@ function EngineSection({ capabilities, checkingEngine, onRetryEngine }: Dashboar
         ))
       ) : (
         <div className="row">
-          <span className="sheet-note">The engine isn’t running yet. It starts with Reaper.</span>
+          <span className="sheet-note">
+            Engine offline. Recording and export need it; samples still open.
+          </span>
           <Button variant="secondary" size="sm" disabled={checkingEngine} onClick={onRetryEngine}>
-            {checkingEngine ? "Checking…" : "Try again"}
+            {checkingEngine ? "Checking…" : "Check again"}
           </Button>
         </div>
       )}

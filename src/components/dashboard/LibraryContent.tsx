@@ -40,6 +40,20 @@ function NoMatches({ space, query, onClearQuery }: LibraryContentProps) {
 function EmptyLibrary(props: LibraryContentProps) {
   const video = props.space === "video";
   const folder = LIBRARY_FOLDERS[props.space].path;
+  const openSample = video ? props.onOpenSampleVideo : props.onOpenSampleScreenshot;
+  if (!props.capabilities.bridge_connected) {
+    return (
+      <LibraryEmpty
+        title={video ? "No recordings here yet" : "No screenshots here yet"}
+        body={
+          video
+            ? "Open a sample to try the editor while the engine is offline."
+            : "Open a sample to try marking up a shot while the engine is offline."
+        }
+        actions={<Button onClick={openSample}>Open a sample</Button>}
+      />
+    );
+  }
   return (
     <LibraryEmpty
       title={video ? "No recordings yet" : "No screenshots yet"}
@@ -49,10 +63,7 @@ function EmptyLibrary(props: LibraryContentProps) {
           : `Press Capture in the header or on the desktop pill. Click a shot to copy it; files save to ${folder}.`
       }
       actions={
-        <Button
-          variant="secondary"
-          onClick={video ? props.onOpenSampleVideo : props.onOpenSampleScreenshot}
-        >
+        <Button variant="secondary" onClick={openSample}>
           Open a sample
         </Button>
       }
