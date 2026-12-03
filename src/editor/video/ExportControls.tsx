@@ -14,6 +14,7 @@ import { errorText } from "../../lib/dom";
 import { exportSummary } from "../../lib/files";
 import type { ExportPreset, ExportProgress, VideoProject } from "../../lib/types";
 import { EXPORT_PRESETS, exportOptionsFor, type SocialPreset } from "./constants";
+import type { FlushSave } from "../../lib/saveQueue";
 
 export type { EditorNote } from "../../hooks/useEditorNote";
 
@@ -22,7 +23,7 @@ interface ExportControlsProps {
   preset: ExportPreset;
   social: SocialPreset | null;
   onPresetChange: (preset: ExportPreset) => void;
-  onFlushSave?: (id: string) => Promise<number | undefined>;
+  onFlushSave?: FlushSave;
   onNote: (note: EditorNote) => void;
   onExported?: (path: string) => void;
 }

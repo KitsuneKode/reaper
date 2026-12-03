@@ -167,6 +167,7 @@ export function useVideoPlayer({
   const volumeRef = useRef(0.9);
   const mutedRef = useRef(false);
   const voiceMuteRef = useRef(false);
+  const soloMuteRef = useRef(false);
   const mixActiveRef = useRef(Boolean(mixAudioSrc));
   const trackWidthRef = useRef(800);
   const tlZoomRef = useRef(1);
@@ -301,7 +302,8 @@ export function useVideoPlayer({
       if (vid) {
         vid.playbackRate = rate;
         vid.volume = volumeRef.current;
-        vid.muted = mutedRef.current || mixActiveRef.current || voiceMuteRef.current;
+        vid.muted =
+          mutedRef.current || mixActiveRef.current || voiceMuteRef.current || soloMuteRef.current;
       }
       eachMonitor(monitorVideosRef.current, (mv) => {
         mv.playbackRate = rate;
@@ -328,6 +330,21 @@ export function useVideoPlayer({
       applyMediaRate();
     },
     [applyMediaRate],
+  );
+
+  const setSourceSolo = useCallback(
+    (on: boolean) => {
+      if (soloMuteRef.current === on) return;
+      soloMuteRef.current = on;
+      applyMediaRate();
+    },
+    [applyMediaRate],
+  );
+
+  /** How fast the output clock runs against the wall clock (1 in plain playback). */
+  const outputRate = useCallback(
+    () => playbackRate() / speedAtSourceMs(playheadRef.current, projectRef.current.trim),
+    [playbackRate],
   );
 
   const stepFrames = useCallback(
@@ -723,6 +740,8 @@ export function useVideoPlayer({
       isMoving,
       applyMediaRate,
       setVoiceMute,
+      setSourceSolo,
+      outputRate,
       beginHold,
       endHold,
       holdSource,
@@ -755,6 +774,8 @@ export function useVideoPlayer({
       isMoving,
       applyMediaRate,
       setVoiceMute,
+      setSourceSolo,
+      outputRate,
       beginHold,
       endHold,
       holdSource,

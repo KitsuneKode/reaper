@@ -8,6 +8,8 @@ export type LiveWaveformProps = HTMLAttributes<HTMLDivElement> & {
   active?: boolean;
   processing?: boolean;
   deviceId?: string;
+  /** Draws from this analyser instead of opening a microphone of its own; its owner closes it. */
+  analyser?: AnalyserNode | null;
   barWidth?: number;
   barHeight?: number;
   barGap?: number;
@@ -35,6 +37,7 @@ function useLiveWaveform({
   active = false,
   processing = false,
   deviceId,
+  analyser,
   barWidth = 3,
   barGap = 1,
   barRadius = 1.5,
@@ -210,8 +213,19 @@ function useLiveWaveform({
     }
   }, [processing, active, barWidth, barGap, mode]);
 
+  // Draw from an analyser someone else owns
+  useEffect(() => {
+    if (!active || !analyser) return;
+    analyserRef.current = analyser;
+    historyRef.current = [];
+    return () => {
+      if (analyserRef.current === analyser) analyserRef.current = null;
+    };
+  }, [active, analyser]);
+
   // Handle microphone setup and teardown
   useEffect(() => {
+    if (analyser !== undefined) return;
     if (!active) {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
@@ -252,15 +266,15 @@ function useLiveWaveform({
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const audioContext = new AudioContextConstructor();
-        const analyser = audioContext.createAnalyser();
-        analyser.fftSize = fftSize;
-        analyser.smoothingTimeConstant = smoothingTimeConstant;
+        const node = audioContext.createAnalyser();
+        node.fftSize = fftSize;
+        node.smoothingTimeConstant = smoothingTimeConstant;
 
         const source = audioContext.createMediaStreamSource(stream);
-        source.connect(analyser);
+        source.connect(node);
 
         audioContextRef.current = audioContext;
-        analyserRef.current = analyser;
+        analyserRef.current = node;
 
         // Clear history when starting
         historyRef.current = [];
@@ -286,7 +300,16 @@ function useLiveWaveform({
         animationRef.current = 0;
       }
     };
-  }, [active, deviceId, fftSize, smoothingTimeConstant, onError, onStreamReady, onStreamEnd]);
+  }, [
+    active,
+    analyser,
+    deviceId,
+    fftSize,
+    smoothingTimeConstant,
+    onError,
+    onStreamReady,
+    onStreamEnd,
+  ]);
 
   // Animation loop
   useEffect(() => {
@@ -496,6 +519,7 @@ export const LiveWaveform = ({
   processing = false,
   height = 64,
   deviceId,
+  analyser,
   barWidth,
   barGap,
   barRadius,
@@ -519,6 +543,7 @@ export const LiveWaveform = ({
     processing,
     height,
     deviceId,
+    analyser,
     barWidth,
     barGap,
     barRadius,
