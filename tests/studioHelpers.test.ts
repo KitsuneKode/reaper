@@ -20,7 +20,7 @@ import {
 } from "../src/editor/screenshot/geometry";
 import { restoreAt } from "../src/hooks/useProjectActions";
 import { toastDuration } from "../src/hooks/useToast";
-import { isActivatable, isTyping, errorText } from "../src/lib/dom";
+import { asSentence, errorText, isActivatable, isPlainSentence, isTyping } from "../src/lib/dom";
 import {
   exportSummary,
   fileName,
@@ -252,6 +252,29 @@ describe("small shared helpers", () => {
     expect(isTyping({ tagName: "INPUT" } as unknown as EventTarget)).toBe(true);
     expect(errorText(new Error(""), "fallback")).toBe("fallback");
     expect(errorText("boom", "fallback")).toBe("fallback");
-    expect(errorText(new Error("bad"), "fallback")).toBe("bad");
+    expect(errorText(new Error("bad"), "fallback")).toBe("fallback");
+  });
+
+  test("an error reaches a toast only when it was written for people", () => {
+    const fallback = "Couldn’t take the screenshot. Try again.";
+    for (const raw of [
+      "Not Found",
+      "Internal Server Error",
+      "not found",
+      "video_path does not exist",
+      "invalid json: expected value at line 1",
+      "PNG decode failed (400)",
+      "Studio UI dist/ not built (run bun run build)",
+    ]) {
+      expect(errorText(new Error(raw), fallback)).toBe(fallback);
+    }
+    expect(errorText(new TypeError("Failed to fetch"), fallback)).toBe(fallback);
+    const plain = "No wallpaper found. Reaper reads the current one from awww or swww.";
+    expect(errorText(new Error(plain), fallback)).toBe(plain);
+    expect(isPlainSentence("Another export is still running; wait for it or cancel it first")).toBe(
+      true,
+    );
+    expect(asSentence("It didn’t reach the project")).toBe("It didn’t reach the project.");
+    expect(asSentence("Done.")).toBe("Done.");
   });
 });

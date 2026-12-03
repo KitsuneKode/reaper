@@ -54,7 +54,7 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
         showToast(
           conflict
             ? "Project changed on disk — retry to overwrite"
-            : errorText(err, "Couldn’t save changes"),
+            : errorText(err, "Couldn’t save your changes. Try again."),
           {
             error: true,
             action: { label: "Retry", run: () => void attemptFlush(id).catch(() => undefined) },
@@ -77,7 +77,8 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
       const remove = () => deleteProjectRemote(pd.project.id, { keepalive });
       const run = keepalive ? remove() : queue.settle(pd.project.id).then(remove);
       void run.catch((err) => {
-        if (!keepalive) showToast(errorText(err, "Couldn’t delete that capture"), { error: true });
+        if (!keepalive)
+          showToast(errorText(err, "Couldn’t delete it. Try again."), { error: true });
       });
     },
     [pendingDeleteRef, queue, showToast],
@@ -132,7 +133,7 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
         ),
       });
     } catch (err) {
-      showToast(errorText(err, "Couldn’t start the export"), { error: true });
+      showToast(errorText(err, "Couldn’t start the export. Try again."), { error: true });
     }
   };
 

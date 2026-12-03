@@ -100,7 +100,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
         },
       });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t read your wallpaper"), error: true });
+      showNote({
+        text: errorText(err, "Couldn’t read your wallpaper. Pick an image instead."),
+        error: true,
+      });
     } finally {
       setBackdropBusy(null);
     }
@@ -133,7 +136,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
         },
       });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t open that image"), error: true });
+      showNote({
+        text: errorText(err, "Couldn’t open that image. Try a PNG or JPEG."),
+        error: true,
+      });
     } finally {
       setBackdropBusy(null);
     }
@@ -157,7 +163,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       });
       if (cuts.length === 0) showNote({ text: "No pauses long enough to cut" });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t analyze the audio"), error: true });
+      showNote({ text: errorText(err, "Couldn’t analyze the audio. Try again."), error: true });
     } finally {
       setAnalyzing(false);
     }
@@ -180,7 +186,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       const lufs = typeof res.lufs === "number" ? ` · ${res.lufs.toFixed(1)} LUFS` : "";
       showNote({ text: `Studio audio mix ready${lufs}` });
     } catch (err) {
-      showNote({ text: errorText(err, "Audio mix failed"), error: true });
+      showNote({ text: errorText(err, "Couldn’t mix the audio. Try again."), error: true });
     } finally {
       setMixing(false);
     }
@@ -218,7 +224,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
             : "No speech detected in audio",
       });
     } catch (err) {
-      showNote({ text: errorText(err, "Transcription failed"), error: true });
+      showNote({ text: errorText(err, "Couldn’t make captions. Try again."), error: true });
     } finally {
       setTranscribing(false);
     }
@@ -254,7 +260,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
           format === "vtt" ? "text/vtt;charset=utf-8" : "application/x-subrip;charset=utf-8",
         );
       } catch (err) {
-        showNote({ text: errorText(err, "Couldn’t export captions"), error: true });
+        showNote({ text: errorText(err, "Couldn’t export the captions. Try again."), error: true });
       }
     },
     [projectRef, showNote],

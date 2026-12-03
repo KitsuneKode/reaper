@@ -60,7 +60,7 @@ export function useShotExport({
         else flash({ text: `Saved ${fileName(res.path) || "PNG"}`, revealPath: res.path });
         if (closeAfter && res.copied) onBack();
       } catch (err) {
-        flash({ text: errorText(err, "Export failed"), error: true });
+        flash({ text: errorText(err, "Couldn’t save the screenshot. Try again."), error: true });
       } finally {
         busyRef.current = false;
         setBusy(null);
@@ -88,7 +88,7 @@ export function useShotExport({
       if (res.text !== cur.ocr_text) onChange({ ...cur, ocr_text: res.text });
       flash({ text: `Copied ${res.text.length.toLocaleString()} characters of text` });
     } catch (err) {
-      flash({ text: errorText(err, "OCR failed"), error: true });
+      flash({ text: errorText(err, "Couldn’t copy the text. Try again."), error: true });
     } finally {
       busyRef.current = false;
       setBusy(null);

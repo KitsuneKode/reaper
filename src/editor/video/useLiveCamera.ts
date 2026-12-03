@@ -1,6 +1,7 @@
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchCameras } from "../../lib/bridge";
 import type { CameraInventory } from "../../lib/types";
+import { errorText } from "../../lib/dom";
 
 interface LiveCameraDeps {
   webcamVideoRef: RefObject<HTMLVideoElement | null>;
@@ -84,7 +85,7 @@ export function useLiveCamera({
         refreshDevices();
       } catch (err) {
         if (session !== sessionRef.current) return;
-        onError(err instanceof Error ? `Camera unavailable: ${err.message}` : "Camera unavailable");
+        onError(errorText(err, "Couldn’t open the camera. Check that no other app is using it."));
       }
     },
     [onConnected, onError, refreshDevices, stopStream, webcamVideoRef],

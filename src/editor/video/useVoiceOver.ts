@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { deleteVoiceOver, mediaUrl, uploadVoiceOver } from "../../lib/bridge";
-import { errorText } from "../../lib/dom";
+import { asSentence, errorText } from "../../lib/dom";
 import { browserTakeStore, type PendingTake, type TakeStore } from "../../lib/pendingTakes";
 import type { FlushSave } from "../../lib/saveQueue";
 import { sourceToOutputMs } from "../../lib/spring";
@@ -193,7 +193,7 @@ export function useVoiceOver({
       toast.error(err ? "Couldn't save the voice-over" : "A voice-over wasn't saved", {
         id: `take-${take.id}`,
         description: err
-          ? `${errorText(err, "Something went wrong")}. The take is kept on this device.`
+          ? `${asSentence(errorText(err, "It didn’t reach the project"))} The take is kept on this device.`
           : "It was recorded but never reached the project. It is kept on this device.",
         duration: Number.POSITIVE_INFINITY,
         action: { label: "Retry", onClick: () => void persistRef.current(take) },
@@ -355,7 +355,10 @@ export function useVoiceOver({
       recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
     } catch (err) {
       toast.error("Reaper can't record from this microphone", {
-        description: errorText(err, "The browser refused to record."),
+        description: errorText(
+          err,
+          "The browser refused to record. Check the microphone in Settings.",
+        ),
       });
       void finish(false);
       return;

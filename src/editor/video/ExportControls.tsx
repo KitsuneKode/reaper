@@ -115,14 +115,18 @@ export function ExportControls({
         preset,
         options: exportOptionsFor(preset, project.fps, format, effectiveWatermark(project)),
       })
-      .catch((err) => onNote({ text: errorText(err, "Couldn’t start the export"), error: true }));
+      .catch((err) =>
+        onNote({ text: errorText(err, "Couldn’t start the export. Try again."), error: true }),
+      );
   };
 
   const handleCancel = () => {
     if (!job) return;
     void exportQueue()
       .cancel(job.id)
-      .catch((err) => onNote({ text: errorText(err, "Couldn’t cancel the export"), error: true }));
+      .catch((err) =>
+        onNote({ text: errorText(err, "Couldn’t cancel the export. Try again."), error: true }),
+      );
   };
 
   const handleCopyLast = async () => {
@@ -131,7 +135,7 @@ export function ExportControls({
       await copyExportedFile(lastExportPath);
       onNote({ text: "Copied the video. Paste it into any app." });
     } catch (err) {
-      onNote({ text: errorText(err, "Couldn’t copy file"), error: true });
+      onNote({ text: errorText(err, "Couldn’t copy the file. Try again."), error: true });
     }
   };
 
@@ -214,7 +218,10 @@ export function ExportControls({
           void exportQueue()
             .retry(consent.id, true)
             .catch((err) =>
-              onNote({ text: errorText(err, "Couldn’t queue the export"), error: true }),
+              onNote({
+                text: errorText(err, "Couldn’t queue the export. Try again."),
+                error: true,
+              }),
             );
         }}
       />
