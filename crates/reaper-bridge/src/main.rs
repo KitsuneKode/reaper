@@ -1178,6 +1178,14 @@ fn resolve_dist_dir() -> Option<PathBuf> {
     }
 }
 
+fn static_cache_control(path: &str) -> &'static [u8] {
+    if path.starts_with("/assets/") {
+        b"public, max-age=31536000, immutable"
+    } else {
+        b"no-cache"
+    }
+}
+
 fn serve_static(req: Request, path: &str, origin: Option<&str>, head_only: bool) {
     let Some(dist) = resolve_dist_dir() else {
         let _ = req.respond(json_response(
@@ -1242,6 +1250,7 @@ fn serve_static(req: Request, path: &str, origin: Option<&str>, head_only: bool)
     };
     add_header_str(&mut resp, b"Content-Type", mime.as_bytes());
     add_header_str(&mut resp, b"X-Content-Type-Options", b"nosniff");
+    add_header_str(&mut resp, b"Cache-Control", static_cache_control(path));
     let _ = req.respond(resp);
 }
 
@@ -2801,6 +2810,16 @@ fn serve_requests(server: &Server, state: &Arc<BridgeState>, limits: &RequestLim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashed_assets_are_immutable_and_the_page_revalidates() {
+        assert_eq!(
+            static_cache_control("/assets/index-CGlu3gsH.js"),
+            b"public, max-age=31536000, immutable"
+        );
+        assert_eq!(static_cache_control("/"), b"no-cache");
+        assert_eq!(static_cache_control("/index.html"), b"no-cache");
+    }
 
     fn test_state(port: u16) -> BridgeState {
         BridgeState {

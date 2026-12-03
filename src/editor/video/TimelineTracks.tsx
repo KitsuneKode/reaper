@@ -480,6 +480,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   return (
     <div
       className="ve-track ve-track-zoom"
+      data-tour="zooms"
       data-music={musicName ? "true" : "false"}
       role="group"
       aria-label="Zoom and music track"

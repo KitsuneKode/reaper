@@ -12,14 +12,13 @@ import {
   DEMO_VIDEO_ID,
 } from "../lib/presets";
 import type { RecordingStatus } from "../lib/types";
+import { loadScreenshotEditor, loadVideoEditor } from "../lib/chunks";
 import { Dashboard } from "./Dashboard";
 
 const ScreenshotEditor = lazy(() =>
-  import("../editor/ScreenshotEditor").then((mod) => ({ default: mod.ScreenshotEditor })),
+  loadScreenshotEditor().then((mod) => ({ default: mod.ScreenshotEditor })),
 );
-const VideoEditor = lazy(() =>
-  import("../editor/VideoEditor").then((mod) => ({ default: mod.VideoEditor })),
-);
+const VideoEditor = lazy(() => loadVideoEditor().then((mod) => ({ default: mod.VideoEditor })));
 
 interface StudioViewProps {
   library: StudioLibrary;
