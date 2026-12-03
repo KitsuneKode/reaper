@@ -35,6 +35,8 @@ type FixedAspect = Exclude<FrameAspect, "auto">;
 
 export const BASE_CANVAS: Record<FixedAspect, { width: number; height: number }> = {
   "16:9": { width: 1920, height: 1080 },
+  "21:9": { width: 2560, height: 1080 },
+  "4:3": { width: 1440, height: 1080 },
   "1:1": { width: 1080, height: 1080 },
   "4:5": { width: 1080, height: 1350 },
   "9:16": { width: 1080, height: 1920 },
@@ -182,6 +184,20 @@ const scaleRect = (r: Rect, k: number): Rect => ({
   w: toEven(r.w * k),
   h: toEven(r.h * k),
 });
+
+/** Mirrors `format::export_out_height`: the height an export asks `exportLayout` for. */
+export function exportOutHeight(
+  input: LayoutInput,
+  canvasHeight: number | null | undefined,
+  maxHeight: number | null | undefined,
+): number | null {
+  if (!isFixedAspect(input.aspect)) return maxHeight ?? null;
+  if (canvasHeight || input.format) return canvasHeight ?? null;
+  const short = Math.min(2160, Math.max(1080, Math.min(input.width, input.height)));
+  const cap = maxHeight && maxHeight >= 240 ? Math.max(1080, maxHeight) : 2160;
+  const k = Math.min(short, cap) / 1080;
+  return k > 1 ? toEven(BASE_CANVAS[input.aspect].height * k) : null;
+}
 
 export function exportLayout(input: LayoutInput, outHeight: number | null | undefined): Layout {
   const base = baseLayout(input);

@@ -87,6 +87,8 @@ pub struct RecordStartOptions {
     pub display: Option<String>,
     #[serde(default)]
     pub window_address: Option<String>,
+    #[serde(default)]
+    pub region: Option<Rect>,
     #[serde(default = "default_true")]
     pub track_cursor: bool,
     #[serde(default = "default_true")]
@@ -266,6 +268,7 @@ struct ActiveRecording {
     primary_monitor_rect: Rect,
     webcam_child: Option<Child>,
     webcam_path: Option<PathBuf>,
+    webcam_started_realtime_us: Option<u64>,
     started_at: Instant,
     started_realtime_us: u64,
     paused_at: Option<Instant>,
@@ -340,6 +343,28 @@ fn reaper_runtime_dir() -> PathBuf {
 
 pub fn recording_marker_path() -> PathBuf {
     reaper_runtime_dir().join("recording.active")
+}
+
+pub fn recording_saved_marker_path() -> PathBuf {
+    reaper_runtime_dir().join("recording.saved")
+}
+
+fn write_recording_marker(
+    marker_path: &Path,
+    project_id: &str,
+    started_epoch: u64,
+    target_label: &str,
+    pid: u32,
+    paused: bool,
+) {
+    let sanitized_target: String = target_label
+        .chars()
+        .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
+        .collect();
+    let paused_flag = if paused { 1 } else { 0 };
+    let marker_content =
+        format!("{project_id}\t{started_epoch}\t{sanitized_target}\t{pid}\t{paused_flag}\n");
+    let _ = write_file_durable(marker_path, marker_content.as_bytes());
 }
 
 fn now_realtime_us() -> u64 {
@@ -577,7 +602,38 @@ pub fn parse_first_frame_ts(path: &Path) -> Option<(u64, u64)> {
 pub fn is_software_cursor_active() -> bool {
     crate::hypr::get_option_json("cursor:no_hardware_cursors")
         .and_then(|v| v.get("int").and_then(|n| n.as_i64()))
-        .is_some_and(|n| n != 0)
+        .is_some_and(|n| n == 1)
+}
+
+/// Finds a non-NVIDIA VA-API render node (`/dev/dri/renderD*`) and the matching
+/// child-scoped `LIBVA_DRIVER_NAME` override so Intel/AMD VA-API works even on
+/// hybrid laptops whose desktop session exports `LIBVA_DRIVER_NAME=nvidia`.
+pub fn find_vaapi_render_node() -> Option<(PathBuf, Option<&'static str>)> {
+    let mut nodes: Vec<PathBuf> = fs::read_dir("/dev/dri")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    for node in nodes {
+        let Some(name) = node.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let vendor =
+            fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor")).unwrap_or_default();
+        match vendor.trim().to_ascii_lowercase().as_str() {
+            "0x8086" => return Some((node, Some("iHD"))),
+            "0x1002" => return Some((node, Some("radeonsi"))),
+            "0x10de" => continue,
+            _ => return Some((node, None)),
+        }
+    }
+    None
 }
 
 fn pactl_device_roles() -> (HashSet<String>, HashSet<String>) {
@@ -798,29 +854,61 @@ fn spawn_v4l2_webcam(device: &str, out_path: &Path) -> Option<Child> {
     if !Path::new(device).exists() {
         return None;
     }
+    let common_in = [
+        "-y",
+        "-loglevel",
+        "error",
+        "-use_wallclock_as_timestamps",
+        "1",
+        "-f",
+        "v4l2",
+        "-input_format",
+        "mjpeg",
+        "-video_size",
+        "1280x720",
+        "-framerate",
+        "30",
+        "-i",
+        device,
+        "-fps_mode",
+        "cfr",
+        "-r",
+        "30",
+        "-g",
+        "30",
+    ];
+    if let Some((dev, driver)) = find_vaapi_render_node() {
+        let mut cmd = pdeathsig_command("ffmpeg");
+        if let Some(drv) = driver {
+            cmd.env("LIBVA_DRIVER_NAME", drv);
+        }
+        cmd.arg("-vaapi_device")
+            .arg(&dev)
+            .args(common_in)
+            .args([
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-qp",
+                "23",
+                "-movflags",
+                "+hybrid_fragmented+frag_keyframe",
+            ])
+            .arg(out_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            thread::sleep(Duration::from_millis(80));
+            if child.try_wait().is_ok_and(|st| st.is_none()) {
+                return Some(child);
+            }
+        }
+    }
     pdeathsig_command("ffmpeg")
+        .args(common_in)
         .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-use_wallclock_as_timestamps",
-            "1",
-            "-f",
-            "v4l2",
-            "-input_format",
-            "mjpeg",
-            "-video_size",
-            "1280x720",
-            "-framerate",
-            "30",
-            "-i",
-            device,
-            "-fps_mode",
-            "cfr",
-            "-r",
-            "30",
-            "-g",
-            "30",
             "-c:v",
             "libx264",
             "-preset",
@@ -849,13 +937,24 @@ fn hypr_socket2_path() -> Option<PathBuf> {
 }
 
 fn monitor_for_point(monitors: &[(String, Rect)], px: f64, py: f64) -> Option<&(String, Rect)> {
-    monitors.iter().find(|(_, r)| {
-        let bx = r.x as f64;
-        let by = r.y as f64;
-        let bw = r.width.max(1) as f64;
-        let bh = r.height.max(1) as f64;
-        px >= bx && px <= bx + bw && py >= by && py <= by + bh
-    })
+    monitors
+        .iter()
+        .find(|(_, r)| {
+            let bx = r.x as f64;
+            let by = r.y as f64;
+            let bw = r.width.max(1) as f64;
+            let bh = r.height.max(1) as f64;
+            px >= bx && px < bx + bw && py >= by && py < by + bh
+        })
+        .or_else(|| {
+            monitors.iter().find(|(_, r)| {
+                let bx = r.x as f64;
+                let by = r.y as f64;
+                let bw = r.width.max(1) as f64;
+                let bh = r.height.max(1) as f64;
+                px >= bx && px <= bx + bw && py >= by && py <= by + bh
+            })
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1152,6 +1251,7 @@ fn recover_orphaned_recordings_in(
                 .telemetry_path
                 .is_file()
                 .then(|| meta.telemetry_path.to_string_lossy().into_owned()),
+            webcam_offset_ms: None,
             cursor_baked_in: meta.cursor_baked_in,
             audio_tracks: meta.audio_tracks,
             first_frame_mono_us: parse_first_frame_ts(&ts_path).map(|(mono, _)| mono),
@@ -1532,35 +1632,40 @@ impl RecorderController {
                             .ok_or_else(|| "no target window found for capture".to_string())?
                     };
                     logical_bounds = win.rect();
-                    region_rect = scale_logical_rect_for_monitor(&logical_bounds, &mons);
-                    capture_dims = (
-                        region_rect.width.max(2) as u32,
-                        region_rect.height.max(2) as u32,
-                    );
+                    // gpu-screen-recorder 6+ scales Wayland logical region coordinates internally.
+                    region_rect = logical_bounds;
+                    let phys = scale_logical_rect_for_monitor(&logical_bounds, &mons);
+                    capture_dims = (phys.width.max(2) as u32, phys.height.max(2) as u32);
                     "region".into()
                 }
                 CaptureSource::Region => {
-                    let out = Command::new("slurp")
-                        .output()
-                        .map_err(|e| format!("slurp failed: {e}"))?;
-                    if !out.status.success() {
-                        return Err("selection cancelled".into());
-                    }
-                    let geom = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let r = parse_slurp_rect(&geom)
-                        .ok_or_else(|| "invalid selection geometry".to_string())?;
+                    let r = if let Some(preselected) = opts.region {
+                        preselected
+                    } else {
+                        let out = Command::new("slurp")
+                            .output()
+                            .map_err(|e| format!("slurp failed: {e}"))?;
+                        if !out.status.success() {
+                            return Err("selection cancelled".into());
+                        }
+                        let geom = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        parse_slurp_rect(&geom)
+                            .ok_or_else(|| "invalid selection geometry".to_string())?
+                    };
                     logical_bounds = r;
-                    region_rect = scale_logical_rect_for_monitor(&logical_bounds, &mons);
-                    capture_dims = (
-                        region_rect.width.max(2) as u32,
-                        region_rect.height.max(2) as u32,
-                    );
+                    region_rect = logical_bounds;
+                    let phys = scale_logical_rect_for_monitor(&logical_bounds, &mons);
+                    capture_dims = (phys.width.max(2) as u32, phys.height.max(2) as u32);
                     "region".into()
                 }
             }
         };
 
-        let cursor_baked_in = is_software_cursor_active();
+        let cursor_baked_in = selected_mon
+            .as_ref()
+            .and_then(|m| m.hardware_cursors_in_use)
+            .map(|hw| !hw)
+            .unwrap_or_else(is_software_cursor_active);
         let (args, audio_tracks) = build_gsr_args_with_ipc(
             &window_arg,
             &opts,
@@ -1601,15 +1706,16 @@ impl RecorderController {
             return Err(format!("gpu-screen-recorder failed ({exit_st}): {log_msg}"));
         }
 
-        let (webcam_child, webcam_path) = if opts.webcam_enabled {
+        let (webcam_child, webcam_path, webcam_started_realtime_us) = if opts.webcam_enabled {
             let cam_dev = opts.camera_device.as_deref().unwrap_or("/dev/video0");
             let wpath = mdir.join(format!("{id}.cam.mp4"));
+            let w_ts = now_realtime_us();
             match spawn_v4l2_webcam(cam_dev, &wpath) {
-                Some(c) => (Some(c), Some(wpath)),
-                None => (None, None),
+                Some(c) => (Some(c), Some(wpath), Some(w_ts)),
+                None => (None, None, None),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let primary_monitor_name = selected_mon.as_ref().map(|m| m.name.clone());
@@ -1819,15 +1925,14 @@ impl RecorderController {
                 }
             }
         };
-        let sanitized_target: String = target_label
-            .chars()
-            .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
-            .collect();
-        let marker_content = format!(
-            "{id}\t{started_epoch}\t{sanitized_target}\t{}\n",
-            child.id()
+        write_recording_marker(
+            &marker_path,
+            &id,
+            started_epoch,
+            target_label,
+            child.id(),
+            false,
         );
-        let _ = write_file_durable(&marker_path, marker_content.as_bytes());
         *guard = Some(ActiveRecording {
             project_id: id,
             video_path,
@@ -1842,6 +1947,7 @@ impl RecorderController {
             primary_monitor_rect,
             webcam_child,
             webcam_path,
+            webcam_started_realtime_us,
             started_at,
             started_realtime_us,
             paused_at: None,
@@ -1878,10 +1984,23 @@ impl RecorderController {
         }
         let (px, py) =
             cursor_position().ok_or_else(|| "cannot read cursor position".to_string())?;
-        let nx = ((px - rec.logical_bounds.x as f64) / rec.logical_bounds.width.max(1) as f64)
-            .clamp(0.0, 1.0);
-        let ny = ((py - rec.logical_bounds.y as f64) / rec.logical_bounds.height.max(1) as f64)
-            .clamp(0.0, 1.0);
+        let mut tracked = Vec::new();
+        if let Some(ref pname) = rec.primary_monitor_name {
+            tracked.push((pname.clone(), rec.primary_monitor_rect));
+        }
+        for em in &rec.extra_monitors {
+            tracked.push((em.name.clone(), em.rect));
+        }
+        let (bounds, mon_name) = if tracked.len() > 1 {
+            match monitor_for_point(&tracked, px, py) {
+                Some((name, rect)) => (*rect, Some(name.clone())),
+                None => (rec.logical_bounds, rec.primary_monitor_name.clone()),
+            }
+        } else {
+            (rec.logical_bounds, rec.primary_monitor_name.clone())
+        };
+        let nx = ((px - bounds.x as f64) / bounds.width.max(1) as f64).clamp(0.0, 1.0);
+        let ny = ((py - bounds.y as f64) / bounds.height.max(1) as f64).clamp(0.0, 1.0);
         let click_shape = active_window()
             .map(|w| infer_cursor_shape(&w.class, true).to_string())
             .or_else(|| Some("pointer".into()));
@@ -1893,7 +2012,7 @@ impl RecorderController {
                 y: ny,
                 clicked: true,
                 button: Some(button.unwrap_or_else(|| "left".into())),
-                monitor: rec.primary_monitor_name.clone(),
+                monitor: mon_name,
                 shape: click_shape,
             });
         }
@@ -1932,6 +2051,8 @@ impl RecorderController {
                     y: em.rect.y,
                     width: em.width,
                     height: em.height,
+                    logical_width: Some(em.rect.width.max(2) as u32),
+                    logical_height: Some(em.rect.height.max(2) as u32),
                     video_path: em.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms,
@@ -1944,7 +2065,7 @@ impl RecorderController {
         let metadata = has_video
             .then(|| probe_video_metadata(&rec.video_path))
             .flatten();
-        if !has_video || (interrupted && metadata.is_none()) {
+        if !has_video || metadata.is_none() {
             let log_tail = fs::read_to_string(&rec.log_path).unwrap_or_default();
             let _ = fs::remove_file(&rec.log_path);
             let _ = fs::remove_file(&rec.sidecar_path);
@@ -2040,6 +2161,12 @@ impl RecorderController {
                 None
             }
         });
+        let webcam_offset_ms = saved_webcam.as_ref().and_then(|_| {
+            rec.webcam_started_realtime_us.map(|w_us| {
+                let delta_us = i128::from(w_us) - i128::from(anchor_realtime_us);
+                i64::try_from(delta_us / 1000).unwrap_or(0)
+            })
+        });
         let webcam = WebcamConfig {
             enabled: rec.webcam_enabled || saved_webcam.is_some(),
             ..WebcamConfig::default()
@@ -2054,6 +2181,8 @@ impl RecorderController {
                     y: rec.primary_monitor_rect.y,
                     width: probed_w,
                     height: probed_h,
+                    logical_width: Some(rec.primary_monitor_rect.width.max(2) as u32),
+                    logical_height: Some(rec.primary_monitor_rect.height.max(2) as u32),
                     video_path: rec.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms: None,
@@ -2089,6 +2218,7 @@ impl RecorderController {
             peaks_path: None,
             poster_path: None,
             webcam_path: saved_webcam,
+            webcam_offset_ms,
             telemetry_path: Some(rec.telemetry_path.to_string_lossy().into_owned()),
             cursor_baked_in: rec.cursor_baked_in,
             audio_tracks: rec.audio_tracks.clone(),
@@ -2131,6 +2261,18 @@ impl RecorderController {
             .map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&rec.sidecar_path);
         let _ = fs::remove_file(first_frame_path(&rec.video_path));
+        if !interrupted {
+            let safe_title: String = proj
+                .title
+                .chars()
+                .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
+                .collect();
+            let saved_line = format!(
+                "{}\t{}\t{}\t{}\n",
+                proj.id, proj.duration_ms, safe_title, proj.video_path
+            );
+            let _ = write_file_durable(&recording_saved_marker_path(), saved_line.as_bytes());
+        }
 
         // Kick off non-blocking background proxy + peaks + poster generation
         spawn_post_capture_jobs(
@@ -2169,14 +2311,6 @@ impl RecorderController {
                 Duration::from_secs(2),
             );
         }
-        if let Some(ref wc) = rec.webcam_child {
-            let sig = if next_paused {
-                rustix::process::Signal::STOP
-            } else {
-                rustix::process::Signal::CONT
-            };
-            signal_child(wc, sig);
-        }
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
             rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed);
@@ -2185,6 +2319,19 @@ impl RecorderController {
             rec.paused_at = Some(Instant::now());
             rec.paused_flag.store(true, Ordering::Relaxed);
         }
+        let target_label = rec
+            .primary_monitor_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("the screen");
+        write_recording_marker(
+            &rec.marker_path,
+            &rec.project_id,
+            rec.started_realtime_us / 1_000_000,
+            target_label,
+            rec.child.id(),
+            rec.paused_at.is_some(),
+        );
         drop(guard);
         Ok(self.status())
     }
@@ -2206,15 +2353,16 @@ impl RecorderController {
         let _ = fs::remove_file(&ipc_socket);
 
         let secs = opts.seconds.clamp(10, 600);
+        let replay_storage = if secs > 120 { "disk" } else { "ram" };
         let mut args = vec![
             "-w".into(),
             target_mon,
             "-f".into(),
-            opts.fps.clamp(30, 120).to_string(),
+            opts.fps.clamp(30, 240).to_string(),
             "-r".into(),
             secs.to_string(),
             "-replay-storage".into(),
-            "ram".into(),
+            replay_storage.into(),
             "-k".into(),
             "hevc".into(),
             "-q".into(),
@@ -2372,8 +2520,9 @@ pub fn build_gsr_args_with_ipc(
     rect: Rect,
     ipc_socket: Option<&Path>,
 ) -> (Vec<String>, Vec<String>) {
-    let clamped_fps = opts.fps.clamp(24, 120);
-    let keyint = clamped_fps.to_string();
+    let clamped_fps = opts.fps.clamp(24, 240);
+    // gpu-screen-recorder `-keyint` takes seconds, not frames; 1s keeps seeking and cuts instant.
+    let keyint = "1".to_string();
     let (codec, pixfmt, quality) = match opts.preset.as_str() {
         "sharp" => ("hevc", "yuv444", "very_high"),
         "showcase" => ("av1", "yuv420", "very_high"),
@@ -2553,7 +2702,7 @@ pub fn generate_audio_peaks(
     project_id: &str,
     buckets: usize,
 ) -> Option<PathBuf> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = pdeathsig_command("ffmpeg")
         .args(["-loglevel", "error", "-i"])
         .arg(video_path)
         .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
@@ -2562,27 +2711,71 @@ pub fn generate_audio_peaks(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut raw = Vec::new();
+    // Stream 64KB chunks into 64-sample block peaks (~125 blocks/sec) so long recordings never bloat RAM.
+    const BLOCK_SAMPLES: usize = 64;
+    let mut block_peaks: Vec<f32> = Vec::new();
+    let mut cur_block_peak = 0.0f32;
+    let mut cur_block_count = 0usize;
+    let mut total_samples = 0usize;
+    let mut carry: Option<u8> = None;
+    let mut buf = [0u8; 65536];
     if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_end(&mut raw);
+        while let Ok(read_n) = stdout.read(&mut buf) {
+            if read_n == 0 {
+                break;
+            }
+            let mut idx = 0usize;
+            if let Some(prev) = carry.take() {
+                let sample = i16::from_le_bytes([prev, buf[0]]);
+                let v = (sample as f32 / 32768.0).abs();
+                if v > cur_block_peak {
+                    cur_block_peak = v;
+                }
+                cur_block_count += 1;
+                total_samples += 1;
+                if cur_block_count >= BLOCK_SAMPLES {
+                    block_peaks.push(cur_block_peak);
+                    cur_block_peak = 0.0;
+                    cur_block_count = 0;
+                }
+                idx = 1;
+            }
+            while idx + 1 < read_n {
+                let sample = i16::from_le_bytes([buf[idx], buf[idx + 1]]);
+                let v = (sample as f32 / 32768.0).abs();
+                if v > cur_block_peak {
+                    cur_block_peak = v;
+                }
+                cur_block_count += 1;
+                total_samples += 1;
+                if cur_block_count >= BLOCK_SAMPLES {
+                    block_peaks.push(cur_block_peak);
+                    cur_block_peak = 0.0;
+                    cur_block_count = 0;
+                }
+                idx += 2;
+            }
+            if idx < read_n {
+                carry = Some(buf[idx]);
+            }
+        }
+    }
+    if cur_block_count > 0 {
+        block_peaks.push(cur_block_peak);
     }
     let _ = child.wait();
-    let sample_count = raw.len() / 2;
-    if sample_count < 64 {
+    if total_samples < 64 || block_peaks.is_empty() {
         return None;
     }
     let n = buckets.clamp(64, 1200);
-    let step = (sample_count / n).max(1);
     let mut peaks = Vec::with_capacity(n);
     let mut max_val = 0.0f32;
+    let bcount = block_peaks.len();
     for i in 0..n {
-        let start = i * step;
-        let end = ((i + 1) * step).min(sample_count);
+        let start = (i * bcount) / n;
+        let end = (((i + 1) * bcount) / n).max(start + 1).min(bcount);
         let mut peak = 0.0f32;
-        for s_idx in start..end {
-            let b0 = raw[s_idx * 2];
-            let b1 = raw[s_idx * 2 + 1];
-            let v = (i16::from_le_bytes([b0, b1]) as f32 / 32768.0).abs();
+        for &v in &block_peaks[start..end] {
             if v > peak {
                 peak = v;
             }
@@ -2603,9 +2796,19 @@ pub fn generate_audio_peaks(
     Some(peaks_path)
 }
 
+fn low_priority_ffmpeg() -> Command {
+    if Path::new("/usr/bin/nice").is_file() {
+        let mut cmd = pdeathsig_command("/usr/bin/nice");
+        cmd.args(["-n", "10", "ffmpeg"]);
+        cmd
+    } else {
+        pdeathsig_command("ffmpeg")
+    }
+}
+
 fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf> {
     let proxy_path = media_dir().join(format!("{project_id}.proxy.mp4"));
-    let nvenc_ok = Command::new("ffmpeg")
+    let nvenc_ok = low_priority_ffmpeg()
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args([
@@ -2636,17 +2839,12 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
     if nvenc_ok && proxy_path.exists() {
         return Some(proxy_path);
     }
-    let vaapi_dev = std::fs::read_dir("/dev/dri").ok().and_then(|rd| {
-        rd.flatten()
-            .find(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with("renderD"))
-            })
-            .map(|e| e.path())
-    });
-    if let Some(dev) = vaapi_dev {
-        let vaapi_ok = Command::new("ffmpeg")
+    if let Some((dev, driver)) = find_vaapi_render_node() {
+        let mut cmd = low_priority_ffmpeg();
+        if let Some(drv) = driver {
+            cmd.env("LIBVA_DRIVER_NAME", drv);
+        }
+        let vaapi_ok = cmd
             .args(["-y", "-loglevel", "error", "-vaapi_device"])
             .arg(&dev)
             .args(["-i"])
@@ -2678,7 +2876,7 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             return Some(proxy_path);
         }
     }
-    let sw_ok = Command::new("ffmpeg")
+    let sw_ok = low_priority_ffmpeg()
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args([
@@ -2731,8 +2929,26 @@ pub fn copy_png_to_clipboard(path: &Path) -> Result<(), String> {
 }
 
 pub fn copy_png_bytes_to_clipboard(bytes: &[u8]) -> Result<(), String> {
-    let mut child = Command::new("wl-copy")
-        .args(["--type", "image/png"])
+    let mut cmd = if is_systemd_user_active() {
+        let mut scoped = Command::new("systemd-run");
+        scoped.args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--description=Reaper Clipboard",
+            "--",
+            "wl-copy",
+            "--type",
+            "image/png",
+        ]);
+        scoped
+    } else {
+        let mut plain = Command::new("wl-copy");
+        plain.args(["--type", "image/png"]);
+        plain
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2868,6 +3084,7 @@ mod tests {
             preset: "sharp".into(),
             display: None,
             window_address: None,
+            region: None,
             track_cursor: true,
             auto_zoom: true,
             webcam_enabled: false,
@@ -2890,7 +3107,7 @@ mod tests {
         assert!(args.contains(&"yuv444".to_string()));
         assert!(args.contains(&"limited".to_string()));
         assert!(args.contains(&"cfr".to_string()));
-        assert!(args.windows(2).any(|w| w[0] == "-keyint" && w[1] == "60"));
+        assert!(args.windows(2).any(|w| w[0] == "-keyint" && w[1] == "1"));
         assert!(args.contains(&"movflags=+hybrid_fragmented+frag_keyframe".to_string()));
         assert!(args.contains(&"-write-first-frame-ts".to_string()));
         assert!(args.contains(&"/tmp/gsr.sock".to_string()));
@@ -2916,6 +3133,7 @@ mod tests {
             refresh_rate: 60.0,
             transform: 0,
             focused: true,
+            hardware_cursors_in_use: Some(true),
         };
         let logical = Rect {
             x: 100,
@@ -3031,6 +3249,7 @@ mod tests {
             },
             webcam_child: Some(webcam_child),
             webcam_path: Some(webcam.clone()),
+            webcam_started_realtime_us: None,
             started_at: Instant::now(),
             started_realtime_us: 0,
             paused_at: None,
@@ -3287,6 +3506,7 @@ mod tests {
             preset: "sharp".into(),
             display: None,
             window_address: None,
+            region: None,
             track_cursor: false,
             auto_zoom: false,
             webcam_enabled: false,

@@ -5,7 +5,6 @@ use crate::project::{
 use crate::telemetry::ZoomKeyframe;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CutSuggestion {
@@ -90,6 +89,8 @@ pub struct AgentVideoPatch {
     pub show_captions: Option<bool>,
     #[serde(default)]
     pub caption_style: Option<CaptionStyle>,
+    #[serde(default)]
+    pub audio_mix: Option<reaper_audio::AudioMixConfig>,
 }
 
 const FILLER_WORDS: &[&str] = &["um", "uh", "uhh", "umm", "erm", "hmm", "ah", "ahh"];
@@ -224,6 +225,34 @@ pub fn suggest_chapters(project: &VideoProject) -> Vec<ChapterMarker> {
     chapters
 }
 
+fn preferred_speech_audio_map(project: &VideoProject) -> String {
+    if let Some(idx) = project.audio_tracks.iter().position(|r| r == "mic") {
+        return format!("0:a:{idx}");
+    }
+    if let Some(idx) = project.audio_tracks.iter().position(|r| r == "mix") {
+        return format!("0:a:{idx}");
+    }
+    "0:a:0".into()
+}
+
+fn coalesce_voiced_spans(
+    spans: Vec<(u64, u64)>,
+    max_gap_ms: u64,
+    max_chunk_ms: u64,
+) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in spans {
+        if let Some(last) = out.last_mut() {
+            if s.saturating_sub(last.1) <= max_gap_ms && e.saturating_sub(last.0) <= max_chunk_ms {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
 pub fn analyze_video_project(
     project: &VideoProject,
     opts: &AnalyzeOptions,
@@ -235,11 +264,15 @@ pub fn analyze_video_project(
     let noise = opts.noise_db.clamp(-60.0, -10.0);
     let min_d = opts.min_silence_s.clamp(0.2, 5.0);
     let filter = format!("silencedetect=noise={noise:.1}dB:d={min_d:.2}");
-    let out = Command::new("ffmpeg")
+    let audio_map = preferred_speech_audio_map(project);
+    let out = crate::capture::pdeathsig_command("ffmpeg")
         .args([
             "-hide_banner",
             "-i",
             &project.video_path,
+            "-map",
+            &audio_map,
+            "-vn",
             "-af",
             &filter,
             "-f",
@@ -302,7 +335,9 @@ pub fn apply_agent_patch(project: &mut VideoProject, patch: AgentVideoPatch) {
         project.trim.start_ms = s.min(project.duration_ms);
     }
     if let Some(e) = patch.trim_end_ms {
-        project.trim.end_ms = e.clamp(project.trim.start_ms + 250, project.duration_ms.max(250));
+        let dur = project.duration_ms.max(250);
+        let lo = project.trim.start_ms.saturating_add(250).min(dur);
+        project.trim.end_ms = e.clamp(lo, dur);
     }
     if patch.clear_cuts == Some(true) {
         project.trim.cuts.clear();
@@ -359,6 +394,9 @@ pub fn apply_agent_patch(project: &mut VideoProject, patch: AgentVideoPatch) {
     }
     if let Some(style) = patch.caption_style {
         project.caption_style = style;
+    }
+    if let Some(mix) = patch.audio_mix {
+        project.audio_mix = mix;
     }
 }
 
@@ -469,14 +507,212 @@ fn find_stt_engine() -> Option<(&'static str, std::path::PathBuf)> {
     None
 }
 
-fn transcribe_wav_slice(engine: &str, bin: &Path, wav_path: &Path) -> Result<String, String> {
+fn find_whisper_model() -> Option<std::path::PathBuf> {
+    for env_key in ["REAPER_WHISPER_MODEL", "WHISPER_MODEL", "WHISPER_CPP_MODEL"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let p = std::path::PathBuf::from(val);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let mut dirs_to_check = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_check.push(home.join(".local/share/reaper/models"));
+        dirs_to_check.push(home.join(".local/share/whisper.cpp"));
+        dirs_to_check.push(home.join(".local/share/whisper"));
+        dirs_to_check.push(home.join(".cache/whisper.cpp"));
+        dirs_to_check.push(home.join(".cache/whisper"));
+    }
+    dirs_to_check.push(std::path::PathBuf::from("/usr/share/whisper.cpp"));
+    dirs_to_check.push(std::path::PathBuf::from("/usr/share/whisper.cpp/models"));
+    for dir in dirs_to_check {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut candidates: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("bin")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("ggml-"))
+            })
+            .collect();
+        candidates.sort();
+        if let Some(best) = candidates.into_iter().next() {
+            return Some(best);
+        }
+    }
+    None
+}
+
+pub fn parse_whisper_json_words(raw_json: &str, base_ms: u64, end_ms: u64) -> Vec<CaptionWord> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(segments) = val.get("transcription").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for seg in segments {
+        if let Some(tokens) = seg.get("tokens").and_then(|v| v.as_array()) {
+            for tok in tokens {
+                let text = tok.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let trimmed = text.trim();
+                if trimmed.is_empty()
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+                {
+                    continue;
+                }
+                let off_from = tok
+                    .get("offsets")
+                    .and_then(|o| o.get("from"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let off_to = tok
+                    .get("offsets")
+                    .and_then(|o| o.get("to"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(off_from + 80);
+                let ws = base_ms.saturating_add(off_from).min(end_ms);
+                let we = base_ms.saturating_add(off_to).max(ws + 40).min(end_ms);
+                if text.starts_with(' ') || out.is_empty() {
+                    out.push(CaptionWord {
+                        word: trimmed.to_string(),
+                        start_ms: ws,
+                        end_ms: we,
+                    });
+                } else if let Some(prev) = out.last_mut() {
+                    prev.word.push_str(trimmed);
+                    prev.end_ms = prev.end_ms.max(we);
+                }
+            }
+            continue;
+        }
+        let text = transcript_text(seg.get("text").and_then(|v| v.as_str()).unwrap_or(""));
+        if text.is_empty() {
+            continue;
+        }
+        let off_from = seg
+            .get("offsets")
+            .and_then(|o| o.get("from"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let off_to = seg
+            .get("offsets")
+            .and_then(|o| o.get("to"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(off_from + 200);
+        let ws = base_ms.saturating_add(off_from).min(end_ms);
+        let we = base_ms.saturating_add(off_to).max(ws + 80).min(end_ms);
+        for cue in build_caption_cues_for_span(ws, we, &text, 64, 0) {
+            out.extend(cue.words);
+        }
+    }
+    out
+}
+
+pub fn build_caption_cues_from_words(
+    words: Vec<CaptionWord>,
+    max_words_per_cue: usize,
+    id_offset: usize,
+) -> Vec<CaptionCue> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = max_words_per_cue.max(1);
+    let mut cues = Vec::new();
+    let mut current: Vec<CaptionWord> = Vec::new();
+    for word in words {
+        let ends_sentence = word
+            .word
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, '.' | '!' | '?' | ';' | ':'));
+        let pause_gap = current
+            .last()
+            .is_some_and(|prev| word.start_ms.saturating_sub(prev.end_ms) >= 480);
+        if !current.is_empty() && (current.len() >= chunk_size || pause_gap) {
+            let cue_start = current.first().map_or(0, |w| w.start_ms);
+            let cue_end = current.last().map_or(cue_start + 120, |w| w.end_ms);
+            let cue_text = current
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            cues.push(CaptionCue {
+                id: format!("cap-{}", id_offset + cues.len() + 1),
+                start_ms: cue_start,
+                end_ms: cue_end.max(cue_start + 120),
+                text: cue_text,
+                words: std::mem::take(&mut current),
+            });
+        }
+        current.push(word);
+        if ends_sentence && current.len() >= 3 {
+            let cue_start = current.first().map_or(0, |w| w.start_ms);
+            let cue_end = current.last().map_or(cue_start + 120, |w| w.end_ms);
+            let cue_text = current
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            cues.push(CaptionCue {
+                id: format!("cap-{}", id_offset + cues.len() + 1),
+                start_ms: cue_start,
+                end_ms: cue_end.max(cue_start + 120),
+                text: cue_text,
+                words: std::mem::take(&mut current),
+            });
+        }
+    }
+    if !current.is_empty() {
+        let cue_start = current.first().map_or(0, |w| w.start_ms);
+        let cue_end = current.last().map_or(cue_start + 120, |w| w.end_ms);
+        let cue_text = current
+            .iter()
+            .map(|w| w.word.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        cues.push(CaptionCue {
+            id: format!("cap-{}", id_offset + cues.len() + 1),
+            start_ms: cue_start,
+            end_ms: cue_end.max(cue_start + 120),
+            text: cue_text,
+            words: current,
+        });
+    }
+    cues
+}
+
+fn transcribe_wav_slice(
+    engine: &str,
+    bin: &Path,
+    wav_path: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<(String, Vec<CaptionWord>), String> {
     let mut cmd = crate::capture::pdeathsig_command(&bin.to_string_lossy());
+    let json_prefix = wav_path.with_extension("out");
+    let json_path = wav_path.with_extension("out.json");
     match engine {
         "voxtype" => {
             cmd.args(["transcribe"]).arg(wav_path);
         }
         "whisper-cli" => {
-            cmd.args(["-nt", "-np", "-f"]).arg(wav_path);
+            let model = find_whisper_model().ok_or_else(|| {
+                "whisper-cli needs a GGML model (set REAPER_WHISPER_MODEL or place ggml-*.bin in ~/.local/share/whisper.cpp)".to_string()
+            })?;
+            cmd.arg("-m")
+                .arg(model)
+                .args(["-np", "-ojf", "-sow", "-ml", "1", "-f"])
+                .arg(wav_path)
+                .arg("-of")
+                .arg(&json_prefix);
         }
         _ => {
             cmd.arg(wav_path).args(["--output_format", "txt"]);
@@ -493,7 +729,23 @@ fn transcribe_wav_slice(engine: &str, bin: &Path, wav_path: &Path) -> Result<Str
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("{engine} failed: {}", stderr.trim()));
     }
-    Ok(transcript_text(&String::from_utf8_lossy(&out.stdout)))
+    if engine == "whisper-cli" {
+        if let Ok(raw_json) = std::fs::read_to_string(&json_path) {
+            let words = parse_whisper_json_words(&raw_json, start_ms, end_ms);
+            if !words.is_empty() {
+                let text = words
+                    .iter()
+                    .map(|w| w.word.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok((text, words));
+            }
+        }
+    }
+    Ok((
+        transcript_text(&String::from_utf8_lossy(&out.stdout)),
+        Vec::new(),
+    ))
 }
 
 pub fn transcript_text(stdout: &str) -> String {
@@ -506,7 +758,7 @@ pub fn transcript_text(stdout: &str) -> String {
             }
             rest.trim()
         })
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("detected language:"))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -532,13 +784,24 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
     )
     .map(|r| r.cuts)
     .unwrap_or_default();
-    let spans = voiced_spans_from_silences(&silences, project.duration_ms);
+    let spans = coalesce_voiced_spans(
+        voiced_spans_from_silences(&silences, project.duration_ms),
+        1_500,
+        25_000,
+    );
     if spans.is_empty() {
         return Ok(Vec::new());
     }
     let tmp_dir =
         std::env::temp_dir().join(format!("reaper-stt-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create STT tmpdir: {e}"))?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&tmp_dir)
+            .map_err(|e| format!("failed to create STT tmpdir: {e}"))?;
+    }
     struct TmpCleanup(std::path::PathBuf);
     impl Drop for TmpCleanup {
         fn drop(&mut self) {
@@ -546,6 +809,7 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
         }
     }
     let _cleanup = TmpCleanup(tmp_dir.clone());
+    let audio_map = preferred_speech_audio_map(project);
 
     let mut cues = Vec::new();
     let mut last_err = None;
@@ -563,6 +827,8 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
                 &format!("{dur_s:.3}"),
                 "-i",
                 &project.video_path,
+                "-map",
+                &audio_map,
                 "-vn",
                 "-ac",
                 "1",
@@ -575,11 +841,19 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
             .status()
             .map_err(|e| format!("ffmpeg audio extract failed: {e}"))?;
         if !status.success() || !wav.exists() {
+            last_err = Some(format!(
+                "ffmpeg audio extract failed for segment {}..{}ms",
+                start_ms, end_ms
+            ));
             continue;
         }
-        match transcribe_wav_slice(engine, &bin, &wav) {
-            Ok(text) => {
-                let span_cues = build_caption_cues_for_span(start_ms, end_ms, &text, 7, cues.len());
+        match transcribe_wav_slice(engine, &bin, &wav, start_ms, end_ms) {
+            Ok((text, timed_words)) => {
+                let span_cues = if !timed_words.is_empty() {
+                    build_caption_cues_from_words(timed_words, 7, cues.len())
+                } else {
+                    build_caption_cues_for_span(start_ms, end_ms, &text, 7, cues.len())
+                };
                 cues.extend(span_cues);
             }
             Err(e) => last_err = Some(e),
@@ -646,6 +920,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],

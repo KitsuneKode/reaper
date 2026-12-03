@@ -57,15 +57,9 @@ impl ExportOptions {
     }
 
     fn layout(&self, project: &VideoProject) -> format::Layout {
-        let fixed = format::base_canvas(&project.frame.aspect).is_some();
-        format::export_layout(
-            &LayoutInput::of(project),
-            if fixed {
-                self.canvas_height
-            } else {
-                self.max_height
-            },
-        )
+        let input = LayoutInput::of(project);
+        let out_height = format::export_out_height(&input, self.canvas_height, self.max_height);
+        format::export_layout(&input, out_height)
     }
 }
 
@@ -360,10 +354,16 @@ pub fn subtitle_force_style(style: &CaptionStyle, at: &CaptionPlacement) -> Stri
     let to_play_x = |px: f64| (px / out_w * PLAY_RES_X).round().max(0.0);
     let to_play = |px: f64| (px / out_h * PLAY_RES_Y).round().max(0.0);
     let scale = style.font_scale.clamp(0.75, 1.5);
-    let font_px = (28.0 * unit * scale).round().max(1.0);
+    let canvas_unit = (out_w.min(out_h) / 1080.0).max(unit);
+    let font_px = (30.0 * canvas_unit * scale).round().max(12.0);
     let font = (font_px * GEIST_WIN_HEIGHT_PER_EM / out_h * PLAY_RES_Y * 10.0).round() / 10.0;
     let font = font.max(6.0);
-    let box_h = (font_px * 2.15).ceil();
+    let pad_y = if style.preset == "minimal" {
+        0.42
+    } else {
+        0.56
+    };
+    let box_h = (font_px * (1.28 + pad_y * 2.0)).ceil();
     let max_w = (frame.w * 0.88)
         .min(at.safe.map_or(out_w, |s| s.w))
         .max(64.0);
@@ -410,6 +410,8 @@ pub fn subtitle_force_style(style: &CaptionStyle, at: &CaptionPlacement) -> Stri
     let margin_r = to_play_x(out_w - span.right());
     let look = if style.preset == "outline" {
         "BorderStyle=1,Outline=1.5,Shadow=0".to_string()
+    } else if style.preset == "bold" {
+        "BorderStyle=1,Outline=2.2,Shadow=0".to_string()
     } else {
         let alpha = if style.preset == "minimal" {
             "52"
@@ -661,7 +663,14 @@ pub fn prepare_export_assets(
     opts: &ExportOptions,
 ) -> Result<ExportAssets, String> {
     let dir = std::env::temp_dir().join(format!("reaper-exp-{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create export tmpdir: {e}"))?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("failed to create export tmpdir: {e}"))?;
+    }
 
     let layout = opts.layout(project);
     let (out_w, out_h) = (layout.out_w, layout.out_h);
@@ -1286,6 +1295,9 @@ pub fn sweep_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize
         "reaper-encoder-probe-",
         "reaper-render-audio-",
         "reaper-export-",
+        "reaper-exp-",
+        "reaper-stt-",
+        "reaper-mcp-sheet-",
     ];
     let my_uid = rustix::process::getuid().as_raw();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1369,7 +1381,7 @@ where
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("reaper-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    let out_path: PathBuf = dir.join(format!("{stem}.{ext}"));
+    let out_path: PathBuf = unique_export_path(&dir, &stem, ext);
     let tmp_path: PathBuf = dir.join(format!(".{stem}-{}.{ext}", Uuid::new_v4().simple()));
 
     // Primary path: short-lived encoder-agnostic wgpu compositor + reaper-audio DSP worker
@@ -1511,6 +1523,11 @@ pub fn render_with_ffmpeg(
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    if !project.monitor_switches.is_empty() {
+        return Err(
+            "Exports that switch between monitors need the GPU renderer (reaper-render)".into(),
+        );
+    }
     let assets = prepare_export_assets(project, opts)?;
     let source = Path::new(&project.video_path);
     let owned_mix = crate::project::owned_voiceovers(&project.audio_mix);
@@ -1675,6 +1692,20 @@ fn publish_video_export(
     result
 }
 
+fn unique_export_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let base = dir.join(format!("{stem}.{ext}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 2..1000u32 {
+        let candidate = dir.join(format!("{stem}-{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}.{ext}", Uuid::new_v4().simple()))
+}
+
 fn find_gpu_render_worker() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1730,6 +1761,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1849,6 +1881,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1965,6 +1998,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -2051,6 +2085,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],

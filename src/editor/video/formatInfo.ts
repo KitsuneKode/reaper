@@ -1,5 +1,11 @@
 import type { ExportPreset, Reframe, VideoProject } from "../../lib/types";
-import { baseLayout, exportLayout, layoutInputOf, safeInsets } from "../../lib/format";
+import {
+  baseLayout,
+  exportLayout,
+  exportOutHeight,
+  layoutInputOf,
+  safeInsets,
+} from "../../lib/format";
 import type { OutputGeometry } from "../composite";
 import { exportOptionsFor, type FormatPreset } from "./constants";
 
@@ -9,8 +15,8 @@ export function exportSizeLabel(
   format: FormatPreset | null,
 ): string {
   const opts = exportOptionsFor(preset, project.fps, format);
-  const fixed = project.frame.aspect !== "auto";
-  const l = exportLayout(layoutInputOf(project), fixed ? opts.canvas_height : opts.max_height);
+  const input = layoutInputOf(project);
+  const l = exportLayout(input, exportOutHeight(input, opts.canvas_height, opts.max_height));
   return `${l.outW}×${l.outH} · ${opts.fps} fps`;
 }
 

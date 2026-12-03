@@ -83,6 +83,8 @@ fn to_even(v: f64) -> f64 {
 pub fn base_canvas(aspect: &str) -> Option<(u32, u32)> {
     match aspect.trim() {
         "16:9" => Some((1920, 1080)),
+        "21:9" => Some((2560, 1080)),
+        "4:3" => Some((1440, 1080)),
         "1:1" => Some((1080, 1080)),
         "4:5" => Some((1080, 1350)),
         "9:16" => Some((1080, 1920)),
@@ -283,6 +285,29 @@ pub fn base_layout(input: &LayoutInput<'_>) -> Layout {
 /// The export's geometry: the preview's, scaled. `out_height` is the canvas height for a
 /// fixed aspect (1440 or 2160 for long-form YouTube) and the largest recording height for
 /// Auto, where the canvas follows the recording.
+/// The output height an export asks `export_layout` for. A format sets the canvas height;
+/// a fixed aspect without one follows the recording's own resolution (a 1440p take gives
+/// a 1440p-class canvas, up to 4K) unless `max_height` caps the short side; Auto scales
+/// down to `max_height` only.
+pub fn export_out_height(
+    input: &LayoutInput<'_>,
+    canvas_height: Option<u32>,
+    max_height: Option<u32>,
+) -> Option<u32> {
+    let Some((_, base_h)) = base_canvas(input.aspect) else {
+        return max_height;
+    };
+    if canvas_height.is_some() || input.format.is_some() {
+        return canvas_height;
+    }
+    let short = f64::from(input.width.min(input.height)).clamp(1080.0, 2160.0);
+    let cap = max_height
+        .filter(|&h| h >= 240)
+        .map_or(2160.0, |h| f64::from(h).max(1080.0));
+    let k = short.min(cap) / 1080.0;
+    (k > 1.0).then(|| to_even(f64::from(base_h) * k) as u32)
+}
+
 pub fn export_layout(input: &LayoutInput<'_>, out_height: Option<u32>) -> Layout {
     let base = base_layout(input);
     let k = match (base_canvas(input.aspect), out_height.filter(|&h| h >= 240)) {

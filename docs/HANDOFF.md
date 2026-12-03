@@ -30,6 +30,35 @@ A Linux/Hyprland screen recorder, screenshot tool and launch-video studio.
 | `backend-p0`, `redesign`, `formats`, `narration` | merged | Done; keep for history. |
 | `design-brief` | `docs/design-brief` | The brief; now also copied to `docs/DESIGN-BRIEF.md` here. |
 
+| `reconcile` | `land/reconcile` | `land/redesign-on-main` + the Gemini audit batch (`wip/main-gemini-batch`, snapshotted from the main checkout's uncommitted files) + `feat/engine` (webcam clock map). Replaces `landing` as the branch main fast-forwards to. |
+
+### Reconciliation of the Gemini batch (2026-12-03)
+
+The batch and the redesign line built five features twice. One design was kept for each;
+the other's real fixes were ported into it and the rest deleted.
+
+| Feature | Kept | Ported from the other line | Removed |
+|---|---|---|---|
+| Vertical reframing | `frame.reframe: "follow"` (one `ReframeTrack` for preview, GPU and fallback, dead zone, spring, golden fixture) | nothing (the batch's crop had no dead zone or spring and no fallback) | `frame.fit`, `FRAME_FITS`, the Framing "Fill" control, `cover_fill` uniform, `screen_cover_factor` in the shader. Projects saved with `fit: "fill"` open as `reframe: "follow"` (`FrameStyleWire` in Rust, `migrateFrameFit` in `presets.ts`). |
+| Aspect presets | `format.rs` / `format.ts` base canvases + `export_layout`, format presets (YouTube 1440p/4K via `canvas_height`) | 21:9 (2560×1080) and 4:3 (1440×1080) aspects; a fixed aspect with no format now exports at the recording's own resolution class (1440p take → 1440p canvas, up to 4K, capped by `max_height`): `export_out_height` / `exportOutHeight`, used by both exporters and the size label | the batch's `resolve_canvas_dims` scaling and its second `output_geometry` (the redesign had already moved both exporters to `format::export_layout`) |
+| Captions | main's caption styles + the redesign's safe-area/mark placement in all three renderers | two-line wrap and the `bold` preset (preview, GPU), canvas-relative font size `30 × max(min(out)/1080, frame h/1080)` in preview, GPU **and** the libass fallback (fallback box height and `bold` outline too) | nothing |
+| Webcam sync | `feat/engine`'s `CameraSync` clock map (see step 2 below) | the batch's "never SIGSTOP the camera" | `webcam_offset_ms` (see step 2) |
+| Peaks streaming | the batch's 64 KB streaming `generate_audio_peaks` | — | — (HANDOFF §5.4 builds on it) |
+
+Kept from the batch without change in design: pill drag/multi-monitor, slurp in the overlay
+thread, keyint/FPS clamps, eDP-1 double scaling, cursor_baked_in detection, click
+attribution, monitor `first_frame_offset_ms` and `logical_width/height`, hybrid Intel+NVIDIA
+VA-API, audio limiter/aresample/crossfade, auto-zoom cluster trimming, ai_cut fixes, 10-bit
+decode, bridge hardening (CSP + Referrer-Policy on HTML next to the redesign's
+Cache-Control, persisted secret, Host check, Range suffix, record/export exclusion, new
+routes), MCP tools/resources/prompts (the vertical-short prompt now sets `reframe: "follow"`
+and a format), 409 rebase / 401 reauth, redaction before crop, CommandMenu search, the
+Electron VA-API switches (merged with the redesign's GPU rasterization switches). The
+fallback refuses projects with monitor switches up front (it cannot render them); the
+batch's refusal of every fixed aspect was dropped because the fallback renders formats.
+Shader: the batch's "bicubic unless 1:1" sampling was kept, rewritten against the reframe
+view rect.
+
 The main checkout `~/Projects/reaper` belongs to another agent (it may have uncommitted overlay files). Never edit it; never merge into it yourself unless your task says so.
 
 ## 3. Rules that came from real failures
