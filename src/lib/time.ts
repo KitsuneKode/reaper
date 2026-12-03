@@ -8,7 +8,13 @@ export function relativeTime(iso: string, now = Date.now()): string {
   if (hr < 24) return `${hr} h ago`;
   const d = Math.round(hr / 24);
   if (d < 7) return `${d} d ago`;
-  return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const date = new Date(t);
+  const sameYear = date.getFullYear() === new Date(now).getFullYear();
+  return date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
 }
 
 export function plural(count: number, noun: string, many = `${noun}s`): string {

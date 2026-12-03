@@ -2129,6 +2129,17 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         },
         (Method::Post, "/api/media/voiceover") => match serde_json::from_str::<SaveWebcamPayload>(&body) {
             Ok(payload) => match validate_project_id(&payload.project_id) {
+                Ok(safe_id) if !matches!(
+                    load_project(&projects_dir(), &safe_id),
+                    Ok(ReaperProject::Video(_))
+                ) =>
+                {
+                    json_response(
+                        404,
+                        serde_json::json!({"error": "that recording no longer exists"}).to_string(),
+                        origin_ref,
+                    )
+                }
                 Ok(safe_id) => match decode_data_url(&payload.data_url) {
                     Ok(bytes) if bytes.is_empty() => json_response(
                         400,

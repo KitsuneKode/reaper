@@ -645,8 +645,10 @@ export function formatPillTimer(ms: number): string {
 }
 
 export function formatDuration(ms: number): string {
-  const totalSec = Math.max(0, Math.round(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
+  const totalSec = Number.isFinite(ms) ? Math.max(0, Math.round(ms / 1000)) : 0;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
   const secs = totalSec % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}`;
+  const ss = String(secs).padStart(2, "0");
+  return hours > 0 ? `${hours}:${String(mins).padStart(2, "0")}:${ss}` : `${mins}:${ss}`;
 }

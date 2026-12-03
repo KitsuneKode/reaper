@@ -1,3 +1,4 @@
+import { devDataset, devProjects } from "./worstCase";
 import { DEMO_VIDEO_TARGETS } from "./artwork";
 import {
   type BackdropConfig,
@@ -360,5 +361,9 @@ export function createDemoScreenshotProject(): ScreenshotProject {
 }
 
 export function initialDemoProjects(): ReaperProject[] {
+  if (import.meta.env.DEV && typeof window !== "undefined") {
+    const dev = devProjects(devDataset(window.location.search));
+    if (dev) return dev;
+  }
   return [createDemoVideoProject(), createDemoScreenshotProject()];
 }

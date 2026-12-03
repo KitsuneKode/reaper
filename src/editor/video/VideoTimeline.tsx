@@ -17,6 +17,7 @@ import { useTimelineHover, useTimelineScrub, useTrackLayout } from "./useTimelin
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
 import type { VideoTasks } from "./useVideoTasks";
+import { useMicDevices } from "./useMicDevices";
 import { useVoiceOver, useVoiceOverPlayback } from "./useVoiceOver";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
@@ -51,7 +52,8 @@ export const VideoTimeline = memo(function VideoTimeline({
   videoSrc,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
-  const voice = useVoiceOver({ player, edits });
+  const mics = useMicDevices();
+  const voice = useVoiceOver({ player, edits, deviceId: mics.deviceId });
   const takes = project.audio_mix?.voiceovers ?? [];
   useVoiceOverPlayback(takes, player, voice.phase.kind === "idle" && !project.preview_audio_path);
   const liveTake =
@@ -61,6 +63,10 @@ export const VideoTimeline = memo(function VideoTimeline({
           lengthMs: voice.elapsed * Math.max(0.25, project.trim.speed),
         }
       : null;
+  const zoomBounds = useMemo(
+    () => ({ start: project.trim.start_ms, end: project.trim.end_ms }),
+    [project.trim.start_ms, project.trim.end_ms],
+  );
   const showVoiceTrack = takes.length > 0 || voice.phase.kind !== "idle";
   const hover = useTimelineHover(player, layout.msAtClientX);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
@@ -147,6 +153,7 @@ export const VideoTimeline = memo(function VideoTimeline({
         tlZoom={layout.tlZoom}
         onZoom={layout.setTimelineZoom}
         voice={voice}
+        mics={mics}
       />
 
       <div className="ve-tl-body">
@@ -186,11 +193,18 @@ export const VideoTimeline = memo(function VideoTimeline({
               cuts={trim.cuts}
             />
             {showVoiceTrack && (
-              <VoiceOverTrackRow clips={takes} geo={geo} live={liveTake} onRemove={voice.remove} />
+              <VoiceOverTrackRow
+                clips={takes}
+                geo={geo}
+                live={liveTake}
+                deviceId={mics.deviceId}
+                onRemove={voice.remove}
+              />
             )}
             <ZoomTrackRow
               zooms={project.zooms}
               geo={geo}
+              bounds={zoomBounds}
               musicName={fileName(view.audioMix.music_path)}
               ducked={view.audioMix.auto_duck_music}
               selectedId={selection.selectedId}

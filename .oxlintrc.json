@@ -106,7 +106,14 @@
             "pattern": "^SidebarInset$",
             "allow": [
               "layout",
-              "lib-main"
+              "lib-inset"
+            ]
+          },
+          {
+            "pattern": "^LiveWaveform$",
+            "allow": [
+              "layout",
+              "ve-vo-wave"
             ]
           }
         ]

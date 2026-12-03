@@ -180,23 +180,29 @@ export type ZoomDragMode = "move" | "start" | "end";
 
 export const MIN_ZOOM_MS = 300;
 
+export interface ZoomBounds {
+  start: number;
+  end: number;
+}
+
 export function dragZoomRange(
   zoom: Pick<ZoomKeyframe, "start_ms" | "end_ms">,
   mode: ZoomDragMode,
   deltaMs: number,
-  totalDur: number,
+  bounds: ZoomBounds,
 ): { start_ms: number; end_ms: number } {
-  const total = Math.max(MIN_ZOOM_MS, totalDur);
-  const len = Math.max(MIN_ZOOM_MS, zoom.end_ms - zoom.start_ms);
+  const lo = Math.max(0, bounds.start);
+  const hi = Math.max(lo + MIN_ZOOM_MS, bounds.end);
+  const len = Math.min(hi - lo, Math.max(MIN_ZOOM_MS, zoom.end_ms - zoom.start_ms));
   const d = Math.round(deltaMs);
   if (mode === "move") {
-    const start = Math.min(Math.max(0, zoom.start_ms + d), total - len);
+    const start = Math.min(Math.max(lo, zoom.start_ms + d), hi - len);
     return { start_ms: start, end_ms: start + len };
   }
   if (mode === "start") {
-    const start = Math.min(Math.max(0, zoom.start_ms + d), zoom.end_ms - MIN_ZOOM_MS);
+    const start = Math.min(Math.max(lo, zoom.start_ms + d), zoom.end_ms - MIN_ZOOM_MS);
     return { start_ms: start, end_ms: zoom.end_ms };
   }
-  const end = Math.max(Math.min(total, zoom.end_ms + d), zoom.start_ms + MIN_ZOOM_MS);
+  const end = Math.max(Math.min(hi, zoom.end_ms + d), zoom.start_ms + MIN_ZOOM_MS);
   return { start_ms: zoom.start_ms, end_ms: end };
 }

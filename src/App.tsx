@@ -5,6 +5,7 @@ import { FloatingPill } from "./components/FloatingPill";
 import { StudioView } from "./components/StudioView";
 import { Toaster } from "./components/ui/sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
+import { DevDataToggle } from "./components/DevDataToggle";
 import { useAppearance } from "./hooks/useAppearance";
 import { useCaptureActions } from "./hooks/useCaptureActions";
 import { useCaptureSettings } from "./hooks/useCaptureSettings";
@@ -96,6 +97,7 @@ export function App() {
             showToast={showToast}
           />
         </Suspense>
+        {import.meta.env.DEV && <DevDataToggle />}
         <CommandPalette
           projects={projects}
           activeProject={library.activeProject}

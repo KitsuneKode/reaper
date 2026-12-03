@@ -62,7 +62,7 @@ export function Dashboard(props: DashboardProps) {
         counts={lists.totals}
         onOpenSettings={() => setSettingsOpen(true)}
       />
-      <SidebarInset className="lib-main">
+      <SidebarInset className="lib-inset">
         <LibraryHeader
           {...props}
           space={space}

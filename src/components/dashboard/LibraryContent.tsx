@@ -117,7 +117,7 @@ export function LibraryContent(props: LibraryContentProps) {
   const visible = props.space === "video" ? props.recordings.length : props.shots.length;
   const View = VIEWS[props.space][libraryView(visible, props.query)];
   return (
-    <main className="lib-main scroll-y">
+    <div className="lib-main scroll-y">
       {!props.capabilities.bridge_connected && (
         <EngineOfflineCard checking={props.checkingEngine} onRetry={props.onRetryEngine} />
       )}
@@ -125,6 +125,6 @@ export function LibraryContent(props: LibraryContentProps) {
         <ReplayStrip onSave={props.onSaveReplay} onStop={props.onStopReplay} />
       )}
       <View {...props} />
-    </main>
+    </div>
   );
 }
