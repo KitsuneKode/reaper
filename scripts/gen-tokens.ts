@@ -33,6 +33,7 @@ export const OUTPUTS = {
   css: "src/styles/tokens.css",
   motion: "src/lib/motionTokens.ts",
   overlay: "tokens/overlay-tokens.css",
+  overlayRust: "crates/reaper-overlay/src/tokens_gen.rs",
 } as const;
 
 export function loadTokens(path = `${ROOT}tokens/design-tokens.json`): DesignTokens {
@@ -171,10 +172,33 @@ function gtkColor(value: string): string {
   return alpha === 1 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+// The studio theme can supply this role once its palette is merged.
+const overlayWarn = { dark: "oklch(0.770 0.170 70)", light: "oklch(0.680 0.175 62)" };
+
+function renderOverlayRust(t: DesignTokens): string {
+  const roles = ["primary", "primary-fill", "danger"];
+  const lines = (["dark", "light"] as const).flatMap((theme) =>
+    roles.map((role) => {
+      const value = t.color[theme][role];
+      if (!value) throw new Error(`overlay role ${role} missing in ${theme}`);
+      const [r, g, b, a] = oklchToRgba(value);
+      const name = `${theme}_${role}`.replaceAll("-", "_").toUpperCase();
+      return `pub const ${name}: Rgba = Rgba::rgb8(${r}, ${g}, ${b}, ${a.toFixed(2)});`;
+    }),
+  );
+  return [
+    "// Generated from tokens/design-tokens.json.",
+    "use super::Rgba;",
+    "",
+    ...lines,
+    "",
+  ].join("\n");
+}
+
 export function renderOverlay(t: DesignTokens): string {
   const lines = (["dark", "light"] as const).flatMap((theme) =>
-    t.overlay.map((role) => {
-      const value = t.color[theme][role];
+    [...new Set([...t.overlay, "primary-line", "warn"])].map((role) => {
+      const value = t.color[theme][role] ?? (role === "warn" ? overlayWarn[theme] : undefined);
       if (!value) throw new Error(`overlay role ${role} missing in ${theme}`);
       return `@define-color reaper_${theme}_${role.replaceAll("-", "_")} ${gtkColor(value)};`;
     }),
@@ -227,6 +251,7 @@ export function renderAll(t: DesignTokens): Record<keyof typeof OUTPUTS, string>
     css: formatted(OUTPUTS.css, renderCss(t)),
     motion: formatted(OUTPUTS.motion, renderMotion(t)),
     overlay: renderOverlay(t),
+    overlayRust: renderOverlayRust(t),
   };
 }
 
@@ -253,8 +278,10 @@ if (import.meta.main) {
   } else {
     const out = renderAll(t);
     for (const k of Object.keys(OUTPUTS) as (keyof typeof OUTPUTS)[]) {
+      if (process.argv.includes("--overlay-only") && k !== "overlay" && k !== "overlayRust")
+        continue;
       writeFileSync(`${ROOT}${OUTPUTS[k]}`, out[k]);
     }
-    console.warn(`Wrote ${Object.values(OUTPUTS).join(", ")}`);
+    console.warn("Design tokens generated.");
   }
 }

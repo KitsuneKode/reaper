@@ -141,6 +141,34 @@ overlay_bin() {
     resolve_bin reaper-overlay
 }
 
+exec_overlay() {
+    if [ -z "${GSK_RENDERER:-}" ]; then
+        local vendor node
+        if [ "${REAPER_OVERLAY_CAIRO:-0}" != 1 ]; then
+            for vendor in /sys/class/drm/renderD*/device/vendor; do
+                [ -r "$vendor" ] || continue
+                node=${vendor%/device/vendor}
+                node="/dev/dri/${node##*/}"
+                [ -r "$node" ] && [ -w "$node" ] || continue
+                case "$(cat "$vendor")" in
+                    0x8086|0x1002)
+                        if [ -z "${DRI_PRIME:-}" ]; then
+                            local device
+                            device=$(readlink -f "${vendor%/vendor}")
+                            device=${device##*/}
+                            export DRI_PRIME="pci-${device//[:.]/_}"
+                        fi
+                        export GSK_RENDERER=gl
+                        break
+                        ;;
+                esac
+            done
+        fi
+        export GSK_RENDERER="${GSK_RENDERER:-cairo}"
+    fi
+    exec "$@"
+}
+
 toggle_pill() {
     ensure_bridge
     local obin
@@ -149,15 +177,15 @@ toggle_pill() {
         return 1
     fi
     if [ $# -eq 0 ]; then
-        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --toggle
+        exec_overlay "$obin" --toggle
     fi
-    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" "$@"
+    exec_overlay "$obin" "$@"
 }
 
 shot_cmd() {
     local mode=${1:-freeze} flag obin extra_arg=""
     case "$mode" in
-        freeze|area) flag=--freeze-shot ;;
+        freeze|area|region) flag=--freeze-shot ;;
         ocr) flag=--ocr-shot ;;
         annotate) flag=--annotate-shot ;;
         scroll) flag=--scroll-shot ;;
@@ -174,7 +202,7 @@ shot_cmd() {
             fi
             ;;
         *)
-            echo "Usage: reaper shot [freeze|area|quick|all|delay [secs]|ocr|annotate|scroll|window|monitor]" >&2
+            echo "Usage: reaper shot [freeze|region|quick|all|delay [secs]|ocr|annotate|scroll|window|monitor]" >&2
             return 2
             ;;
     esac
@@ -186,9 +214,9 @@ shot_cmd() {
         window|monitor) ensure_bridge ;;
     esac
     if [ -n "$extra_arg" ]; then
-        exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" "$flag" "$extra_arg"
+        exec_overlay "$obin" "$flag" "$extra_arg"
     fi
-    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" "$flag"
+    exec_overlay "$obin" "$flag"
 }
 
 pins_cmd() {
@@ -197,7 +225,7 @@ pins_cmd() {
         echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
         return 1
     fi
-    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --pins-tray
+    exec_overlay "$obin" --pins-tray
 }
 
 last_cmd() {
@@ -206,7 +234,7 @@ last_cmd() {
         echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
         return 1
     fi
-    exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --last-shot
+    exec_overlay "$obin" --last-shot
 }
 
 resolve_electron_entry() {
@@ -525,19 +553,16 @@ restart_idle_bridge() {
         echo "reaper install: a take is recording, so the running bridge keeps the old version until it restarts" >&2
         return 0
     fi
-    if [ -r "$TOKEN_FILE" ]; then
-        local tok export_json
-        tok="$(cat "$TOKEN_FILE")"
-        export_json=$(printf 'header = "X-Reaper-Token: %s"\n' "$tok" \
-            | curl -fsS --max-time 2 -K - "http://127.0.0.1:${PORT}/api/export/status" 2>/dev/null || true)
-        case "$export_json" in
-            *'"active":true'*)
-                echo "reaper install: an export is running, so the running bridge keeps the old version until it restarts" >&2
-                return 0
-                ;;
-        esac
+    local recording_state export_state
+    recording_state=$(api_call GET "/api/status" 2>/dev/null || true)
+    export_state=$(api_call GET "/api/export/status" 2>/dev/null || true)
+    if ! jq -e '.phase == "idle" and .replay_active == false' <<< "$recording_state" >/dev/null 2>&1 \
+        || ! jq -e '.active == false' <<< "$export_state" >/dev/null 2>&1 \
+        || [ -e "$RT_DIR/recording.active" ]; then
+        echo "reaper install: the bridge will pick up the update the next time it starts" >&2
+        return 0
     fi
-    systemctl --user restart reaper-bridge.service >/dev/null 2>&1 || true
+    systemctl --user try-restart reaper-bridge.service >/dev/null 2>&1 || true
 }
 
 install_cmd() {
@@ -664,23 +689,6 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
     connection.sendall(b"update-executable\n")
     connection.recv(64)
 PY_UPDATE
-    fi
-    if bridge_healthy && command -v jq >/dev/null 2>&1; then
-        local bridge_version bridge_pid bridge_executable recording_state export_state
-        bridge_version=$(curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true)
-        bridge_pid=$(jq -er '.pid | select(type == "number" and . > 0)' <<< "$bridge_version" 2>/dev/null || true)
-        if [[ "$bridge_pid" =~ ^[0-9]+$ ]]; then
-            bridge_executable=$(readlink "/proc/$bridge_pid/exe" 2>/dev/null || true)
-            if [ "$bridge_executable" = "$bindir/reaper-bridge (deleted)" ]; then
-                recording_state=$(api_call GET "/api/status" 2>/dev/null || true)
-                export_state=$(api_call GET "/api/export/status" 2>/dev/null || true)
-                if jq -e '.phase == "idle" and .replay_active == false' <<< "$recording_state" >/dev/null 2>&1 &&
-                    jq -e '.active == false' <<< "$export_state" >/dev/null 2>&1 &&
-                    [ ! -e "$RT_DIR/recording.active" ]; then
-                    systemctl --user try-restart reaper-bridge.service >/dev/null 2>&1 || true
-                fi
-            fi
-        fi
     fi
     restart_idle_bridge
     echo "Installed Reaper into ${bindir} (CLI: ${bindir}/reaper-studio)"
@@ -882,7 +890,7 @@ scroll_shot_cmd() {
     local obin
     if [ "$#" -eq 0 ]; then
         if obin=$(overlay_bin); then
-            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --scroll-shot
+            exec_overlay "$obin" --scroll-shot
         fi
     fi
     if [ "${1:-}" = "--cli" ]; then
@@ -986,7 +994,7 @@ case "$cmd" in
         ;;
     stop)
         if [ -S "$RT_DIR/overlay.sock" ] && obin=$(overlay_bin); then
-            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --stop
+            exec_overlay "$obin" --stop
         fi
         ensure_bridge
         stop_json=$(api_call POST "/api/record/stop" "{}")

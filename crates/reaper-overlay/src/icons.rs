@@ -93,8 +93,9 @@ impl Icon {
 }
 
 fn line(cr: &cairo::Context, x0: f64, y0: f64, x1: f64, y1: f64) {
-    cr.move_to(x0, y0);
-    cr.line_to(x1, y1);
+    let half_pixel = |coord: f64| (coord * 2.0).round() / 2.0;
+    cr.move_to(half_pixel(x0), half_pixel(y0));
+    cr.line_to(half_pixel(x1), half_pixel(y1));
 }
 
 fn dot(cr: &cairo::Context, x: f64, y: f64, r: f64) -> Result<(), cairo::Error> {

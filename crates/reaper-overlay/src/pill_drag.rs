@@ -1,6 +1,6 @@
 use super::{
-    clamp_pos, gdk_monitors, move_pill_to_monitor, pill_monitor, place_pill, save_pill_pos,
-    surface_window, PillPos, PillState, Prefs,
+    clamp_pos, gdk_monitors, monitor_layout, move_pill_to_monitor, pill_monitor, place_pill,
+    save_pill_pos, surface_window, PillPos, PillState, Prefs,
 };
 use gtk4::prelude::*;
 use gtk4::{
@@ -24,6 +24,7 @@ type DragPointer = Rc<dyn Fn((f64, f64), bool)>;
 struct DragSurface {
     window: ApplicationWindow,
     monitor: gdk::Monitor,
+    geometry: gdk::Rectangle,
     preview: ApplicationWindow,
 }
 
@@ -63,7 +64,7 @@ impl Drag {
             self.content.queue_draw();
         }
         for surface in &self.surfaces {
-            let geometry = surface.monitor.geometry();
+            let geometry = surface.geometry;
             let left = (next.0 - f64::from(geometry.x())).round() as i32;
             let top = (next.1 - f64::from(geometry.y())).round() as i32;
             let visible = left < geometry.width()
@@ -79,7 +80,6 @@ impl Drag {
                 if !surface.preview.is_visible() {
                     surface.preview.set_visible(true);
                 }
-                surface.preview.queue_draw();
             } else if surface.preview.is_visible() {
                 surface.preview.set_visible(false);
             }
@@ -103,14 +103,14 @@ impl Drag {
     fn destination(&self, (x, y): (f64, f64)) -> Option<(&gdk::Monitor, PillPos)> {
         let surface = self.surfaces.iter().min_by(|a, b| {
             let distance = |surface: &DragSurface| {
-                let rect = surface.monitor.geometry();
+                let rect = surface.geometry;
                 let px = x.clamp(f64::from(rect.x()), f64::from(rect.x() + rect.width() - 1));
                 let py = y.clamp(f64::from(rect.y()), f64::from(rect.y() + rect.height() - 1));
                 (px - x).hypot(py - y)
             };
             distance(a).total_cmp(&distance(b))
         })?;
-        let geometry = surface.monitor.geometry();
+        let geometry = surface.geometry;
         let pos = PillPos {
             left: (x - self.grab.0 - f64::from(geometry.x())).round() as i32,
             bottom: (f64::from(geometry.y() + geometry.height() - self.size.1) - y + self.grab.1)
@@ -123,6 +123,7 @@ impl Drag {
 fn drag_surface(
     app: &gtk4::Application,
     monitor: gdk::Monitor,
+    geometry: gdk::Rectangle,
     paintable: &gdk::Paintable,
     size: (i32, i32),
     pointer: DragPointer,
@@ -153,7 +154,7 @@ fn drag_surface(
     });
 
     let events = EventControllerLegacy::new();
-    let output = monitor.clone();
+    let output = geometry;
     events.connect_event(move |_, event| {
         let release = match event.event_type() {
             gdk::EventType::ButtonRelease => event
@@ -163,7 +164,7 @@ fn drag_surface(
             _ => return glib::Propagation::Proceed,
         };
         if let Some((x, y)) = event.position() {
-            let rect = output.geometry();
+            let rect = output;
             let global = (f64::from(rect.x()) + x, f64::from(rect.y()) + y);
             if release {
                 let point = super::hypr::cursor_pos().map_or(global, |point| (point.x, point.y));
@@ -178,6 +179,7 @@ fn drag_surface(
     DragSurface {
         window,
         monitor,
+        geometry,
         preview,
     }
 }
@@ -210,7 +212,7 @@ pub fn spring(
     start: PillPos,
     finish: PillPos,
 ) {
-    let animate = win.settings().is_gtk_enable_animations();
+    let animate = !super::glass::reduce_motion();
     if !animate || start == finish {
         pos.set(Some(finish));
         place_pill(win, Some(finish));
@@ -294,7 +296,9 @@ pub fn connect(
                 return;
             }
             if let Some((monitor, raw)) = drag.destination(point) {
-                let geometry = monitor.geometry();
+                let Some(geometry) = monitor_layout(monitor) else {
+                    return;
+                };
                 let monitor_size = (geometry.width(), geometry.height());
                 let from = clamp_pos(raw, monitor_size, drag.size);
                 let to = snap(from, monitor_size, drag.size, momentum);
@@ -325,7 +329,8 @@ pub fn connect(
         let content = content.clone();
         let pointer = Rc::clone(&handle_pointer);
         click.connect_pressed(move |gesture, _, x, y| {
-            if state.borrow().recording || active.borrow().is_some() {
+            let state = state.borrow();
+            if state.recording || state.starting || state.saving || active.borrow().is_some() {
                 return;
             }
             let Some(app) = win.application() else { return };
@@ -338,7 +343,9 @@ pub fn connect(
                 return;
             };
             let size = (win.width(), win.height());
-            let rect = monitor.geometry();
+            let Some(rect) = monitor_layout(&monitor) else {
+                return;
+            };
             let start = pos.get().unwrap_or(PillPos {
                 left: (rect.width() - size.0) / 2,
                 bottom: win.margin(Edge::Bottom),
@@ -363,8 +370,16 @@ pub fn connect(
             };
             let surfaces: Vec<_> = gdk_monitors()
                 .into_iter()
-                .map(|monitor| {
-                    drag_surface(&app, monitor, &paintable, size, Rc::clone(&layer_pointer))
+                .filter_map(|monitor| {
+                    let geometry = monitor_layout(&monitor)?;
+                    Some(drag_surface(
+                        &app,
+                        monitor,
+                        geometry,
+                        &paintable,
+                        size,
+                        Rc::clone(&layer_pointer),
+                    ))
                 })
                 .collect();
             let polling = Arc::new(AtomicBool::new(true));
