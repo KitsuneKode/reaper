@@ -212,7 +212,7 @@ export function VideoEditor({
         onExported={onExported}
       />
       <div className="ve-body">
-        <section className="ve-player" aria-label="Player">
+        <section className="ve-player" aria-label="Player" data-space-plays>
           <VideoStage
             player={player}
             edits={edits}

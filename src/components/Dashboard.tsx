@@ -1,5 +1,5 @@
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isTyping } from "../lib/dom";
+import { shortcutMayAct } from "../lib/keyScope";
 import { readRawPref, writeRawPref } from "../lib/prefs";
 import { isSearchShortcut } from "../lib/shortcuts";
 import { matchesQuery } from "../lib/shotActions";
@@ -20,7 +20,7 @@ function useSearchShortcut(searchRef: RefObject<HTMLInputElement | null>, enable
   useEffect(() => {
     if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
-      if (!isSearchShortcut(e, isTyping(e.target))) return;
+      if (!isSearchShortcut(e, false) || !shortcutMayAct(e)) return;
       e.preventDefault();
       searchRef.current?.focus();
       searchRef.current?.select();

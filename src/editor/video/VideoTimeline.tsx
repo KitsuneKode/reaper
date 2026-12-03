@@ -171,7 +171,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   );
 
   return (
-    <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline">
+    <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline" data-space-plays>
       {videoSrc && (
         <video
           ref={hover.videoRef}

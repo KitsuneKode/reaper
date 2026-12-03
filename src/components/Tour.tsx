@@ -102,7 +102,7 @@ export function Tour({ name, onClose }: { name: TourName; onClose: () => void })
   if (!step) return null;
   const last = index === steps.length - 1;
   return (
-    <div className="tour" role="presentation">
+    <div className="tour" role="presentation" data-key-owner>
       {layout?.spot ? (
         <div
           className="tour-spot"

@@ -1,66 +1,16 @@
 import { useEffect, useRef } from "react";
 import { useTimeout } from "../../hooks/useTimeout";
-import { isTyping } from "../../lib/dom";
+import { shortcutMayAct, spacePlays } from "../../lib/keyScope";
+import { commandFor, type VideoKeyActions } from "./bindings";
 import { HOLD_MS, SKIP_MS } from "./constants";
-import type { HoldSource } from "./useVideoPlayer";
 
-export interface VideoKeyActions {
-  undo: () => void;
-  redo: () => void;
-  togglePlay: () => void;
-  stepFrames: (frames: number) => number;
-  shuttle: (dir: -1 | 0 | 1) => { dir: number; rate: number };
-  isMoving: () => boolean;
-  beginHold: (source: HoldSource) => void;
-  endHold: () => void;
-  holdSource: () => HoldSource | null;
-  playhead: () => number;
-  seekTo: (ms: number) => number;
-  flashOsd: (msg: string) => void;
-  volume: () => number;
-  setVolume: (v: number) => number;
-  togglePip: () => void;
-  toggleMute: () => void;
-  toggleFullscreen: () => void;
-  setTrimPoint: (side: "in" | "out") => void;
-  cutAtPlayhead: () => void;
-  addZoomAtPlayhead: () => void;
-  addSpeedRampAtPlayhead: () => void;
-  addCaptionAtPlayhead: () => void;
-  toggleVoiceOver: () => void;
-  jumpMarker: (dir: -1 | 1) => void;
-  deleteSelectedZoom: () => boolean;
-  escape: () => void;
-}
-
-type Command = (e: KeyboardEvent, a: VideoKeyActions) => void;
+export type { VideoKeyActions } from "./bindings";
 
 const ARROW_REPEAT_MS = 160;
 const SEEK_RUN_MS = 1000;
 
-export const COMMANDS: Partial<Record<string, Command>> = {
-  KeyJ: (_e, a) => a.shuttle(-1),
-  KeyK: (_e, a) => {
-    if (a.isMoving()) a.shuttle(0);
-    else a.togglePlay();
-  },
-  KeyL: (_e, a) => a.shuttle(1),
-  KeyI: (e, a) => (e.shiftKey ? a.togglePip() : a.setTrimPoint("in")),
-  KeyO: (_e, a) => a.setTrimPoint("out"),
-  KeyS: (_e, a) => a.cutAtPlayhead(),
-  KeyZ: (_e, a) => a.addZoomAtPlayhead(),
-  KeyR: (_e, a) => a.addSpeedRampAtPlayhead(),
-  KeyC: (_e, a) => a.addCaptionAtPlayhead(),
-  KeyV: (_e, a) => a.toggleVoiceOver(),
-  BracketLeft: (_e, a) => a.jumpMarker(-1),
-  BracketRight: (_e, a) => a.jumpMarker(1),
-  KeyM: (_e, a) => a.toggleMute(),
-  KeyF: (_e, a) => a.toggleFullscreen(),
-};
-
 function handleHistoryKey(e: KeyboardEvent, a: VideoKeyActions): boolean {
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
-  if (isTyping(e.target)) return true;
   if (e.code === "KeyZ") {
     e.preventDefault();
     if (e.shiftKey) a.redo();
@@ -72,13 +22,6 @@ function handleHistoryKey(e: KeyboardEvent, a: VideoKeyActions): boolean {
   return true;
 }
 
-const SPACE_OWNERS =
-  'button, a[href], summary, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="option"], [role="tab"]';
-
-function ownsSpaceKey(target: EventTarget | null): boolean {
-  return Boolean((target as HTMLElement | null)?.closest?.(SPACE_OWNERS));
-}
-
 const ARROW_OWNERS =
   '[role="radiogroup"], [role="tablist"], [role="slider"], [role="menu"], [role="listbox"], [data-slot="toggle-group"], [data-arrow-keys]';
 
@@ -88,7 +31,7 @@ export function ownsArrowKeys(target: EventTarget | null): boolean {
 
 function handleCommandKey(e: KeyboardEvent, a: VideoKeyActions) {
   if (e.repeat) return;
-  const command = COMMANDS[e.code];
+  const command = commandFor(e);
   if (command) {
     e.preventDefault();
     command(e, a);
@@ -146,9 +89,10 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
 
     const onKeyDown = (e: KeyboardEvent) => {
       const a = actionsRef.current;
-      if (handleHistoryKey(e, a) || e.altKey || isTyping(e.target)) return;
+      if (!shortcutMayAct(e)) return;
+      if (handleHistoryKey(e, a) || e.altKey) return;
       if (e.code === "Space") {
-        if (ownsSpaceKey(e.target)) return;
+        if (!spacePlays(e.target)) return;
         onSpaceDown(e);
         return;
       }
