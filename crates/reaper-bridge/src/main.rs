@@ -639,6 +639,105 @@ struct AudioVolumes {
     system_muted: bool,
 }
 
+fn prepare_for_sleep(line: &str) -> Option<bool> {
+    let args = line.split_once(".PrepareForSleep (")?.1;
+    if args.starts_with("true") {
+        Some(true)
+    } else if args.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn sleep_inhibitor() -> Option<std::process::Child> {
+    reaper_core::capture::pdeathsig_command("systemd-inhibit")
+        .args([
+            "--what=sleep",
+            "--mode=delay",
+            "--who=Reaper",
+            "--why=Saving the recording",
+            "cat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn release_inhibitor(slot: &Mutex<Option<std::process::Child>>) {
+    let child = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(mut child) = child {
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+struct SleepGuard {
+    inhibitor: Arc<Mutex<Option<std::process::Child>>>,
+    monitor: Option<std::process::Child>,
+}
+
+impl SleepGuard {
+    fn start(state: &Arc<BridgeState>) -> Self {
+        let inhibitor = Arc::new(Mutex::new(sleep_inhibitor()));
+        let mut monitor = reaper_core::capture::pdeathsig_command("gdbus")
+            .args([
+                "monitor",
+                "--system",
+                "--dest",
+                "org.freedesktop.login1",
+                "--object-path",
+                "/org/freedesktop/login1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+        if let Some(stdout) = monitor.as_mut().and_then(|child| child.stdout.take()) {
+            let state = Arc::clone(state);
+            let slot = Arc::clone(&inhibitor);
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    match prepare_for_sleep(&line) {
+                        Some(true) => {
+                            state.ctrl.checkpoint_for_sleep();
+                            release_inhibitor(&slot);
+                        }
+                        Some(false) if state.ctrl.status().recording => {
+                            let mut held = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if held.is_none() {
+                                *held = sleep_inhibitor();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        Self { inhibitor, monitor }
+    }
+}
+
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        if let Some(mut monitor) = self.monitor.take() {
+            let _ = monitor.kill();
+            let _ = monitor.wait();
+        }
+        release_inhibitor(&self.inhibitor);
+    }
+}
+
 struct MicMeter {
     program: &'static str,
     level_bits: Arc<AtomicU32>,
@@ -3804,9 +3903,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     {
         let supervisor = Arc::clone(&state);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let _ = supervisor.ctrl.status();
+        std::thread::spawn(move || {
+            let mut sleep_guard: Option<SleepGuard> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let recording = supervisor.ctrl.status().recording;
+                if recording != sleep_guard.is_some() {
+                    sleep_guard = recording.then(|| SleepGuard::start(&supervisor));
+                }
+            }
         });
     }
     let orphaned_takes = reaper_core::project::sweep_orphaned_takes(&projects_dir(), &media_dir());
@@ -3947,6 +4052,26 @@ fn serve_requests(server: &Server, state: &Arc<BridgeState>, limits: &RequestLim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_logind_sleep_signals_reach_the_checkpoint() {
+        let signal = "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep";
+        assert_eq!(prepare_for_sleep(&format!("{signal} (true,)")), Some(true));
+        assert_eq!(
+            prepare_for_sleep(&format!("{signal} (false,)")),
+            Some(false)
+        );
+        assert_eq!(
+            prepare_for_sleep("/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForShutdown (true,)"),
+            None
+        );
+        assert_eq!(
+            prepare_for_sleep(
+                "Monitoring signals from all objects owned by org.freedesktop.login1"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn hashed_assets_are_immutable_and_the_page_revalidates() {
