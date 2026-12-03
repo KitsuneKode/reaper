@@ -6,6 +6,7 @@ import type {
   CaptureSource,
   ExportOptions,
   ExportProgress,
+  FallbackGap,
   HyprWindow,
   ReaperProject,
   RecordingStatus,
@@ -66,12 +67,20 @@ export function mediaUrl(absPath?: string | null): string | null {
 export class BridgeHttpError extends Error {
   status: number;
   currentRevision?: number;
+  /** Effects the CPU fallback would leave out; the export waits for consent. */
+  fallbackGaps?: FallbackGap[];
 
-  constructor(message: string, status: number, currentRevision?: number) {
+  constructor(
+    message: string,
+    status: number,
+    currentRevision?: number,
+    fallbackGaps?: FallbackGap[],
+  ) {
     super(message);
     this.name = "BridgeHttpError";
     this.status = status;
     this.currentRevision = currentRevision;
+    this.fallbackGaps = fallbackGaps;
   }
 }
 
@@ -112,8 +121,14 @@ async function httpJson<T>(path: string, init?: RequestInit, retried = false): P
     const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
       error?: string;
       current_revision?: number;
+      fallback_gaps?: FallbackGap[];
     };
-    throw new BridgeHttpError(err.error || res.statusText, res.status, err.current_revision);
+    throw new BridgeHttpError(
+      err.error || res.statusText,
+      res.status,
+      err.current_revision,
+      err.fallback_gaps,
+    );
   }
   return res.json() as Promise<T>;
 }
@@ -191,6 +206,11 @@ export async function renderAudioMixRemote(
     method: "POST",
     body: JSON.stringify(config),
   });
+}
+
+/** Asks the bridge to build the packed camera preview of an older take. */
+export async function requestPreviewVideo(projectId: string): Promise<{ started: boolean }> {
+  return httpJson(`/api/projects/${encodeURIComponent(projectId)}/preview`, { method: "POST" });
 }
 
 export async function analyzeVideoRemote(projectId: string, apply = true): Promise<AnalysisReport> {
@@ -375,6 +395,29 @@ export async function exportPng(
   }
 }
 
+/** Saves (and optionally copies) a PNG sent as raw bytes: no base64 on either side. */
+export async function exportPngBlob(
+  png: Blob,
+  filename: string,
+  copy: boolean,
+): Promise<{ path?: string; copied: boolean }> {
+  const q = new URLSearchParams({ filename, copy: copy ? "1" : "0" });
+  try {
+    return await httpJson(`/api/export/png?${q.toString()}`, {
+      method: "POST",
+      body: png,
+      headers: { "Content-Type": "image/png" },
+    });
+  } catch (err) {
+    if (copy && navigator.clipboard && "ClipboardItem" in window) {
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+      return { copied: true };
+    }
+    if (err instanceof Error) throw err;
+    throw new Error("PNG export failed", { cause: err });
+  }
+}
+
 export async function revealInFiles(path: string): Promise<void> {
   await httpJson<{ ok: boolean }>("/api/reveal", {
     method: "POST",
@@ -416,13 +459,15 @@ export async function exportVideoRemote(
   projectId: string,
   options: ExportOptions,
   expectedRevision?: number,
-): Promise<{ output_path: string; size_bytes: number }> {
+  acceptFallbackGaps = false,
+): Promise<{ output_path: string; size_bytes: number; fallback?: boolean }> {
   return httpJson("/api/export/video", {
     method: "POST",
     body: JSON.stringify({
       project_id: projectId,
       options,
       ...(typeof expectedRevision === "number" ? { expected_revision: expectedRevision } : {}),
+      ...(acceptFallbackGaps ? { accept_fallback_gaps: true } : {}),
     }),
   });
 }
@@ -499,6 +544,15 @@ export function subscribeExportProgress(
 }
 
 export const VOICEOVER_UPLOAD_TIMEOUT_MS = 90_000;
+
+/** Removes an uploaded take that never made it into the project. */
+export async function deleteVoiceOver(projectId: string, path: string): Promise<void> {
+  const file = path.split("/").pop() ?? "";
+  await httpJson(
+    `/api/media/voiceover?project=${encodeURIComponent(projectId)}&file=${encodeURIComponent(file)}`,
+    { method: "DELETE" },
+  );
+}
 
 /** Sends a take's bytes; the bridge keeps it in the media folder and answers with its path. */
 export async function uploadVoiceOver(projectId: string, take: Blob): Promise<string> {

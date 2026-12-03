@@ -173,8 +173,22 @@ describe("staticLayerKey", () => {
       staticLayerKey({ ...project, frame: frame({ shadow: 0.5 }) }, 960, 540),
       staticLayerKey({ ...project, frame: frame({ browser_bar: true }) }, 960, 540),
       staticLayerKey({ ...project, frame: frame({ aspect: "1:1" }) }, 960, 540),
+      staticLayerKey({ ...project, format: "reels" }, 960, 540),
     ];
     for (const v of variants) expect(v).not.toBe(key);
+  });
+
+  test("changes when the frame moves though no frame setting did", () => {
+    const vertical = { ...project, frame: frame({ aspect: "9:16", padding: 40 }) };
+    const geo = outputGeometry(vertical);
+    const moved = { ...geo, frameY: geo.frameY + 24, frameH: geo.frameH - 24 };
+    const taller = { ...geo, outH: geo.outH + 2 };
+    const barred = { ...geo, barH: geo.barH + 30 };
+    const key = staticLayerKey(vertical, 540, 960, geo);
+    expect(staticLayerKey(vertical, 540, 960)).toBe(key);
+    for (const g of [moved, taller, barred]) {
+      expect(staticLayerKey(vertical, 540, 960, g)).not.toBe(key);
+    }
   });
 });
 

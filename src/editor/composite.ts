@@ -287,6 +287,22 @@ function getBackdropImage(path: string | null | undefined): HTMLImageElement | n
   return entry.ready && entry.img.naturalWidth > 0 ? entry.img : null;
 }
 
+export function whenBackdropReady(b: BackdropConfig, timeoutMs = 3000): Promise<void> {
+  if (b.kind !== "image" || getBackdropImage(b.image_path)) return Promise.resolve();
+  const url = mediaUrl(b.image_path);
+  const entry = url ? backdropImages.get(url) : undefined;
+  if (!entry) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(done, timeoutMs);
+    entry.img.addEventListener("load", done, { once: true });
+    entry.img.addEventListener("error", done, { once: true });
+  });
+}
+
 export function paintBackdrop(ctx: Ctx2D, w: number, h: number, b: BackdropConfig) {
   if (b.kind === "image") {
     const img = getBackdropImage(b.image_path);
@@ -439,6 +455,45 @@ function isReady(v: HTMLVideoElement | null | undefined): v is HTMLVideoElement 
   return Boolean(v && v.readyState >= 2 && v.videoWidth > 0);
 }
 
+type Region = [number, number, number, number];
+
+interface Packed {
+  source: CanvasImageSource;
+  screen: Region;
+  camera: Region;
+}
+
+/** The screen and camera regions when `v` is the project's packed preview, else null. */
+function packedRegions(
+  project: VideoProject,
+  v: HTMLVideoElement | null | undefined,
+): (Packed & { video: HTMLVideoElement }) | null {
+  const p = project.preview_video;
+  if (project.demo_mode || !p || !isReady(v)) return null;
+  if (v.videoWidth !== p.width || v.videoHeight !== p.height) return null;
+  return { video: v, source: v, screen: p.screen, camera: p.camera };
+}
+
+/** One decoded frame of a playing video, so two regions drawn from it share a frame. */
+function snapshot(v: HTMLVideoElement): VideoFrame | null {
+  if (typeof VideoFrame === "undefined") return null;
+  try {
+    return new VideoFrame(v);
+  } catch {
+    return null;
+  }
+}
+
+/** The camera frame to draw: a live camera first, then the packed preview, then the camera file. */
+function cameraSource(
+  webcam: HTMLVideoElement | null | undefined,
+  packed: Packed | null,
+): { el: CanvasImageSource; region: Region } | null {
+  if (isReady(webcam) && (webcam.srcObject || !packed))
+    return { el: webcam, region: [0, 0, webcam.videoWidth, webcam.videoHeight] };
+  return packed ? { el: packed.source, region: packed.camera } : null;
+}
+
 function drawContained(ctx: CanvasRenderingContext2D, v: HTMLVideoElement, W: number, H: number) {
   const s = Math.min(W / v.videoWidth, H / v.videoHeight);
   const w = v.videoWidth * s;
@@ -483,9 +538,10 @@ const staticLayers = new WeakMap<HTMLCanvasElement, StaticLayer>();
 
 export function staticLayerKey(
   project: Pick<VideoProject, "width" | "height" | "frame" | "backdrop"> &
-    Partial<Pick<VideoProject, "webcam">>,
+    Partial<Pick<VideoProject, "webcam" | "format">>,
   pixelW: number,
   pixelH: number,
+  geo: OutputGeometry = outputGeometry(project),
 ): string {
   const { backdrop: b, frame: f } = project;
   return [
@@ -493,6 +549,14 @@ export function staticLayerKey(
     pixelH,
     project.width,
     project.height,
+    project.format ?? "",
+    geo.outW,
+    geo.outH,
+    geo.frameX,
+    geo.frameY,
+    geo.frameW,
+    geo.frameH,
+    geo.barH,
     b.kind,
     b.color_a,
     b.color_b,
@@ -565,7 +629,7 @@ function blitStaticLayer(
   k: number,
   radius: number,
 ): boolean {
-  const key = staticLayerKey(project, canvas.width, canvas.height);
+  const key = staticLayerKey(project, canvas.width, canvas.height, geo);
   let layer = staticLayers.get(canvas);
   if (layer?.key !== key) {
     const surface = layer?.surface ?? createSurface(canvas.width, canvas.height);
@@ -588,6 +652,66 @@ function blitStaticLayer(
   ctx.drawImage(layer.surface, 0, 0);
   ctx.restore();
   return true;
+}
+
+let webcamEdgeSurface: Surface | null = null;
+
+const EDGE_STOPS = 8;
+const EDGE_REACH = 1.5;
+
+function smoothstep(lo: number, hi: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - lo) / (hi - lo)));
+  return t * t * (3 - 2 * t);
+}
+
+function blurWebcamEdge(
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  box: { x: number; y: number; w: number; h: number },
+  corner: number,
+  k: number,
+  amount: number,
+) {
+  const sx = Math.max(0, Math.floor(box.x * k));
+  const sy = Math.max(0, Math.floor(box.y * k));
+  const sw = Math.min(canvas.width - sx, Math.ceil(box.w * k));
+  const sh = Math.min(canvas.height - sy, Math.ceil(box.h * k));
+  if (sw < 2 || sh < 2) return;
+  webcamEdgeSurface ??= createSurface(sw, sh);
+  const surface = webcamEdgeSurface;
+  const sctx = surface ? surfaceContext(surface) : null;
+  if (!surface || !sctx || !("filter" in sctx)) return;
+  if (surface.width !== sw || surface.height !== sh) {
+    surface.width = sw;
+    surface.height = sh;
+  }
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.globalCompositeOperation = "copy";
+  sctx.filter = `blur(${Math.max(0.5, amount * 0.018 * sw).toFixed(2)}px)`;
+  sctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  sctx.filter = "none";
+  sctx.globalCompositeOperation = "destination-in";
+  const rx = sw / 2;
+  const ry = sh / 2 / 0.85;
+  sctx.translate(rx, sh / 2);
+  sctx.scale(1, ry / rx);
+  const mask = sctx.createRadialGradient(0, 0, 0, 0, 0, rx * EDGE_REACH);
+  for (let i = 0; i <= EDGE_STOPS; i++) {
+    const r = (i / EDGE_STOPS) * EDGE_REACH;
+    mask.addColorStop(i / EDGE_STOPS, `rgba(0,0,0,${smoothstep(0.55, 1.05, r) * amount})`);
+  }
+  sctx.fillStyle = mask;
+  sctx.fillRect(-rx * EDGE_REACH, -rx * EDGE_REACH, rx * 2 * EDGE_REACH, rx * 2 * EDGE_REACH);
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.globalCompositeOperation = "source-over";
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(box.x, box.y, box.w, box.h, corner);
+  ctx.clip();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(surface, sx, sy);
+  ctx.restore();
 }
 
 export interface CompositeOptions {
@@ -647,6 +771,30 @@ export function drawVideoComposite(
   tMs: number,
   media: CompositeMedia = {},
   options: CompositeOptions = {},
+) {
+  const regions = packedRegions(project, media.video);
+  const frame = regions ? snapshot(regions.video) : null;
+  try {
+    paintComposite(
+      canvas,
+      project,
+      tMs,
+      media,
+      options,
+      regions && { ...regions, source: frame ?? regions.video },
+    );
+  } finally {
+    frame?.close();
+  }
+}
+
+function paintComposite(
+  canvas: HTMLCanvasElement,
+  project: VideoProject,
+  tMs: number,
+  media: CompositeMedia,
+  options: CompositeOptions,
+  packed: Packed | null,
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -733,6 +881,9 @@ export function drawVideoComposite(
       : false;
   if (drewMonitors) {
     ctx.globalAlpha = alpha;
+  } else if (packed) {
+    const [sx, sy, sw, sh] = packed.screen;
+    ctx.drawImage(packed.source, sx, sy, sw, sh, 0, 0, fullW, fullH);
   } else if (isReady(vid) && !project.demo_mode) {
     ctx.drawImage(vid, 0, 0, fullW, fullH);
   } else if (project.demo_mode) {
@@ -819,27 +970,31 @@ export function drawVideoComposite(
       ctx.translate(cx + cropX * wl.w * (cropZoom - 1), cy + cropY * wl.h * (cropZoom - 1));
       ctx.scale(cropZoom, cropZoom);
       ctx.translate(-cx, -cy);
-      const wv = media.webcam;
-      if (wv && wv.readyState >= 2 && wv.videoWidth > 0) {
+      const camSrc = cameraSource(media.webcam, packed);
+      if (camSrc) {
+        const [rx, ry, rw, rh] = camSrc.region;
         const boxAspect = wl.w / Math.max(1, wl.h);
-        const vidAspect = wv.videoWidth / Math.max(1, wv.videoHeight);
-        let sw = wv.videoWidth;
-        let sh = wv.videoHeight;
-        if (vidAspect > boxAspect) sw = wv.videoHeight * boxAspect;
-        else sh = wv.videoWidth / boxAspect;
-        const sx = (wv.videoWidth - sw) / 2;
-        const sy = (wv.videoHeight - sh) / 2;
+        const vidAspect = rw / Math.max(1, rh);
+        let sw = rw;
+        let sh = rh;
+        if (vidAspect > boxAspect) sw = rh * boxAspect;
+        else sh = rw / boxAspect;
+        const sx = rx + (rw - sw) / 2;
+        const sy = ry + (rh - sh) / 2;
         if (wc.mirror) {
           ctx.translate(wl.x + wl.w, wl.y);
           ctx.scale(-1, 1);
-          ctx.drawImage(wv, sx, sy, sw, sh, 0, 0, wl.w, wl.h);
+          ctx.drawImage(camSrc.el, sx, sy, sw, sh, 0, 0, wl.w, wl.h);
         } else {
-          ctx.drawImage(wv, sx, sy, sw, sh, wl.x, wl.y, wl.w, wl.h);
+          ctx.drawImage(camSrc.el, sx, sy, sw, sh, wl.x, wl.y, wl.w, wl.h);
         }
       } else {
         drawCameraPlaceholder(ctx, wl.x, wl.y, Math.max(wl.w, wl.h));
       }
       ctx.restore();
+
+      const bgBlur = Math.max(0, Math.min(1, wc.bg_blur ?? 0));
+      if (bgBlur > 0.01) blurWebcamEdge(canvas, ctx, wl, corner, k, bgBlur);
 
       if (wc.border) {
         ctx.save();

@@ -5,14 +5,12 @@ use encode::{VideoEncoder, EXPORT_AUDIO_BITRATE_BPS};
 use reaper_core::export::{video_bitrate_budget, ExportProgress};
 use reaper_core::format::{self, LayoutInput};
 use reaper_core::project::{MonitorSwitch, MonitorTrack, ReaperProject, VideoProject};
+use reaper_core::render_plan::RenderPlan;
 use reaper_render::{
     active_caption, active_keystroke, parse_hex_rgb, per_output_frame, BackdropKind,
     FrameRenderParams, GpuCompositor, OutputBitDepth, RgbaFrame, WebcamFrame,
 };
-use reaper_scene::{
-    camera_runs, cursor_shape_id, evaluate_frame, evaluate_transition, CameraPath, CameraRun,
-    CursorTrack, EditDecisionList, FramePlan, ReframeTrack, SceneCursorSample, SceneZoom,
-};
+use reaper_scene::{cursor_shape_id, CameraRun};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::DirBuilderExt;
@@ -120,11 +118,11 @@ struct CameraFeed<'a> {
 }
 
 impl<'a> CameraFeed<'a> {
-    fn new(path: &'a Path, proj: &VideoProject, plan: &FramePlan) -> Self {
+    fn new(path: &'a Path, plan: &RenderPlan) -> Self {
         Self {
             path,
             fps: plan.fps,
-            runs: camera_runs(proj.camera_sync.as_ref(), plan),
+            runs: plan.camera_runs.clone(),
             next_run: 0,
             run_end: 0,
             decoder: None,
@@ -613,33 +611,6 @@ fn render_video_gpu(
         .camera
         .map(|c| [c.x as f32, c.y as f32, c.w as f32, c.h as f32]);
 
-    let edl = EditDecisionList::build_with_ramps(
-        proj.trim.start_ms,
-        proj.trim.end_ms,
-        &proj.trim.cuts,
-        proj.trim.speed,
-        &proj.trim.speed_ramps,
-    );
-    let timed_segments = edl.effective_timed_segments();
-    if timed_segments.is_empty() || edl.output_duration_ms == 0 {
-        bail!("empty timeline: all segments were cut");
-    }
-
-    let zooms: Vec<SceneZoom> = proj
-        .zooms
-        .iter()
-        .map(|z| SceneZoom {
-            id: z.id.clone(),
-            start_ms: z.start_ms,
-            end_ms: z.end_ms,
-            target_x: z.target_x,
-            target_y: z.target_y,
-            scale: z.scale,
-            easing: format!("{:?}", z.easing).to_lowercase(),
-        })
-        .collect();
-    let camera_path = CameraPath::new(&zooms);
-
     let stored_telemetry = match (proj.telemetry.as_ref(), proj.telemetry_path.as_deref()) {
         (None, Some(raw)) => {
             let path = reaper_core::owned_media_path(raw)
@@ -651,31 +622,12 @@ fn render_video_gpu(
         _ => None,
     };
     let telemetry = proj.telemetry.as_ref().or(stored_telemetry.as_ref());
-    let samples: Vec<SceneCursorSample> = telemetry
-        .map(|t| {
-            t.samples
-                .iter()
-                .map(|s| SceneCursorSample {
-                    t_ms: s.t_ms,
-                    x: s.x,
-                    y: s.y,
-                    clicked: s.clicked && s.button.as_deref() != Some("dwell"),
-                    shape: s.shape.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let cursor = CursorTrack::new(samples);
-    let reframe = ReframeTrack::build(
-        proj.trim.start_ms,
-        proj.trim.end_ms,
-        &zooms,
-        cursor.samples(),
-        layout.view,
-    );
-
-    let plan = FramePlan::new(&edl, fps);
-    let total_frames = plan.total_frames;
+    let plan = RenderPlan::new(proj, layout, fps, telemetry);
+    let edl = &plan.edl;
+    if edl.effective_timed_segments().is_empty() || edl.output_duration_ms == 0 {
+        bail!("empty timeline: all segments were cut");
+    }
+    let total_frames = plan.total_frames();
     let duration_s = total_frames as f64 / f64::from(fps);
 
     emit_progress(0, total_frames, started, "audio", out_path);
@@ -688,7 +640,7 @@ fn render_video_gpu(
         let temp = TempFile::unique("reaper-render-audio", "opus")?;
         reaper_audio::render_studio_mix_with_tracks(
             source,
-            &edl,
+            edl,
             &mix,
             &proj.audio_tracks,
             &temp.path,
@@ -718,7 +670,8 @@ fn render_video_gpu(
     } else {
         OutputBitDepth::Eight
     };
-    let mut comp = GpuCompositor::new_with_depth(out_w, out_h, requested_depth)?;
+    let mut comp =
+        GpuCompositor::new_with_depth(out_w, out_h, requested_depth).map_err(gpu_unavailable)?;
     let use_10bit = comp.output_bit_depth() == OutputBitDepth::Ten;
     eprintln!(
         "reaper-render: compositing {}x{}@{}fps ({}) on {}",
@@ -769,6 +722,7 @@ fn render_video_gpu(
             f64::from(out_h),
             layout.safe,
             &proj.webcam,
+            layout.scale,
         );
         let image = load_watermark_rgba(mark.w as u32, mark.h as u32)?;
         comp.set_watermark(
@@ -816,13 +770,13 @@ fn render_video_gpu(
     };
     let mut blended_screen = Vec::<u8>::new();
     let mut camera = DecodedFrame::default();
-    let mut camera_feed = webcam_path.map(|path| CameraFeed::new(path, proj, &plan));
+    let mut camera_feed = webcam_path.map(|path| CameraFeed::new(path, &plan));
     let mut out_frame_idx = 0u64;
     let mut last_progress = Instant::now();
     emit_progress(0, total_frames, started, "rendering", out_path);
 
-    for planned in &plan.segments {
-        let (start, end, seg_speed) = (planned.start_ms, planned.end_ms, planned.speed);
+    for planned in &plan.frames.segments {
+        let (start, seg_speed) = (planned.start_ms, planned.speed);
         let seg_out_start_ms = planned.out_start_ms;
         let end_frame = planned.end_frame;
         let count = end_frame.saturating_sub(out_frame_idx);
@@ -862,13 +816,6 @@ fn render_video_gpu(
         } else {
             Vec::new()
         };
-        // At an exact cut the frame belongs to the incoming half-open segment.
-        let segment = EditDecisionList {
-            segments_ms: vec![(start, end)],
-            timed_segments: vec![(start, end, seg_speed)],
-            speed: seg_speed,
-            output_duration_ms: edl.output_duration_ms,
-        };
         while out_frame_idx < end_frame {
             if let Some(decoder) = &mut video {
                 ensure!(
@@ -886,16 +833,11 @@ fn render_video_gpu(
             if let Some(feed) = &mut camera_feed {
                 feed.frame(out_frame_idx, &mut camera)?;
             }
-            let ev = evaluate_frame(
-                &segment,
-                &camera_path,
-                &cursor,
-                proj.smooth_cursor,
-                local_out_ms(out_frame_idx),
-            );
-            let view = reframe.view_rect(ev.source_t_ms, layout.view);
+            let planned_frame = plan.frame(out_frame_idx);
+            let ev = planned_frame.ev;
+            let view = planned_frame.view;
             let [u0, v0, vw, vh] = view;
-            let tr_fx = evaluate_transition(&edl, ev.source_t_ms, &proj.transition);
+            let tr_fx = planned_frame.fx;
             let params = FrameRenderParams {
                 padding: layout.pad as f32,
                 content_size: Some(content_size),
@@ -929,7 +871,7 @@ fn render_video_gpu(
                 cursor_scale: proj.cursor_scale as f32,
                 cursor_click_scale: ev.cursor_click_scale as f32,
                 cursor_opacity: ev.cursor_opacity as f32,
-                draw_cursor: !proj.cursor_baked_in && !cursor.is_empty(),
+                draw_cursor: !proj.cursor_baked_in && !plan.cursor.is_empty(),
                 ripple_progress: ev
                     .ripple_progress
                     .filter(|_| proj.click_ripples)
@@ -988,9 +930,11 @@ fn render_video_gpu(
                 (&screen.pixels, screen.width, screen.height)
             };
             if decode_10bit {
-                comp.submit_frame_rgb10a2(frame_pixels, frame_w, frame_h, &params)?;
+                comp.submit_frame_rgb10a2(frame_pixels, frame_w, frame_h, &params)
+                    .map_err(gpu_unavailable)?;
             } else {
-                comp.submit_frame_rgba(frame_pixels, frame_w, frame_h, &params)?;
+                comp.submit_frame_rgba(frame_pixels, frame_w, frame_h, &params)
+                    .map_err(gpu_unavailable)?;
             }
             if out_frame_idx > 0 {
                 let index = out_frame_idx - 1;
@@ -1025,7 +969,36 @@ fn render_video_gpu(
     encoder.finish(out_path)
 }
 
+/// No usable GPU, or the device failed mid-render: the studio may export on the fallback.
+#[derive(Debug)]
+struct GpuUnavailable(String);
+
+impl std::fmt::Display for GpuUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no usable GPU: {}", self.0)
+    }
+}
+
+impl std::error::Error for GpuUnavailable {}
+
+fn gpu_unavailable(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(GpuUnavailable(format!("{err:#}")))
+}
+
 fn main() -> Result<()> {
+    if let Err(err) = run() {
+        eprintln!("Error: {err:#}");
+        let code = if err.downcast_ref::<GpuUnavailable>().is_some() {
+            reaper_core::export::GPU_UNAVAILABLE_EXIT
+        } else {
+            1
+        };
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("Usage: reaper-render <project.json> <output.mp4|output.gif> [preset] [fps] [max_height] [max_size_mb] [--canvas-height N] [--bitrate BPS]");
@@ -1106,6 +1079,7 @@ fn split_args(args: &[String]) -> Result<(Vec<String>, Flags)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reaper_scene::{CursorTrack, EditDecisionList, ReframeTrack, SceneCursorSample};
 
     #[test]
     fn audio_is_held_to_the_video_length() {
@@ -1267,6 +1241,7 @@ mod tests {
                 video_path: "/tmp/a.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
+                lost_at_ms: None,
             },
             MonitorTrack {
                 name: "DP-3".into(),
@@ -1279,6 +1254,7 @@ mod tests {
                 video_path: "/tmp/b.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
+                lost_at_ms: None,
             },
         ];
         let switches = vec![MonitorSwitch {
@@ -1506,6 +1482,7 @@ mod tests {
                 video_path: first.to_string_lossy().into_owned(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
+                lost_at_ms: None,
             },
             MonitorTrack {
                 name: "DP-3".into(),
@@ -1518,6 +1495,7 @@ mod tests {
                 video_path: second.to_string_lossy().into_owned(),
                 proxy_path: None,
                 first_frame_offset_ms: Some(120),
+                lost_at_ms: None,
             },
         ];
         proj.monitor_switches = vec![MonitorSwitch {
@@ -1605,7 +1583,7 @@ mod tests {
                 .unwrap_or_default(),
         );
         let track = ReframeTrack::build(0, 2000, &[], samples.samples(), layout.view);
-        let mark = format::mark_rect(1080.0, 1920.0, layout.safe, &proj.webcam);
+        let mark = format::mark_rect(1080.0, 1920.0, layout.safe, &proj.webcam, layout.scale);
         for t in [0.0, 0.6, 1.2, 1.8] {
             let a = frame_at(&gpu, t, size)?;
             let b = frame_at(&ff, t, size)?;
@@ -1686,6 +1664,185 @@ mod tests {
             / 1000.0
     }
 
+    /// Dark cursor-fill pixels inside `rect`: count and centroid.
+    fn cursor_ink(frame: &[u8], w: u32, rect: format::Rect) -> (u32, [f64; 2]) {
+        let (mut n, mut sx, mut sy) = (0u32, 0.0, 0.0);
+        for y in rect.y as u32..rect.bottom() as u32 {
+            for x in rect.x as u32..rect.right() as u32 {
+                if px(frame, w, x, y).iter().all(|&c| c < 24) {
+                    n += 1;
+                    sx += f64::from(x);
+                    sy += f64::from(y);
+                }
+            }
+        }
+        (n, [sx / f64::from(n.max(1)), sy / f64::from(n.max(1))])
+    }
+
+    #[test]
+    fn zoom_follow_bar_and_cursor_match_between_gpu_and_ffmpeg_exports() -> Result<()> {
+        let dir = scratch("plan-parity")?;
+        let source = synthetic_recording(&dir.0, 1920, 1080, 3.0)?;
+        let mut proj = project(&source, "9:16", "follow", "reels")?;
+        let samples: Vec<_> = (0..=30u32)
+            .map(|i| reaper_core::telemetry::CursorSample {
+                t_ms: u64::from(i) * 100,
+                x: 0.55 + 0.01 * f64::from(i),
+                y: 0.35 + 0.004 * f64::from(i),
+                clicked: i == 15,
+                button: None,
+                monitor: None,
+                shape: None,
+            })
+            .collect();
+        let telemetry = proj.telemetry.as_mut().context("telemetry")?;
+        telemetry.samples = samples;
+        telemetry.duration_ms = 3000;
+        proj.duration_ms = 3000;
+        proj.trim.end_ms = 3000;
+        proj.cursor_baked_in = false;
+        proj.click_ripples = true;
+        proj.watermark = Some(false);
+        proj.frame.browser_bar = true;
+        proj.frame.padding = 40.0;
+        proj.frame.radius = 24.0;
+        proj.zooms = vec![reaper_core::telemetry::ZoomKeyframe {
+            id: "z".into(),
+            start_ms: 500,
+            end_ms: 2600,
+            target_x: 0.7,
+            target_y: 0.4,
+            scale: 2.0,
+            easing: reaper_core::telemetry::EasingStyle::Smooth,
+            auto: false,
+        }];
+        let (gpu, ff) = export_both(&proj, &dir.0, None)?;
+        if let Some(keep) = std::env::var_os("REAPER_KEEP_EXPORTS") {
+            fs::copy(&gpu, Path::new(&keep).join("plan-parity-gpu.mp4"))?;
+            fs::copy(&ff, Path::new(&keep).join("plan-parity-ffmpeg.mp4"))?;
+        }
+        let size = (1080, 1920);
+        let layout = format::export_layout(&LayoutInput::of(&proj), None);
+        assert!(layout.bar_h > 0.0);
+        let plan = RenderPlan::new(&proj, layout, 30, proj.telemetry.as_ref());
+        let frame = layout.frame;
+        let bar = format::Rect {
+            y: frame.y - layout.bar_h,
+            h: layout.bar_h,
+            ..frame
+        };
+        let mut report = Vec::new();
+        for n in [6u64, 24, 45, 60, 75] {
+            let t = n as f64 / 30.0 - 0.001;
+            let a = frame_at(&gpu, t.max(0.0), size)?;
+            let b = frame_at(&ff, t.max(0.0), size)?;
+            let planned = plan.frame(n);
+            let [x0, y0, vw, vh] = planned.visible_rect();
+            let pose = plan.cursor_pose(&planned).context("cursor")?;
+            let mut worst: f64 = 0.0;
+            for fy in [0.2, 0.5, 0.8] {
+                for fx in [0.1, 0.5, 0.9] {
+                    let (lx, ly) = (frame.w * fx, frame.h * fy);
+                    if (lx - pose.tip[0]).abs() < 80.0 && (ly - pose.tip[1]).abs() < 120.0 {
+                        continue;
+                    }
+                    let (x, y) = ((frame.x + lx) as u32, (frame.y + ly) as u32);
+                    let expected = [
+                        (x0 + vw * (lx + 0.5) / frame.w) * 255.0,
+                        (y0 + vh * (ly + 0.5) / frame.h) * 255.0,
+                    ];
+                    for (name, img) in [("GPU", &a), ("ffmpeg", &b)] {
+                        let p = px(img, 1080, x, y);
+                        for c in 0..2 {
+                            let err = (f64::from(p[c]) - expected[c]).abs();
+                            worst = worst.max(err);
+                            assert!(
+                                err < 6.0,
+                                "{name} frame {n} at ({x},{y}) channel {c}: {} vs {:.1}",
+                                p[c],
+                                expected[c]
+                            );
+                        }
+                    }
+                }
+            }
+            let mut bar_diff = 0.0;
+            let mut bar_px = 0.0;
+            for y in bar.y as u32..bar.bottom() as u32 {
+                for x in (bar.x as u32 + 30..bar.right() as u32 - 30).step_by(3) {
+                    let (p, q) = (px(&a, 1080, x, y), px(&b, 1080, x, y));
+                    bar_diff += (0..3)
+                        .map(|c| (f64::from(p[c]) - f64::from(q[c])).abs())
+                        .sum::<f64>()
+                        / 3.0;
+                    bar_px += 1.0;
+                }
+            }
+            let bar_mean = bar_diff / bar_px;
+            assert!(
+                bar_mean < 4.0,
+                "browser bars differ by {bar_mean:.2} at frame {n}"
+            );
+            let tip = [frame.x + pose.tip[0], frame.y + pose.tip[1]];
+            let size = pose.size();
+            let x0 = (tip[0] - 20.0).max(frame.x + 30.0);
+            let y0 = (tip[1] - 20.0).max(frame.y + 30.0);
+            let around = format::Rect {
+                x: x0,
+                y: y0,
+                w: (tip[0] + 20.0 * size + 20.0).min(frame.right() - 30.0) - x0,
+                h: (tip[1] + 26.0 * size + 20.0).min(frame.bottom() - 30.0) - y0,
+            };
+            let inside = pose.tip[0] > 0.0
+                && pose.tip[1] > 0.0
+                && pose.tip[0] < frame.w - 20.0 * size
+                && pose.tip[1] < frame.h - 26.0 * size;
+            if !inside {
+                let whole = format::Rect {
+                    x: frame.x + 30.0,
+                    y: frame.y + 30.0,
+                    w: frame.w - 60.0,
+                    h: frame.h - 60.0,
+                };
+                let (ga, fa) = (cursor_ink(&a, 1080, whole).0, cursor_ink(&b, 1080, whole).0);
+                assert!(
+                    ga == 0 && fa == 0,
+                    "cursor out of view at frame {n}, yet ink GPU {ga} ffmpeg {fa}"
+                );
+                report.push(format!("frame {n}: cursor out of view on both"));
+                continue;
+            }
+            let (ga, gc) = cursor_ink(&a, 1080, around);
+            let (fa, fc) = cursor_ink(&b, 1080, around);
+            assert!(
+                ga > 20 && fa > 20,
+                "cursor ink GPU {ga}, ffmpeg {fa} at frame {n}"
+            );
+            let gap = ((gc[0] - fc[0]).powi(2) + (gc[1] - fc[1]).powi(2)).sqrt();
+            assert!(
+                gap < 2.0,
+                "cursor centroids GPU {gc:?} ffmpeg {fc:?} differ by {gap:.2} px at frame {n}"
+            );
+            assert!(
+                (f64::from(ga) - f64::from(fa)).abs() <= 0.25 * f64::from(ga.max(fa)),
+                "cursor ink GPU {ga} vs ffmpeg {fa} at frame {n}"
+            );
+            assert!(
+                gc[0] > tip[0]
+                    && gc[1] > tip[1]
+                    && gc[0] - tip[0] < 10.0 * size
+                    && gc[1] - tip[1] < 18.0 * size,
+                "cursor body {gc:?} sits below-right of its tip {tip:?}"
+            );
+            report.push(format!(
+                "frame {n}: zoom {:.2}, geometry worst {worst:.1}/255, bar {bar_mean:.2}, cursor gap {gap:.2} px ({ga}/{fa} px)",
+                planned.camera().0
+            ));
+        }
+        eprintln!("plan parity:\n  {}", report.join("\n  "));
+        Ok(())
+    }
+
     #[test]
     fn vertical_captions_cut_fades_and_mark_agree_between_gpu_and_ffmpeg_exports() -> Result<()> {
         if !Command::new("ffmpeg")
@@ -1714,7 +1871,7 @@ mod tests {
         let size = (1080, 1920);
         let layout = format::base_layout(&LayoutInput::of(&proj));
         let safe = layout.safe;
-        let mark = format::mark_rect(1080.0, 1920.0, safe, &proj.webcam);
+        let mark = format::mark_rect(1080.0, 1920.0, safe, &proj.webcam, layout.scale);
         let mut tops = Vec::new();
         for (name, path) in [("GPU", &gpu), ("ffmpeg", &ff)] {
             for t in [0.5, 1.4] {
@@ -1862,7 +2019,7 @@ mod tests {
             .as_chunks::<{ 64 * 36 }>()
             .0
             .iter()
-            .map(|c| c.to_vec())
+            .map(|f| f.to_vec())
             .collect())
     }
 
@@ -1951,6 +2108,7 @@ mod tests {
             layout.safe,
             &proj.webcam,
             1.0,
+            layout.scale,
         );
         let cell = |x: f64, y: f64| -> usize {
             let cx = ((x / f64::from(size.0)) * 64.0).clamp(0.0, 63.0) as usize;

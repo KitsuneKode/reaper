@@ -11,9 +11,12 @@ const SEEK_TIMEOUT_MS = 4000;
 export function videoSources(project: VideoProject, mixRev: number) {
   const demo = Boolean(project.demo_mode);
   const mixUrl = demo ? null : mediaUrl(project.preview_audio_path);
+  const videoSrc = demo ? null : mediaUrl(project.proxy_path || project.video_path);
+  const packedSrc = demo || !project.webcam_path ? null : mediaUrl(project.preview_video?.path);
   return {
-    videoSrc: demo ? null : mediaUrl(project.proxy_path || project.video_path),
-    webcamFileSrc: mediaUrl(project.webcam_path),
+    videoSrc,
+    playbackSrc: packedSrc ?? videoSrc,
+    webcamFileSrc: packedSrc ? null : mediaUrl(project.webcam_path),
     mixAudioSrc: mixUrl ? `${mixUrl}${mixUrl.includes("?") ? "&" : "?"}rev=${mixRev}` : null,
   };
 }

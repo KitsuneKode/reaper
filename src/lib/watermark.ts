@@ -2,7 +2,6 @@ import { isBool, readJsonPref, writeJsonPref } from "./prefs";
 import type { VideoProject } from "./types";
 
 export const WATERMARK_PREF_KEY = "reaper:export:watermark";
-export const WATERMARK_HOLD_MS = 700;
 
 let current: boolean | null = null;
 const listeners = new Set<() => void>();

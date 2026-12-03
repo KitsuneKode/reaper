@@ -118,6 +118,16 @@ pub struct RecordStartOptions {
 fn default_fps() -> u32 {
     60
 }
+
+/// The frame rate a take records at and its project says it has: 24 to 240, 60 when
+/// unset. Every recorder argument and the saved project read it from here.
+pub fn normalize_fps(fps: u32) -> u32 {
+    if fps == 0 {
+        default_fps()
+    } else {
+        fps.clamp(24, 240)
+    }
+}
 fn default_audio() -> String {
     "system".into()
 }
@@ -162,7 +172,9 @@ pub struct RecordingStatus {
     pub preset: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The take journal: written before any recorder starts and rewritten whenever a track
+/// or camera segment appears, so recovery can salvage every track of a crashed take.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ActiveRecordingSidecar {
     project_id: String,
     video_path: PathBuf,
@@ -175,11 +187,77 @@ struct ActiveRecordingSidecar {
     cursor_baked_in: bool,
     audio_tracks: Vec<String>,
     created_at: String,
+    #[serde(default)]
+    started_realtime_us: u64,
+    #[serde(default)]
+    identity: Option<ProcessIdentity>,
+    #[serde(default)]
+    bridge: Option<ProcessIdentity>,
+    #[serde(default)]
+    primary_track: Option<MonitorTrack>,
+    #[serde(default)]
+    extra_monitors: Vec<JournalMonitor>,
+    #[serde(default)]
+    camera: Option<crate::camera_rec::CameraJournal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JournalMonitor {
+    track: MonitorTrack,
+    identity: Option<ProcessIdentity>,
+}
+
+/// A process as it was when the journal was written: PID reuse, a reboot or another
+/// program never match it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ProcessIdentity {
+    pid: u32,
+    start_ticks: u64,
+    boot_id: u128,
+}
+
+impl ProcessIdentity {
+    fn of(pid: u32) -> Option<Self> {
+        Some(Self {
+            pid,
+            start_ticks: process_start_ticks(pid)?,
+            boot_id: boot_id()?,
+        })
+    }
+
+    fn alive(&self) -> bool {
+        Self::of(self.pid).as_ref() == Some(self)
+    }
+}
+
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn boot_id() -> Option<u128> {
+    let raw = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    u128::from_str_radix(&raw.trim().replace('-', ""), 16).ok()
+}
+
+/// Whether the recorder a journal names still runs: by identity when the journal has
+/// one, else (journals written before identities) by a gpu-screen-recorder command line.
+fn journal_recorder_alive(pid: u32, identity: Option<&ProcessIdentity>) -> bool {
+    match identity {
+        Some(id) => id.alive(),
+        None => pid != 0 && is_gsr_pid_alive(pid),
+    }
 }
 
 #[derive(Debug, Clone)]
 struct TimedCursorSample {
     realtime_us: u64,
+    mono_us: u64,
     paused_offset_ms: u64,
     x: f64,
     y: f64,
@@ -236,6 +314,7 @@ pub fn infer_cursor_shape(window_class: &str, clicked: bool) -> &'static str {
 #[derive(Debug, Clone)]
 struct TimedKeystroke {
     realtime_us: u64,
+    mono_us: u64,
     paused_offset_ms: u64,
     label: String,
 }
@@ -243,6 +322,7 @@ struct TimedKeystroke {
 #[derive(Debug, Clone)]
 struct TimedMonitorSwitch {
     realtime_us: u64,
+    mono_us: u64,
     paused_offset_ms: u64,
     from_monitor: String,
     to_monitor: String,
@@ -257,10 +337,13 @@ struct ExtraMonitorRecorder {
     ipc_socket: PathBuf,
     log_path: PathBuf,
     child: Child,
+    /// When its recorder died, on the take's clock ([`ActiveRecording::supervise`]).
+    lost_at_ms: Option<u64>,
 }
 
 struct ActiveRecording {
     project_id: String,
+    created_at: String,
     video_path: PathBuf,
     telemetry_path: PathBuf,
     log_path: PathBuf,
@@ -294,6 +377,10 @@ struct ActiveRecording {
     ipc_seq: AtomicU64,
     pause_acknowledgements: Vec<PauseAcknowledgement>,
     surface_tracker: SurfaceTracker,
+    /// Set once every source has shown a frame ([`ActiveRecording::sources_live`]).
+    live: AtomicBool,
+    /// The microphone this take records by node name; `None` for the default input.
+    mic_device: Option<String>,
 }
 
 fn marker_project_id(contents: &str) -> &str {
@@ -418,11 +505,122 @@ impl RecordingMarker {
         let previous = std::mem::replace(&mut self.connector, name.to_owned());
         lock_unpoison(switches).push(TimedMonitorSwitch {
             realtime_us: now_realtime_us(),
+            mono_us: now_mono_us(),
             paused_offset_ms: self.paused_total_ms,
             from_monitor: previous,
             to_monitor: name.to_owned(),
         });
         self.publish();
+    }
+}
+
+/// `CLOCK_MONOTONIC`, the clock of gpu-screen-recorder's first-frame stamp: unlike the
+/// wall clock it never steps, so events keep their place in the video across NTP or a
+/// clock change.
+fn now_mono_us() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000
+        + u64::try_from(ts.tv_nsec).unwrap_or(0) / 1000
+}
+
+/// Where a take's clock starts: the primary's first frame on the monotonic clock when
+/// gsr stamped it, else the wall-clock start.
+#[derive(Clone, Copy)]
+struct TakeAnchor {
+    realtime_us: u64,
+    mono_us: Option<u64>,
+}
+
+impl TakeAnchor {
+    fn since_ms(self, realtime_us: u64, mono_us: u64) -> u64 {
+        match self.mono_us {
+            Some(first) if mono_us > 0 => mono_us.saturating_sub(first) / 1000,
+            _ => realtime_us.saturating_sub(self.realtime_us) / 1000,
+        }
+    }
+}
+
+/// A take's id and its journal, created exclusively before anything else is written, so
+/// two starts (or two bridges on one data folder) never share a take's files. Until
+/// [`TakeClaim::keep`] the empty journal is removed when the start gives up.
+struct TakeClaim {
+    id: String,
+    journal: PathBuf,
+    kept: bool,
+}
+
+impl TakeClaim {
+    fn new(mdir: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        for _ in 0..8 {
+            let id = new_id("vid");
+            if fs::symlink_metadata(mdir.join(format!("{id}.mp4"))).is_ok() {
+                continue;
+            }
+            let journal = mdir.join(format!("{id}.active.json"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&journal)
+            {
+                Ok(_) => {
+                    return Ok(Self {
+                        id,
+                        journal,
+                        kept: false,
+                    })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot start the take: {e}")),
+            }
+        }
+        Err("cannot start the take: no free take name".into())
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for TakeClaim {
+    fn drop(&mut self) {
+        if !self.kept && fs::metadata(&self.journal).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(&self.journal);
+        }
+    }
+}
+
+/// The file-name stem of an extra monitor's track: its name with anything but ASCII
+/// letters, digits, `-` and `_` replaced, numbered when two names come out the same.
+fn monitor_file_stem(name: &str, used: &mut HashSet<String>) -> String {
+    let base: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut stem = base.clone();
+    let mut n = 2;
+    while !used.insert(stem.clone()) {
+        stem = format!("{base}-{n}");
+        n += 1;
+    }
+    stem
+}
+
+/// A step after which what is on disk must recover whole. Under test, `REAPER_KILL_AT`
+/// naming it ends the process there with SIGKILL, as a crash or power cut would.
+#[inline]
+fn commit_point(_step: &str) {
+    #[cfg(test)]
+    if std::env::var("REAPER_KILL_AT").is_ok_and(|at| at == _step) {
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
     }
 }
 
@@ -434,6 +632,68 @@ fn now_realtime_us() -> u64 {
 }
 
 impl ActiveRecording {
+    /// Rewrites the take journal from the recording's current tracks and segments.
+    fn write_journal(&self) {
+        let track = |name: &str, rect: Rect, w: u32, h: u32, path: &Path| MonitorTrack {
+            name: name.to_string(),
+            x: rect.x,
+            y: rect.y,
+            width: w,
+            height: h,
+            logical_width: Some(rect.width.max(2) as u32),
+            logical_height: Some(rect.height.max(2) as u32),
+            video_path: path.to_string_lossy().into_owned(),
+            proxy_path: None,
+            first_frame_offset_ms: None,
+            lost_at_ms: None,
+        };
+        let journal = ActiveRecordingSidecar {
+            project_id: self.project_id.clone(),
+            video_path: self.video_path.clone(),
+            telemetry_path: self.telemetry_path.clone(),
+            ipc_socket: self.ipc_socket.clone(),
+            pid: self.child.id(),
+            fps: self.fps,
+            width: self.width,
+            height: self.height,
+            cursor_baked_in: self.cursor_baked_in,
+            audio_tracks: self.audio_tracks.clone(),
+            created_at: self.created_at.clone(),
+            started_realtime_us: self.started_realtime_us,
+            identity: ProcessIdentity::of(self.child.id()),
+            bridge: ProcessIdentity::of(std::process::id()),
+            primary_track: self.primary_monitor_name.as_ref().map(|name| {
+                track(
+                    name,
+                    self.primary_monitor_rect,
+                    self.width,
+                    self.height,
+                    &self.video_path,
+                )
+            }),
+            extra_monitors: self
+                .extra_monitors
+                .iter()
+                .map(|em| JournalMonitor {
+                    track: MonitorTrack {
+                        lost_at_ms: em.lost_at_ms,
+                        ..track(&em.name, em.rect, em.width, em.height, &em.video_path)
+                    },
+                    identity: ProcessIdentity::of(em.child.id()),
+                })
+                .collect(),
+            camera: self
+                .camera
+                .as_ref()
+                .map(crate::camera_rec::CameraRecorder::journal),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&journal) {
+            if let Err(e) = write_file_durable(&self.sidecar_path, json.as_bytes()) {
+                eprintln!("reaper: could not journal the take: {e}");
+            }
+        }
+    }
+
     fn stop_children(&mut self, primary_exited: bool) {
         self.stop_telemetry.store(true, Ordering::Relaxed);
         {
@@ -458,13 +718,17 @@ impl ActiveRecording {
             request_gsr_stop(&mut monitor.child, &monitor.ipc_socket, ipc_id);
         }
 
-        let deadline = Instant::now() + Duration::from_millis(2500);
         for monitor in &mut self.extra_monitors {
-            reap_child(&mut monitor.child, deadline);
+            reap_child_while_writing(
+                &mut monitor.child,
+                &[&monitor.video_path],
+                STOP_QUIET,
+                STOP_CAP,
+            );
             let _ = fs::remove_file(&monitor.ipc_socket);
             let _ = fs::remove_file(&monitor.log_path);
         }
-        reap_child(&mut self.child, deadline);
+        reap_child_while_writing(&mut self.child, &[&self.video_path], STOP_QUIET, STOP_CAP);
         let _ = fs::remove_file(&self.ipc_socket);
     }
 
@@ -478,9 +742,94 @@ impl ActiveRecording {
         wall.saturating_sub(paused_done + paused_live)
     }
 
+    /// Marks an extra monitor whose recorder died with the moment it did, and restarts a
+    /// camera that stopped on its own; the take goes on, and the journal records what is
+    /// missing.
+    /// Returns true when the disk is down to [`DISK_FLOOR`] and the take must stop.
+    fn supervise(&mut self) -> bool {
+        if let Some(free) = self
+            .video_path
+            .parent()
+            .and_then(free_bytes)
+            .filter(|&f| f <= DISK_FLOOR)
+        {
+            eprintln!("reaper: {free} bytes free; stopping the take before the disk fills");
+            return true;
+        }
+        let now = self.current_elapsed_ms();
+        let mut changed = false;
+        for em in &mut self.extra_monitors {
+            if em.lost_at_ms.is_none() && em.child.try_wait().is_ok_and(|s| s.is_some()) {
+                em.lost_at_ms = Some(now);
+                let reason = fs::read_to_string(&em.log_path)
+                    .ok()
+                    .and_then(|log| {
+                        log.lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                eprintln!(
+                    "reaper: {} stopped recording at {now} ms: {reason}",
+                    em.name
+                );
+                changed = true;
+            }
+        }
+        if self.paused_at.is_none() {
+            let paused_total = self.paused_total_ms.load(Ordering::Relaxed);
+            if let Some(camera) = &mut self.camera {
+                if camera.restart_if_dead(paused_total) {
+                    eprintln!("reaper: the camera stopped at {now} ms and was restarted");
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.write_journal();
+        }
+        false
+    }
+
+    /// True once the screen has delivered its first frame and each extra monitor and the
+    /// camera have too, or have had [`SECONDARY_FIRST_FRAME`] to. Until then the take is
+    /// published as "starting".
+    fn sources_live(&self) -> bool {
+        if self.live.load(Ordering::Relaxed) {
+            return true;
+        }
+        let shown = |video: &Path| parse_first_frame_ts(&first_frame_path(video)).is_some();
+        let mut secondaries: Vec<bool> = self
+            .extra_monitors
+            .iter()
+            .map(|em| shown(&em.video_path))
+            .collect();
+        secondaries.extend(self.camera.as_ref().map(|c| c.has_first_frame()));
+        let live = first_frames_in(
+            shown(&self.video_path),
+            &secondaries,
+            self.started_at.elapsed(),
+        );
+        if live {
+            self.live.store(true, Ordering::Relaxed);
+        }
+        live
+    }
+
     fn next_ipc_id(&self) -> u64 {
         self.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
+}
+
+/// How long a camera or extra monitor may take to show its first frame before the take
+/// is published as recording without waiting for it.
+const SECONDARY_FIRST_FRAME: Duration = Duration::from_secs(5);
+
+/// Whether a take is recording: the screen has shown a frame, and every secondary source
+/// has too unless it has had `SECONDARY_FIRST_FRAME` since the start.
+fn first_frames_in(screen: bool, secondaries: &[bool], since_start: Duration) -> bool {
+    screen && (since_start >= SECONDARY_FIRST_FRAME || secondaries.iter().all(|&s| s))
 }
 
 fn child_running(child: &mut Child) -> bool {
@@ -532,6 +881,58 @@ pub(crate) fn reap_child(child: &mut Child, deadline: Instant) {
         }
         thread::sleep(remaining.min(Duration::from_millis(25)));
     }
+}
+
+/// How long a stopping recorder may go without writing before it is killed.
+const STOP_QUIET: Duration = Duration::from_secs(5);
+/// The longest a stopping recorder is waited for while it is still writing.
+const STOP_CAP: Duration = Duration::from_secs(120);
+
+/// Waits for a stopping `child` to exit. It is killed only once none of `files` has
+/// changed (size or modification time) for `quiet`, or at `cap`, so a muxer still
+/// finalizing a long take is never cut off.
+pub(crate) fn reap_child_while_writing(
+    child: &mut Child,
+    files: &[&Path],
+    quiet: Duration,
+    cap: Duration,
+) {
+    let stamp = || -> Vec<Option<(u64, std::time::SystemTime)>> {
+        files
+            .iter()
+            .map(|f| {
+                fs::metadata(f)
+                    .ok()
+                    .and_then(|m| Some((m.len(), m.modified().ok()?)))
+            })
+            .collect()
+    };
+    let start = Instant::now();
+    let (mut last, mut changed_at) = (stamp(), start);
+    while child_running(child) {
+        let now = Instant::now();
+        let seen = stamp();
+        if seen != last {
+            (last, changed_at) = (seen, now);
+        }
+        if now.duration_since(start) >= cap || now.duration_since(changed_at) >= quiet {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A take does not start with less free space than this.
+const DISK_TO_START: u64 = 2 << 30;
+/// A take stops itself, finalized, when free space falls to this.
+const DISK_FLOOR: u64 = 512 << 20;
+
+/// Free bytes this user can write on the filesystem holding `dir`; `None` when unknown.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(dir).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
 }
 
 struct ResetFlag<'a>(&'a AtomicBool);
@@ -590,7 +991,7 @@ impl Default for RecorderController {
     }
 }
 
-fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -1098,6 +1499,7 @@ fn spawn_hypr_event_listener(
                                 if let Ok(mut list) = samples.lock() {
                                     list.push(TimedCursorSample {
                                         realtime_us: now_realtime_us(),
+                                        mono_us: now_mono_us(),
                                         paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
                                         x: nx,
                                         y: ny,
@@ -1114,6 +1516,7 @@ fn spawn_hypr_event_listener(
                                 if let Ok(mut list) = keystrokes.lock() {
                                     list.push(TimedKeystroke {
                                         realtime_us: now_realtime_us(),
+                                        mono_us: now_mono_us(),
                                         paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
                                         label: clean.to_string(),
                                     });
@@ -1156,6 +1559,75 @@ impl Drop for BackgroundJob {
 
 pub fn background_jobs_running() -> usize {
     BACKGROUND_JOBS.load(Ordering::SeqCst)
+}
+
+/// The first executable called `name` on `PATH`.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// The hardware encoders an ffmpeg build offers, with the binary they were read from.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct EncoderList {
+    binary: String,
+    size: u64,
+    modified_ns: i128,
+    nvenc: bool,
+    av1: bool,
+}
+
+/// ffmpeg's encoders, read from `cache` while `bin` is the binary they came from, and
+/// otherwise from `probe` (then saved to `cache`).
+fn ffmpeg_encoders(
+    cache: &Path,
+    bin: &Path,
+    probe: impl FnOnce(&Path) -> Option<String>,
+) -> EncoderList {
+    use std::os::unix::fs::MetadataExt;
+    let Some(real) = fs::canonicalize(bin).ok() else {
+        return EncoderList::default();
+    };
+    let Ok(meta) = fs::metadata(&real) else {
+        return EncoderList::default();
+    };
+    let identity = EncoderList {
+        binary: real.to_string_lossy().into_owned(),
+        size: meta.len(),
+        modified_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ..EncoderList::default()
+    };
+    let same_binary = |c: &EncoderList| {
+        c.binary == identity.binary
+            && c.size == identity.size
+            && c.modified_ns == identity.modified_ns
+    };
+    if let Some(cached) = fs::read(cache)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<EncoderList>(&raw).ok())
+        .filter(same_binary)
+    {
+        return cached;
+    }
+    let Some(list) = probe(&real) else {
+        return EncoderList::default();
+    };
+    let found = EncoderList {
+        nvenc: list.contains("hevc_nvenc") || list.contains("h264_nvenc"),
+        av1: list.contains("av1_nvenc"),
+        ..identity
+    };
+    if let Some(dir) = cache.parent() {
+        if fs::create_dir_all(dir).is_ok() {
+            if let Ok(json) = serde_json::to_vec(&found) {
+                let _ = write_file_durable(cache, &json);
+            }
+        }
+    }
+    found
 }
 
 fn stop_orphaned_recorder(pid: u32) {
@@ -1205,6 +1677,9 @@ fn recover_orphaned_recordings_in(
     reclaim_live: bool,
 ) -> Vec<String> {
     let mut recovered = Vec::new();
+    let Some(_root_lock) = try_lock_data_root(mdir) else {
+        return recovered;
+    };
     let Ok(entries) = fs::read_dir(mdir) else {
         return recovered;
     };
@@ -1221,95 +1696,14 @@ fn recover_orphaned_recordings_in(
             continue;
         };
         let Ok(meta) = serde_json::from_str::<ActiveRecordingSidecar>(&raw) else {
-            let _ = fs::remove_file(&path);
+            quarantine_file(&path);
             continue;
         };
-        if is_gsr_pid_alive(meta.pid) {
-            if !reclaim_live {
-                continue;
-            }
-            stop_orphaned_recorder(meta.pid);
-            if is_gsr_pid_alive(meta.pid) {
-                continue;
-            }
-        }
-        let _ = fs::remove_file(&meta.ipc_socket);
-        let ts_path = first_frame_path(&meta.video_path);
-        if !meta.video_path.exists()
-            || fs::metadata(&meta.video_path).map(|m| m.len()).unwrap_or(0) == 0
-        {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(&ts_path);
-            clear_marker_if_matches(marker_path, &meta.project_id);
+        if !stop_journal_recorders(&meta, reclaim_live) {
             continue;
         }
-        let Some((w, h, dur_ms)) = probe_video_metadata(&meta.video_path) else {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(&ts_path);
-            clear_marker_if_matches(marker_path, &meta.project_id);
-            continue;
-        };
-        let proj = VideoProject {
-            id: meta.project_id.clone(),
-            revision: 1,
-            title: format!("Recovered Take {}", chrono::Local::now().format("%H:%M")),
-            created_at: meta.created_at,
-            video_path: meta.video_path.to_string_lossy().into_owned(),
-            proxy_path: None,
-            peaks_path: None,
-            poster_path: None,
-            webcam_path: None,
-            camera_sync: None,
-            telemetry_path: meta
-                .telemetry_path
-                .is_file()
-                .then(|| meta.telemetry_path.to_string_lossy().into_owned()),
-            webcam_offset_ms: None,
-            cursor_baked_in: meta.cursor_baked_in,
-            audio_tracks: meta.audio_tracks,
-            first_frame_mono_us: parse_first_frame_ts(&ts_path).map(|(mono, _)| mono),
-            width: w,
-            height: h,
-            fps: meta.fps,
-            duration_ms: dur_ms.max(500),
-            backdrop: BackdropConfig::default(),
-            frame: FrameStyle::default(),
-            trim: VideoTrimRange {
-                start_ms: 0,
-                end_ms: dur_ms.max(500),
-                cuts: Vec::new(),
-                speed: 1.0,
-                speed_ramps: Vec::new(),
-            },
-            zooms: Vec::new(),
-            chapters: Vec::new(),
-            transition: "cut".into(),
-            smooth_cursor: true,
-            click_ripples: true,
-            show_keystrokes: false,
-            cursor_scale: 1.15,
-            cursor_style: "default".into(),
-            captions: Vec::new(),
-            show_captions: false,
-            caption_style: CaptionStyle::default(),
-            webcam: WebcamConfig::default(),
-            audio_mix: reaper_audio::AudioMixConfig::default(),
-            preview_audio_path: None,
-            monitor_tracks: Vec::new(),
-            monitor_switches: Vec::new(),
-            monitor_transition_ms: 320,
-            telemetry: None,
-            format: None,
-            watermark: None,
-        };
-        if save_project(pdir, &ReaperProject::Video(proj.clone())).is_ok() {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(&ts_path);
-            clear_marker_if_matches(marker_path, &meta.project_id);
-            if spawn_jobs {
-                spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
-            }
-            recovered.push(proj.id);
+        if let Some(id) = recover_take(&meta, &path, pdir, marker_path, spawn_jobs) {
+            recovered.push(id);
         }
     }
     if let Ok(contents) = fs::read_to_string(marker_path) {
@@ -1323,6 +1717,255 @@ fn recover_orphaned_recordings_in(
         }
     }
     recovered
+}
+
+/// Holds the data root's recovery lock, so two bridges never salvage one take.
+fn try_lock_data_root(mdir: &Path) -> Option<File> {
+    let _ = fs::create_dir_all(mdir);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(mdir.join(".recovery.lock"))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+fn quarantine_file(path: &Path) {
+    crate::camera_rec::quarantine(path);
+}
+
+/// Stops the journal's recorders if they still run and the bridge that started them is
+/// gone; false when the take is still someone's live recording.
+fn stop_journal_recorders(meta: &ActiveRecordingSidecar, reclaim_live: bool) -> bool {
+    let mut live: Vec<(u32, Option<ProcessIdentity>)> = Vec::new();
+    if journal_recorder_alive(meta.pid, meta.identity.as_ref()) {
+        live.push((meta.pid, meta.identity));
+    }
+    for m in &meta.extra_monitors {
+        if let Some(id) = m.identity.filter(ProcessIdentity::alive) {
+            live.push((id.pid, Some(id)));
+        }
+    }
+    if live.is_empty() {
+        return true;
+    }
+    let owner_alive = meta
+        .bridge
+        .is_some_and(|b| b.pid != std::process::id() && b.alive());
+    if !reclaim_live || owner_alive {
+        return false;
+    }
+    for (pid, identity) in &live {
+        if journal_recorder_alive(*pid, identity.as_ref()) {
+            stop_orphaned_recorder(*pid);
+        }
+    }
+    live.iter()
+        .all(|(pid, identity)| !journal_recorder_alive(*pid, identity.as_ref()))
+}
+
+/// Salvages one crashed take into a new project. A project that already exists (the take
+/// was committed before the crash) is never touched; only the journal is retired.
+fn recover_take(
+    meta: &ActiveRecordingSidecar,
+    sidecar: &Path,
+    pdir: &Path,
+    marker_path: &Path,
+    spawn_jobs: bool,
+) -> Option<String> {
+    let _ = fs::remove_file(&meta.ipc_socket);
+    let ts_path = first_frame_path(&meta.video_path);
+    let retire = || {
+        let _ = fs::remove_file(sidecar);
+        let _ = fs::remove_file(&ts_path);
+        clear_marker_if_matches(marker_path, &meta.project_id);
+    };
+    if let Ok(ReaperProject::Video(existing)) = crate::project::load_project(pdir, &meta.project_id)
+    {
+        remove_uncommitted_camera_files(meta, &existing);
+        retire();
+        return None;
+    }
+    if crate::project::project_file(pdir, &meta.project_id).is_ok_and(|p| p.exists()) {
+        retire();
+        return None;
+    }
+    let has_video = fs::metadata(&meta.video_path).is_ok_and(|m| m.len() > 0);
+    let salvaged = has_video
+        .then(|| crate::camera_rec::salvage(&meta.video_path))
+        .flatten()
+        .and_then(|_| probe_video_metadata(&meta.video_path));
+    let Some((w, h, dur_ms)) = salvaged else {
+        if has_video {
+            quarantine_file(&meta.video_path);
+        }
+        for m in &meta.extra_monitors {
+            if Path::new(&m.track.video_path).is_file() {
+                quarantine_file(Path::new(&m.track.video_path));
+            }
+        }
+        if let Some(cam) = &meta.camera {
+            for part in &cam.parts {
+                if fs::metadata(&part.path).is_ok_and(|m| m.len() > 0) {
+                    quarantine_file(&part.path);
+                }
+                let _ = fs::remove_file(&part.log);
+            }
+        }
+        retire();
+        return None;
+    };
+    commit_point("recovery-primary-salvaged");
+    let first_frame = parse_first_frame_ts(&ts_path);
+    let anchor = first_frame
+        .map(|(_, real)| real)
+        .unwrap_or(meta.started_realtime_us);
+    let camera = meta
+        .camera
+        .clone()
+        .filter(|_| anchor > 0)
+        .and_then(|journal| crate::camera_rec::assemble_camera(journal, anchor, true));
+    commit_point("recovery-camera-assembled");
+    let mut monitor_tracks = Vec::new();
+    for m in &meta.extra_monitors {
+        let p = Path::new(&m.track.video_path);
+        if !fs::metadata(p).is_ok_and(|md| md.len() > 0) {
+            continue;
+        }
+        match crate::camera_rec::salvage(p).and_then(|_| probe_video_metadata(p)) {
+            Some((mw, mh, _)) => monitor_tracks.push(MonitorTrack {
+                width: mw,
+                height: mh,
+                ..m.track.clone()
+            }),
+            None => quarantine_file(p),
+        }
+    }
+    commit_point("recovery-monitors-salvaged");
+    if !monitor_tracks.is_empty() {
+        if let Some(primary) = &meta.primary_track {
+            monitor_tracks.insert(
+                0,
+                MonitorTrack {
+                    width: w,
+                    height: h,
+                    ..primary.clone()
+                },
+            );
+        }
+    }
+    let proj = VideoProject {
+        id: meta.project_id.clone(),
+        revision: 1,
+        title: format!("Recovered Take {}", chrono::Local::now().format("%H:%M")),
+        created_at: meta.created_at.clone(),
+        video_path: meta.video_path.to_string_lossy().into_owned(),
+        proxy_path: None,
+        peaks_path: None,
+        poster_path: None,
+        webcam_path: camera
+            .as_ref()
+            .map(|c| c.path.to_string_lossy().into_owned()),
+        camera_sync: camera.as_ref().map(|c| c.sync.clone()),
+        telemetry_path: meta
+            .telemetry_path
+            .is_file()
+            .then(|| meta.telemetry_path.to_string_lossy().into_owned()),
+        webcam_offset_ms: None,
+        preview_video: None,
+        camera_parts: camera
+            .as_ref()
+            .map(|c| {
+                c.pending_parts
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        cursor_baked_in: meta.cursor_baked_in,
+        audio_tracks: meta.audio_tracks.clone(),
+        first_frame_mono_us: first_frame.map(|(mono, _)| mono),
+        width: w,
+        height: h,
+        fps: normalize_fps(meta.fps),
+        duration_ms: dur_ms.max(500),
+        backdrop: BackdropConfig::default(),
+        frame: FrameStyle::default(),
+        trim: VideoTrimRange {
+            start_ms: 0,
+            end_ms: dur_ms.max(500),
+            cuts: Vec::new(),
+            speed: 1.0,
+            speed_ramps: Vec::new(),
+        },
+        zooms: Vec::new(),
+        chapters: Vec::new(),
+        transition: "cut".into(),
+        smooth_cursor: true,
+        click_ripples: true,
+        show_keystrokes: false,
+        cursor_scale: 1.15,
+        cursor_style: "default".into(),
+        captions: Vec::new(),
+        show_captions: false,
+        caption_style: CaptionStyle::default(),
+        webcam: WebcamConfig {
+            enabled: camera.is_some(),
+            ..WebcamConfig::default()
+        },
+        audio_mix: reaper_audio::AudioMixConfig::default(),
+        preview_audio_path: None,
+        monitor_tracks,
+        monitor_switches: Vec::new(),
+        monitor_transition_ms: 320,
+        telemetry: None,
+        format: None,
+        watermark: None,
+    };
+    match crate::project::create_project(pdir, &ReaperProject::Video(proj.clone())) {
+        Ok(true) => {
+            commit_point("recovery-project-created");
+            for leftover in camera.iter().flat_map(|c| &c.leftovers) {
+                let _ = fs::remove_file(leftover);
+            }
+            commit_point("recovery-leftovers-removed");
+            retire();
+            if spawn_jobs {
+                spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
+            }
+            Some(proj.id)
+        }
+        Ok(false) => {
+            retire();
+            None
+        }
+        Err(e) => {
+            eprintln!("reaper: could not save the recovered take: {e}");
+            None
+        }
+    }
+}
+
+/// After a crash between the commit and the cleanup: removes the journal's camera parts
+/// and logs the committed project doesn't use.
+fn remove_uncommitted_camera_files(meta: &ActiveRecordingSidecar, committed: &VideoProject) {
+    let Some(cam) = &meta.camera else {
+        return;
+    };
+    let used: Vec<&str> = committed
+        .webcam_path
+        .iter()
+        .chain(&committed.camera_parts)
+        .map(String::as_str)
+        .collect();
+    for part in &cam.parts {
+        let _ = fs::remove_file(&part.log);
+        if !used.contains(&part.path.to_string_lossy().as_ref()) {
+            let _ = fs::remove_file(&part.path);
+        }
+    }
 }
 
 fn recording_portal_target(use_portal: bool, force_portal: bool) -> Option<&'static str> {
@@ -1352,6 +1995,11 @@ impl RecorderController {
         lock_unpoison(&self.on_catalog_change).clone()
     }
 
+    /// Starts building the packed camera preview of a take recorded before it existed.
+    pub fn ensure_preview_video(&self, project_id: &str) -> bool {
+        spawn_preview_video_job(project_id, self.catalog_callback())
+    }
+
     pub fn recover_orphaned_recordings(&self) -> Vec<String> {
         recover_orphaned_recordings_in(
             &media_dir(),
@@ -1375,29 +2023,37 @@ impl RecorderController {
         )
     }
 
+    /// What this machine can do. Tools are looked up on `PATH` without starting anything,
+    /// and ffmpeg's encoder list is remembered for as long as the ffmpeg binary is the same
+    /// one, so opening the Studio starts no ffmpeg.
     pub fn capabilities(&self) -> CaptureCapabilities {
-        let has_cmd = |name: &str| {
-            Command::new("which")
-                .arg(name)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        let enc_list = Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        let ffmpeg = find_on_path("ffmpeg");
+        let cache = crate::project::data_dir()
+            .join("cache")
+            .join("ffmpeg-encoders.json");
+        let encoders = ffmpeg
+            .as_deref()
+            .map(|bin| {
+                ffmpeg_encoders(&cache, bin, |bin| {
+                    Command::new(bin)
+                        .args(["-hide_banner", "-encoders"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                })
+            })
             .unwrap_or_default();
         CaptureCapabilities {
-            has_grim: has_cmd("grim"),
-            has_slurp: has_cmd("slurp"),
-            has_gsr: has_cmd("gpu-screen-recorder"),
-            has_ffmpeg: has_cmd("ffmpeg"),
-            has_wl_copy: has_cmd("wl-copy"),
-            has_nvenc: enc_list.contains("hevc_nvenc") || enc_list.contains("h264_nvenc"),
-            has_av1: enc_list.contains("av1_nvenc"),
+            has_grim: find_on_path("grim").is_some(),
+            has_slurp: find_on_path("slurp").is_some(),
+            has_gsr: find_on_path("gpu-screen-recorder").is_some(),
+            has_ffmpeg: ffmpeg.is_some(),
+            has_wl_copy: find_on_path("wl-copy").is_some(),
+            has_nvenc: encoders.nvenc,
+            has_av1: encoders.av1,
             monitors: list_monitors().into_iter().map(|m| m.name).collect(),
             bridge_connected: true,
         }
@@ -1417,15 +2073,18 @@ impl RecorderController {
             let exited = active
                 .as_mut()
                 .is_some_and(|rec| rec.child.try_wait().is_ok_and(|status| status.is_some()));
-            if exited && !self.stopping.swap(true, Ordering::SeqCst) {
-                active.take()
+            let disk_full = !exited
+                && !self.stopping.load(Ordering::SeqCst)
+                && active.as_mut().is_some_and(ActiveRecording::supervise);
+            if (exited || disk_full) && !self.stopping.swap(true, Ordering::SeqCst) {
+                active.take().map(|rec| (rec, exited))
             } else {
                 None
             }
         };
-        if let Some(rec) = crashed {
+        if let Some((rec, interrupted)) = crashed {
             let _stop_guard = ResetFlag(&self.stopping);
-            let _ = self.finish_recording(rec, true);
+            let _ = self.finish_recording(rec, interrupted);
         }
 
         let guard = lock_unpoison(&self.active);
@@ -1439,27 +2098,32 @@ impl RecorderController {
         let starting_now = self.starting.load(Ordering::SeqCst);
         let stopping_now = self.stopping.load(Ordering::SeqCst);
         match guard.as_ref() {
-            Some(rec) => RecordingStatus {
-                recording: true,
-                paused: rec.paused_at.is_some(),
-                replay_active,
-                phase: if stopping_now {
-                    "stopping".into()
-                } else if rec.paused_at.is_some() {
-                    "paused".into()
-                } else {
-                    "recording".into()
-                },
-                elapsed_ms: rec.current_elapsed_ms(),
-                active_project_id: Some(rec.project_id.clone()),
-                recorded_connector: {
-                    let marker = lock_unpoison(&rec.marker);
-                    (!marker.connector.is_empty()).then(|| marker.connector.clone())
-                },
-                source: Some(rec.source),
-                fps: rec.fps,
-                preset: rec.preset.clone(),
-            },
+            Some(rec) => {
+                let live = rec.sources_live();
+                RecordingStatus {
+                    recording: true,
+                    paused: rec.paused_at.is_some(),
+                    replay_active,
+                    phase: if stopping_now {
+                        "stopping".into()
+                    } else if !live {
+                        "starting".into()
+                    } else if rec.paused_at.is_some() {
+                        "paused".into()
+                    } else {
+                        "recording".into()
+                    },
+                    elapsed_ms: if live { rec.current_elapsed_ms() } else { 0 },
+                    active_project_id: Some(rec.project_id.clone()),
+                    recorded_connector: {
+                        let marker = lock_unpoison(&rec.marker);
+                        (!marker.connector.is_empty()).then(|| marker.connector.clone())
+                    },
+                    source: Some(rec.source),
+                    fps: rec.fps,
+                    preset: rec.preset.clone(),
+                }
+            }
             None => RecordingStatus {
                 recording: false,
                 paused: false,
@@ -1479,6 +2143,45 @@ impl RecorderController {
                 preset: "share".into(),
             },
         }
+    }
+
+    /// Before the machine sleeps: pauses the take if it is running, journals it and
+    /// flushes every track file to disk, so a take that never wakes is recovered whole. It
+    /// stays paused after waking. False when nothing is recording.
+    pub fn checkpoint_for_sleep(&self) -> bool {
+        let running = match lock_unpoison(&self.active).as_ref() {
+            None => return false,
+            Some(rec) => rec.paused_at.is_none(),
+        };
+        if running {
+            if let Err(e) = self.toggle_pause() {
+                eprintln!("reaper: could not pause the take before sleep: {e}");
+            }
+        }
+        let guard = lock_unpoison(&self.active);
+        let Some(rec) = guard.as_ref() else {
+            return false;
+        };
+        rec.write_journal();
+        let mut files = vec![rec.video_path.clone()];
+        files.extend(rec.extra_monitors.iter().map(|em| em.video_path.clone()));
+        if let Some(camera) = &rec.camera {
+            files.extend(camera.journal().parts.into_iter().map(|part| part.path));
+        }
+        for path in files {
+            if let Ok(file) = File::open(&path) {
+                let _ = file.sync_all();
+            }
+        }
+        true
+    }
+
+    /// The microphone the active take records, by node name; `None` when it records the
+    /// default input, no microphone, or nothing is recording.
+    pub fn recording_mic(&self) -> Option<String> {
+        lock_unpoison(&self.active)
+            .as_ref()
+            .and_then(|rec| rec.mic_device.clone())
     }
 
     pub fn take_screenshot(&self, opts: ScreenshotOptions) -> Result<ScreenshotProject, String> {
@@ -1584,11 +2287,19 @@ impl RecorderController {
         }
         let reset = ResetFlag(&self.starting);
 
+        opts.fps = normalize_fps(opts.fps);
         let inv = list_audio_inventory();
         validate_and_select_audio(&mut opts, &inv)?;
 
         let mdir = media_dir();
-        let id = new_id("vid");
+        if let Some(free) = free_bytes(&mdir).filter(|&f| f < DISK_TO_START) {
+            return Err(format!(
+                "Not enough disk space to record: {:.1} GB free, 2 GB needed",
+                free as f64 / f64::from(1u32 << 30)
+            ));
+        }
+        let claim = TakeClaim::new(&mdir)?;
+        let id = claim.id.clone();
         let video_path = mdir.join(format!("{id}.mp4"));
         let telemetry_path = mdir.join(format!("{id}.kcap.json"));
         let log_path = mdir.join(format!("{id}.gsr.log"));
@@ -1692,10 +2403,49 @@ impl RecorderController {
             Some(&ipc_socket),
         );
 
-        let stderr_file =
-            File::create(&log_path).map_err(|e| format!("cannot open recorder log: {e}"))?;
+        let created_at = now_iso();
+        let early_journal = |pid: u32| {
+            let journal = ActiveRecordingSidecar {
+                project_id: id.clone(),
+                video_path: video_path.clone(),
+                telemetry_path: telemetry_path.clone(),
+                ipc_socket: ipc_socket.clone(),
+                pid,
+                fps: opts.fps,
+                width: capture_dims.0,
+                height: capture_dims.1,
+                cursor_baked_in,
+                audio_tracks: audio_tracks.clone(),
+                created_at: created_at.clone(),
+                started_realtime_us: now_realtime_us(),
+                identity: ProcessIdentity::of(pid),
+                bridge: ProcessIdentity::of(std::process::id()),
+                ..ActiveRecordingSidecar::default()
+            };
+            serde_json::to_string_pretty(&journal)
+                .map_err(|e| e.to_string())
+                .and_then(|json| {
+                    write_file_durable(&sidecar_path, json.as_bytes()).map_err(|e| e.to_string())
+                })
+        };
+        early_journal(0).map_err(|e| format!("cannot journal the take: {e}"))?;
+        claim.keep();
+        let stderr_file = match File::create(&log_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&sidecar_path);
+                return Err(format!("cannot open recorder log: {e}"));
+            }
+        };
         let unit_name = format!("reaper-rec-{id}");
-        let mut child = spawn_gsr_process(&unit_name, &args, stderr_file)?;
+        let mut child = match spawn_gsr_process(&unit_name, &args, stderr_file) {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = fs::remove_file(&sidecar_path);
+                return Err(e);
+            }
+        };
+        let _ = early_journal(child.id());
 
         let ready_deadline = Instant::now() + Duration::from_millis(2500);
         while !ipc_socket.exists() && Instant::now() < ready_deadline {
@@ -1708,6 +2458,7 @@ impl RecorderController {
                     .unwrap_or("exited immediately")
                     .to_string();
                 let _ = fs::remove_file(&log_path);
+                let _ = fs::remove_file(&sidecar_path);
                 return Err(format!("gpu-screen-recorder failed ({exit_st}): {log_msg}"));
             }
             thread::sleep(Duration::from_millis(20));
@@ -1721,6 +2472,7 @@ impl RecorderController {
                 .unwrap_or("exited immediately")
                 .to_string();
             let _ = fs::remove_file(&log_path);
+            let _ = fs::remove_file(&sidecar_path);
             return Err(format!("gpu-screen-recorder failed ({exit_st}): {log_msg}"));
         }
 
@@ -1744,21 +2496,12 @@ impl RecorderController {
         {
             let mut silent_opts = opts.clone();
             silent_opts.audio = "none".into();
+            let mut used_stems = HashSet::new();
             for mon in &mons {
                 if primary_monitor_name.as_deref() == Some(mon.name.as_str()) {
                     continue;
                 }
-                let safe_mon: String = mon
-                    .name
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
+                let safe_mon = monitor_file_stem(&mon.name, &mut used_stems);
                 let extra_video = mdir.join(format!("{id}.mon-{safe_mon}.mp4"));
                 let extra_log = mdir.join(format!("{id}.mon-{safe_mon}.gsr.log"));
                 let extra_sock = reaper_runtime_dir().join(format!("gsr-{id}-mon-{safe_mon}.sock"));
@@ -1782,27 +2525,11 @@ impl RecorderController {
                             ipc_socket: extra_sock,
                             log_path: extra_log,
                             child: extra_child,
+                            lost_at_ms: None,
                         });
                     }
                 }
             }
-        }
-
-        let sidecar_meta = ActiveRecordingSidecar {
-            project_id: id.clone(),
-            video_path: video_path.clone(),
-            telemetry_path: telemetry_path.clone(),
-            ipc_socket: ipc_socket.clone(),
-            pid: child.id(),
-            fps: opts.fps,
-            width: capture_dims.0,
-            height: capture_dims.1,
-            cursor_baked_in,
-            audio_tracks: audio_tracks.clone(),
-            created_at: now_iso(),
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&sidecar_meta) {
-            let _ = write_file_durable(&sidecar_path, json.as_bytes());
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1903,6 +2630,7 @@ impl RecorderController {
                                 if let Ok(mut list) = samples_c.lock() {
                                     list.push(TimedCursorSample {
                                         realtime_us: now_realtime_us(),
+                                        mono_us: now_mono_us(),
                                         paused_offset_ms: paused_tot_c.load(Ordering::Relaxed),
                                         x: nx,
                                         y: ny,
@@ -2008,6 +2736,7 @@ impl RecorderController {
         }
         *guard = Some(ActiveRecording {
             project_id: id,
+            created_at,
             video_path,
             telemetry_path,
             log_path,
@@ -2047,7 +2776,15 @@ impl RecorderController {
             monitor_switches,
             ipc_seq: AtomicU64::new(0),
             pause_acknowledgements: Vec::new(),
+            live: AtomicBool::new(false),
+            mic_device: matches!(opts.audio.as_str(), "mic" | "both")
+                .then(|| opts.mic_audio_device.clone())
+                .flatten()
+                .filter(|d| !d.is_empty() && d != "default_input"),
         });
+        if let Some(rec) = guard.as_ref() {
+            rec.write_journal();
+        }
         drop(guard);
         drop(reset);
         Ok(self.status())
@@ -2086,6 +2823,7 @@ impl RecorderController {
         if let Ok(mut list) = rec.samples.lock() {
             list.push(TimedCursorSample {
                 realtime_us: now_realtime_us(),
+                mono_us: now_mono_us(),
                 paused_offset_ms: rec.paused_total_ms.load(Ordering::Relaxed),
                 x: nx,
                 y: ny,
@@ -2116,6 +2854,7 @@ impl RecorderController {
     ) -> Result<VideoProject, String> {
         let elapsed_ms = rec.current_elapsed_ms();
         rec.stop_children(interrupted);
+        commit_point("recorders-stopped");
         let first_frame_ts = parse_first_frame_ts(&first_frame_path(&rec.video_path));
         let mut saved_extra_tracks = Vec::new();
         for em in std::mem::take(&mut rec.extra_monitors) {
@@ -2123,7 +2862,13 @@ impl RecorderController {
             let first_frame_offset_ms =
                 first_frame_offset_ms(first_frame_ts, parse_first_frame_ts(&ts_path));
             let _ = fs::remove_file(ts_path);
-            if fs::metadata(&em.video_path).is_ok_and(|m| m.len() > 1024) {
+            let has_data = fs::metadata(&em.video_path).is_ok_and(|m| m.len() > 0);
+            let readable = has_data
+                && (probe_video_metadata(&em.video_path).is_some()
+                    || crate::camera_rec::salvage(&em.video_path).is_some());
+            if has_data && !readable {
+                quarantine_file(&em.video_path);
+            } else if readable {
                 saved_extra_tracks.push(MonitorTrack {
                     name: em.name,
                     x: em.rect.x,
@@ -2135,6 +2880,7 @@ impl RecorderController {
                     video_path: em.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms,
+                    lost_at_ms: em.lost_at_ms,
                 });
             } else {
                 let _ = fs::remove_file(&em.video_path);
@@ -2152,6 +2898,13 @@ impl RecorderController {
             if let Some(camera) = rec.camera.take() {
                 camera.discard();
             }
+            if first_frame_ts.is_none() && !rec.live.load(Ordering::Relaxed) {
+                for track in &saved_extra_tracks {
+                    let _ = fs::remove_file(&track.video_path);
+                }
+                let _ = fs::remove_file(&rec.video_path);
+                return Err("the recording was stopped before its first frame".into());
+            }
             let reason = log_tail
                 .lines()
                 .rev()
@@ -2165,6 +2918,10 @@ impl RecorderController {
             .map(|(_, real)| real)
             .unwrap_or(rec.started_realtime_us);
         let first_frame_mono_us = first_frame_ts.map(|(mono, _)| mono);
+        let anchor = TakeAnchor {
+            realtime_us: anchor_realtime_us,
+            mono_us: first_frame_mono_us,
+        };
 
         let (probed_w, probed_h, probed_ms) =
             metadata.unwrap_or((rec.width, rec.height, elapsed_ms.max(500)));
@@ -2174,7 +2931,7 @@ impl RecorderController {
         let mut samples: Vec<CursorSample> = raw_samples
             .into_iter()
             .map(|s| {
-                let rel_ms = s.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                let rel_ms = anchor.since_ms(s.realtime_us, s.mono_us);
                 CursorSample {
                     t_ms: rel_ms.saturating_sub(s.paused_offset_ms).min(duration_ms),
                     x: s.x,
@@ -2203,7 +2960,7 @@ impl RecorderController {
         let mut keystrokes: Vec<KeystrokeEvent> = raw_keys
             .into_iter()
             .map(|k| {
-                let rel_ms = k.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                let rel_ms = anchor.since_ms(k.realtime_us, k.mono_us);
                 KeystrokeEvent {
                     t_ms: rel_ms.saturating_sub(k.paused_offset_ms).min(duration_ms),
                     label: k.label,
@@ -2226,23 +2983,23 @@ impl RecorderController {
                 (i128::from(rec.started_realtime_us) - i128::from(anchor_realtime_us)) / 1000,
             ),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
-            let _ = write_file_durable(&rec.telemetry_path, json.as_bytes());
-        }
+        let telemetry_written = serde_json::to_string_pretty(&sidecar)
+            .is_ok_and(|json| write_file_durable(&rec.telemetry_path, json.as_bytes()).is_ok());
+        commit_point("telemetry-written");
         let zooms = if rec.auto_zoom {
             generate_auto_zooms(&samples, duration_ms, 1.65)
         } else {
             Vec::new()
         };
 
-        let (saved_webcam, camera_sync) = match rec
+        let camera_take = rec
             .camera
             .take()
-            .and_then(|camera| camera.finish(anchor_realtime_us))
-        {
-            Some((path, sync)) => (Some(path.to_string_lossy().into_owned()), Some(sync)),
-            None => (None, None),
-        };
+            .and_then(|camera| camera.finish(anchor_realtime_us));
+        commit_point("camera-joined");
+        let saved_webcam = camera_take
+            .as_ref()
+            .map(|t| t.path.to_string_lossy().into_owned());
         let webcam = WebcamConfig {
             enabled: rec.webcam_enabled || saved_webcam.is_some(),
             ..WebcamConfig::default()
@@ -2262,6 +3019,7 @@ impl RecorderController {
                     video_path: rec.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms: None,
+                    lost_at_ms: None,
                 });
             }
             monitor_tracks.extend(saved_extra_tracks);
@@ -2270,7 +3028,7 @@ impl RecorderController {
         let mut monitor_switches: Vec<MonitorSwitch> = raw_switches
             .into_iter()
             .map(|sw| {
-                let rel_ms = sw.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                let rel_ms = anchor.since_ms(sw.realtime_us, sw.mono_us);
                 MonitorSwitch {
                     t_ms: rel_ms.saturating_sub(sw.paused_offset_ms).min(duration_ms),
                     from_monitor: sw.from_monitor,
@@ -2295,8 +3053,19 @@ impl RecorderController {
             poster_path: None,
             webcam_path: saved_webcam,
             webcam_offset_ms: None,
-            camera_sync,
-            telemetry_path: Some(rec.telemetry_path.to_string_lossy().into_owned()),
+            preview_video: None,
+            camera_parts: camera_take
+                .as_ref()
+                .map(|t| {
+                    t.pending_parts
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            camera_sync: camera_take.as_ref().map(|t| t.sync.clone()),
+            telemetry_path: telemetry_written
+                .then(|| rec.telemetry_path.to_string_lossy().into_owned()),
             cursor_baked_in: rec.cursor_baked_in,
             audio_tracks: rec.audio_tracks.clone(),
             first_frame_mono_us,
@@ -2336,7 +3105,13 @@ impl RecorderController {
         };
         save_project(&projects_dir(), &ReaperProject::Video(proj.clone()))
             .map_err(|e| e.to_string())?;
+        commit_point("project-saved");
+        for leftover in camera_take.iter().flat_map(|t| &t.leftovers) {
+            let _ = fs::remove_file(leftover);
+        }
+        commit_point("camera-leftovers-removed");
         let _ = fs::remove_file(&rec.sidecar_path);
+        commit_point("journal-retired");
         let _ = fs::remove_file(first_frame_path(&rec.video_path));
         if !interrupted {
             let safe_title: String = proj
@@ -2350,6 +3125,7 @@ impl RecorderController {
             );
             let _ = write_file_durable(&recording_saved_marker_path(), saved_line.as_bytes());
         }
+        commit_point("saved-marker");
 
         // Kick off non-blocking background proxy + peaks + poster generation
         spawn_post_capture_jobs(
@@ -2450,11 +3226,13 @@ impl RecorderController {
             rec.paused_flag.store(false, Ordering::Relaxed);
             if let Some(camera) = &mut rec.camera {
                 camera.resume(total, delta);
+                rec.write_journal();
             }
         } else {
             let screen_ms = rec.current_elapsed_ms();
             if let Some(camera) = &mut rec.camera {
                 camera.pause(screen_ms);
+                rec.write_journal();
             }
             rec.paused_at = Some(Instant::now());
             rec.paused_flag.store(true, Ordering::Relaxed);
@@ -2509,7 +3287,7 @@ impl RecorderController {
             "-w".into(),
             target_mon,
             "-f".into(),
-            opts.fps.clamp(30, 240).to_string(),
+            normalize_fps(opts.fps).to_string(),
             "-r".into(),
             secs.to_string(),
             "-replay-storage".into(),
@@ -2671,7 +3449,7 @@ pub fn build_gsr_args_with_ipc(
     rect: Rect,
     ipc_socket: Option<&Path>,
 ) -> (Vec<String>, Vec<String>) {
-    let clamped_fps = opts.fps.clamp(24, 240);
+    let clamped_fps = normalize_fps(opts.fps);
     // gpu-screen-recorder `-keyint` takes seconds, not frames; 1s keeps seeking and cuts instant.
     let keyint = "1".to_string();
     let (codec, pixfmt, quality) = match opts.preset.as_str() {
@@ -2737,7 +3515,7 @@ pub fn build_gsr_args_with_ipc(
     (args, track_names)
 }
 
-fn probe_video_metadata(path: &Path) -> Option<(u32, u32, u64)> {
+pub(crate) fn probe_video_metadata(path: &Path) -> Option<(u32, u32, u64)> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -2812,33 +3590,152 @@ fn patch_project_derivatives(
     }
 }
 
+/// The proxies, camera join and packed camera preview on one thread, poster and peaks on
+/// another, so a long peaks pass never delays what the studio plays.
 fn spawn_post_capture_jobs(
     project_id: String,
     video_path: PathBuf,
     on_change: Option<CatalogCallback>,
 ) {
+    let proxy_job = BackgroundJob::start();
+    let (proxy_id, proxy_source, proxy_change) =
+        (project_id.clone(), video_path.clone(), on_change.clone());
+    thread::spawn(move || {
+        let _job = proxy_job;
+        let proxy = generate_preview_proxy(&proxy_source, &proxy_id);
+        patch_project_derivatives(&proxy_id, proxy.as_ref(), None, None, &proxy_change);
+        generate_monitor_proxies(&proxy_id, &proxy_change);
+        join_pending_camera(&proxy_id, &proxy_change);
+        build_and_store_preview(&proxy_id, &proxy_change);
+    });
     let job = BackgroundJob::start();
     thread::spawn(move || {
         let _job = job;
-        // Publish fast poster first so Library cards render immediately
         let poster = generate_poster_frame(&video_path, &project_id);
         patch_project_derivatives(&project_id, None, None, poster.as_ref(), &on_change);
-
         let peaks = generate_audio_peaks(&video_path, &project_id, 600);
-        let proxy = generate_preview_proxy(&video_path, &project_id);
-        patch_project_derivatives(
-            &project_id,
-            proxy.as_ref(),
-            peaks.as_ref(),
-            None,
-            &on_change,
-        );
+        patch_project_derivatives(&project_id, None, peaks.as_ref(), None, &on_change);
     });
+}
+
+static PREVIEWS_BUILDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Builds the packed camera preview for a take that has a camera and none yet, in the
+/// background. Returns false when there is nothing to build or a build is already running.
+fn spawn_preview_video_job(project_id: &str, on_change: Option<CatalogCallback>) -> bool {
+    let Ok(ReaperProject::Video(vp)) = crate::project::load_project(&projects_dir(), project_id)
+    else {
+        return false;
+    };
+    if vp.webcam_path.is_none()
+        || vp
+            .preview_video
+            .as_ref()
+            .is_some_and(|p| Path::new(&p.path).is_file())
+    {
+        return false;
+    }
+    if lock_unpoison(&PREVIEWS_BUILDING)
+        .iter()
+        .any(|id| id == project_id)
+    {
+        return false;
+    }
+    let job = BackgroundJob::start();
+    let project_id = project_id.to_string();
+    thread::spawn(move || {
+        let _job = job;
+        build_and_store_preview(&project_id, &on_change);
+    });
+    true
+}
+
+fn build_and_store_preview(project_id: &str, on_change: &Option<CatalogCallback>) {
+    {
+        let mut building = lock_unpoison(&PREVIEWS_BUILDING);
+        if building.iter().any(|id| id == project_id) {
+            return;
+        }
+        building.push(project_id.to_string());
+    }
+    let built = match crate::project::load_project(&projects_dir(), project_id) {
+        Ok(ReaperProject::Video(vp)) => crate::preview::build_preview_video(&vp),
+        _ => Ok(None),
+    };
+    lock_unpoison(&PREVIEWS_BUILDING).retain(|id| id != project_id);
+    match built {
+        Ok(Some(preview)) => {
+            patch_video_project(project_id, on_change, |vp| {
+                vp.preview_video = Some(preview.clone());
+            });
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("reaper: {e}"),
+    }
+}
+
+/// Joins camera parts a failed join left separate, then drops them from the project.
+fn join_pending_camera(project_id: &str, on_change: &Option<CatalogCallback>) {
+    let Ok(ReaperProject::Video(vp)) = crate::project::load_project(&projects_dir(), project_id)
+    else {
+        return;
+    };
+    let Some(first) = vp
+        .webcam_path
+        .as_deref()
+        .filter(|_| !vp.camera_parts.is_empty())
+    else {
+        return;
+    };
+    let parts: Vec<PathBuf> = vp.camera_parts.iter().map(PathBuf::from).collect();
+    if let Err(e) = crate::camera_rec::join_pending(Path::new(first), &parts) {
+        eprintln!("reaper: camera parts still unjoined: {e}");
+        return;
+    }
+    let joined = vp.camera_parts.clone();
+    if patch_video_project(project_id, on_change, |vp| {
+        vp.camera_parts.retain(|p| !joined.contains(p));
+    }) {
+        for part in &parts {
+            let _ = fs::remove_file(part);
+        }
+    }
+}
+
+/// Applies `edit` to the stored project, retrying when a client save lands in between;
+/// true once it is saved.
+fn patch_video_project(
+    project_id: &str,
+    on_change: &Option<CatalogCallback>,
+    edit: impl Fn(&mut crate::project::VideoProject),
+) -> bool {
+    let pdir = projects_dir();
+    for _ in 0..4 {
+        let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, project_id)
+        else {
+            return false;
+        };
+        let expected = Some(vp.revision);
+        edit(&mut vp);
+        match save_project_cas(&pdir, &ReaperProject::Video(vp), expected) {
+            Ok(_) => {
+                if let Some(cb) = on_change {
+                    cb();
+                }
+                return true;
+            }
+            Err(crate::project::SaveError::Conflict { .. }) => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn generate_poster_frame(video_path: &Path, project_id: &str) -> Option<PathBuf> {
     let poster_path = media_dir().join(format!("{project_id}.poster.jpg"));
-    let ok = Command::new("ffmpeg")
+    let ok = pdeathsig_command("ffmpeg")
         .args(["-y", "-loglevel", "error", "-ss", "0.25", "-i"])
         .arg(video_path)
         .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
@@ -2862,92 +3759,24 @@ pub fn generate_audio_peaks(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    // Stream 64KB chunks into 64-sample block peaks (~125 blocks/sec) so long recordings never bloat RAM.
-    const BLOCK_SAMPLES: usize = 64;
-    let mut block_peaks: Vec<f32> = Vec::new();
-    let mut cur_block_peak = 0.0f32;
-    let mut cur_block_count = 0usize;
-    let mut total_samples = 0usize;
-    let mut carry: Option<u8> = None;
-    let mut buf = [0u8; 65536];
-    if let Some(mut stdout) = child.stdout.take() {
-        while let Ok(read_n) = stdout.read(&mut buf) {
-            if read_n == 0 {
-                break;
-            }
-            let mut idx = 0usize;
-            if let Some(prev) = carry.take() {
-                let sample = i16::from_le_bytes([prev, buf[0]]);
-                let v = (sample as f32 / 32768.0).abs();
-                if v > cur_block_peak {
-                    cur_block_peak = v;
-                }
-                cur_block_count += 1;
-                total_samples += 1;
-                if cur_block_count >= BLOCK_SAMPLES {
-                    block_peaks.push(cur_block_peak);
-                    cur_block_peak = 0.0;
-                    cur_block_count = 0;
-                }
-                idx = 1;
-            }
-            while idx + 1 < read_n {
-                let sample = i16::from_le_bytes([buf[idx], buf[idx + 1]]);
-                let v = (sample as f32 / 32768.0).abs();
-                if v > cur_block_peak {
-                    cur_block_peak = v;
-                }
-                cur_block_count += 1;
-                total_samples += 1;
-                if cur_block_count >= BLOCK_SAMPLES {
-                    block_peaks.push(cur_block_peak);
-                    cur_block_peak = 0.0;
-                    cur_block_count = 0;
-                }
-                idx += 2;
-            }
-            if idx < read_n {
-                carry = Some(buf[idx]);
-            }
-        }
-    }
-    if cur_block_count > 0 {
-        block_peaks.push(cur_block_peak);
+    let mut runs = PeakRuns::default();
+    let read = child
+        .stdout
+        .take()
+        .map(|mut stdout| runs.read_s16(&mut stdout));
+    if !matches!(read, Some(Ok(()))) {
+        let _ = child.kill();
     }
     let _ = child.wait();
-    if total_samples < 64 || block_peaks.is_empty() {
-        return None;
-    }
-    let n = buckets.clamp(64, 1200);
-    let mut peaks = Vec::with_capacity(n);
-    let mut max_val = 0.0f32;
-    let bcount = block_peaks.len();
-    for i in 0..n {
-        let start = (i * bcount) / n;
-        let end = (((i + 1) * bcount) / n).max(start + 1).min(bcount);
-        let mut peak = 0.0f32;
-        for &v in &block_peaks[start..end] {
-            if v > peak {
-                peak = v;
-            }
-        }
-        peaks.push(peak);
-        if peak > max_val {
-            max_val = peak;
-        }
-    }
-    if max_val > 0.0 {
-        for p in &mut peaks {
-            *p = ((*p / max_val).sqrt() * 1000.0).round() / 1000.0;
-        }
-    }
+    let peaks = runs.buckets(buckets)?;
     let peaks_path = media_dir().join(format!("{project_id}.peaks.json"));
     let json = serde_json::to_string(&peaks).ok()?;
     write_file_durable(&peaks_path, json.as_bytes()).ok()?;
     Some(peaks_path)
 }
 
-fn low_priority_ffmpeg() -> Command {
+/// `ffmpeg` at low priority, so a proxy encode leaves the Studio responsive.
+pub(crate) fn low_priority_ffmpeg() -> Command {
     if Path::new("/usr/bin/nice").is_file() {
         let mut cmd = pdeathsig_command("/usr/bin/nice");
         cmd.args(["-n", "10", "ffmpeg"]);
@@ -2957,109 +3786,239 @@ fn low_priority_ffmpeg() -> Command {
     }
 }
 
+/// Loudest sample over runs of `width` samples, read as the audio streams in. Past
+/// `PeakRuns::LIMIT` runs, neighbours merge and `width` doubles, so a 45 minute take
+/// keeps the same few hundred kilobytes as a one minute one. Short takes keep every
+/// sample.
+struct PeakRuns {
+    width: usize,
+    runs: Vec<f32>,
+    current: f32,
+    filled: usize,
+    samples: usize,
+}
+
+impl Default for PeakRuns {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            runs: Vec::new(),
+            current: 0.0,
+            filled: 0,
+            samples: 0,
+        }
+    }
+}
+
+impl PeakRuns {
+    const LIMIT: usize = 1 << 16;
+
+    fn push(&mut self, v: f32) {
+        self.current = self.current.max(v);
+        self.filled += 1;
+        self.samples += 1;
+        if self.filled < self.width {
+            return;
+        }
+        self.runs.push(self.current);
+        self.current = 0.0;
+        self.filled = 0;
+        if self.runs.len() == Self::LIMIT {
+            let merged: Vec<f32> = self
+                .runs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| a.max(*b))
+                .collect();
+            self.runs = merged;
+            self.width *= 2;
+        }
+    }
+
+    fn read_s16(&mut self, from: &mut impl Read) -> std::io::Result<()> {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut carry: Option<u8> = None;
+        loop {
+            let n = match from.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let mut bytes = &buf[..n];
+            if let Some(lo) = carry.take() {
+                self.push((f32::from(i16::from_le_bytes([lo, bytes[0]])) / 32768.0).abs());
+                bytes = &bytes[1..];
+            }
+            let (pairs, rest) = bytes.as_chunks::<2>();
+            for pair in pairs {
+                self.push((f32::from(i16::from_le_bytes(*pair)) / 32768.0).abs());
+            }
+            carry = rest.first().copied();
+        }
+    }
+
+    /// `buckets` (64 to 1200) loudness bars, square-root scaled against the loudest.
+    fn buckets(&self, buckets: usize) -> Option<Vec<f32>> {
+        let sample_count = self.samples;
+        if sample_count < 64 {
+            return None;
+        }
+        let mut runs = self.runs.clone();
+        if self.filled > 0 {
+            runs.push(self.current);
+        }
+        let n = buckets.clamp(64, 1200);
+        let step = (sample_count / n).max(1);
+        let w = self.width;
+        let mut peaks = Vec::with_capacity(n);
+        let mut max_val = 0.0f32;
+        for i in 0..n {
+            let start = (i * step).min(sample_count);
+            let end = ((i + 1) * step).min(sample_count);
+            let first = start / w;
+            let last = end.div_ceil(w).min(runs.len());
+            let peak = runs
+                .get(first..last)
+                .unwrap_or_default()
+                .iter()
+                .fold(0.0f32, |m, v| m.max(*v));
+            peaks.push(peak);
+            max_val = max_val.max(peak);
+        }
+        if max_val > 0.0 {
+            for p in &mut peaks {
+                *p = ((*p / max_val).sqrt() * 1000.0).round() / 1000.0;
+            }
+        }
+        Some(peaks)
+    }
+}
+
 fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf> {
-    let proxy_path = media_dir().join(format!("{project_id}.proxy.mp4"));
-    let nvenc_ok = low_priority_ffmpeg()
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(video_path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            "scale=-2:min(ih\\,1080),format=yuv420p",
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p1",
-            "-cq",
-            "23",
-            "-g",
-            "30",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-        ])
-        .arg(&proxy_path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if nvenc_ok && proxy_path.exists() {
-        return Some(proxy_path);
+    let out = media_dir().join(format!("{project_id}.proxy.mp4"));
+    encode_scrub_proxy(video_path, &out, true).then_some(out)
+}
+
+/// Encodes `src` as a scrubbing proxy at `out`: H.264 4:2:0, no B-frames, a keyframe
+/// every half second, at most 720 lines, moov first. NVENC, then VA-API, then x264.
+fn encode_scrub_proxy(src: &Path, out: &Path, with_audio: bool) -> bool {
+    let tmp = out.with_extension(format!("{}.part.mp4", uuid::Uuid::new_v4().simple()));
+    let gop = (probe_frame_rate(src).unwrap_or(30.0) / 2.0)
+        .round()
+        .max(1.0)
+        .to_string();
+    let common = |cmd: &mut Command, vf: &str| {
+        cmd.arg("-i").arg(src).args(["-map", "0:v:0"]);
+        if with_audio {
+            cmd.args(["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"]);
+        } else {
+            cmd.arg("-an");
+        }
+        cmd.args(["-vf", vf, "-bf", "0", "-g", &gop, "-keyint_min", &gop])
+            .args(["-movflags", "+faststart"]);
+    };
+    let mut attempts: Vec<Command> = Vec::new();
+    {
+        let mut cmd = low_priority_ffmpeg();
+        cmd.args(["-y", "-loglevel", "error"]);
+        common(&mut cmd, "scale=-2:min(ih\\,720),format=yuv420p");
+        cmd.args(["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "23"]);
+        attempts.push(cmd);
     }
     if let Some((dev, driver)) = find_vaapi_render_node() {
         let mut cmd = low_priority_ffmpeg();
         if let Some(drv) = driver {
             cmd.env("LIBVA_DRIVER_NAME", drv);
         }
-        let vaapi_ok = cmd
-            .args(["-y", "-loglevel", "error", "-vaapi_device"])
-            .arg(&dev)
-            .args(["-i"])
-            .arg(video_path)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-vf",
-                "scale=-2:min(ih\\,1080),format=nv12,hwupload",
-                "-c:v",
-                "h264_vaapi",
-                "-qp",
-                "23",
-                "-g",
-                "30",
-                "-movflags",
-                "+faststart",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-            ])
-            .arg(&proxy_path)
+        cmd.args(["-y", "-loglevel", "error", "-vaapi_device"])
+            .arg(&dev);
+        common(&mut cmd, "scale=-2:min(ih\\,720),format=nv12,hwupload");
+        cmd.args(["-c:v", "h264_vaapi", "-qp", "23"]);
+        attempts.push(cmd);
+    }
+    {
+        let mut cmd = low_priority_ffmpeg();
+        cmd.args(["-y", "-loglevel", "error"]);
+        common(&mut cmd, "scale=-2:min(ih\\,720),format=yuv420p");
+        cmd.args([
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        ]);
+        attempts.push(cmd);
+    }
+    for mut cmd in attempts {
+        let ok = cmd
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        if vaapi_ok && proxy_path.exists() {
-            return Some(proxy_path);
+        if ok && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) && fs::rename(&tmp, out).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    false
+}
+
+fn probe_frame_rate(path: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate",
+        ])
+        .args(["-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (n, d) = text.trim().split_once('/')?;
+    let fps = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+/// A proxy for every monitor track that has none, so switching monitors in the studio
+/// never decodes a full-resolution 4:4:4 recording.
+fn generate_monitor_proxies(project_id: &str, on_change: &Option<CatalogCallback>) {
+    let Ok(ReaperProject::Video(vp)) = crate::project::load_project(&projects_dir(), project_id)
+    else {
+        return;
+    };
+    let mut made: Vec<(String, String)> = Vec::new();
+    for (i, track) in vp.monitor_tracks.iter().enumerate() {
+        if track.proxy_path.is_some() {
+            continue;
+        }
+        let proxy = if track.video_path == vp.video_path {
+            vp.proxy_path.clone()
+        } else {
+            let out = media_dir().join(format!("{project_id}.mon-{i}.proxy.mp4"));
+            encode_scrub_proxy(Path::new(&track.video_path), &out, false)
+                .then(|| out.to_string_lossy().into_owned())
+        };
+        if let Some(proxy) = proxy {
+            made.push((track.name.clone(), proxy));
         }
     }
-    let sw_ok = low_priority_ffmpeg()
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(video_path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            "scale=-2:min(ih\\,1080),format=yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            "-g",
-            "30",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-        ])
-        .arg(&proxy_path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if sw_ok && proxy_path.exists() {
-        Some(proxy_path)
-    } else {
-        None
+    if made.is_empty() {
+        return;
     }
+    patch_video_project(project_id, on_change, |vp| {
+        for track in &mut vp.monitor_tracks {
+            if track.proxy_path.is_none() {
+                if let Some((_, p)) = made.iter().find(|(n, _)| *n == track.name) {
+                    track.proxy_path = Some(p.clone());
+                }
+            }
+        }
+    });
 }
 
 pub fn parse_slurp_rect(raw: &str) -> Option<Rect> {
@@ -3198,6 +4157,80 @@ mod tests {
     }
 
     #[test]
+    fn a_take_claims_its_name_alone_and_gives_it_back_if_it_never_starts() -> std::io::Result<()> {
+        let base =
+            std::env::temp_dir().join(format!("reaper-claim-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&base)?;
+        let first = TakeClaim::new(&base).map_err(std::io::Error::other)?;
+        let second = TakeClaim::new(&base).map_err(std::io::Error::other)?;
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.id.len(), "vid-".len() + 16);
+        let journal = first.journal.clone();
+        let started = second.journal.clone();
+        assert!(fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&journal)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists));
+        drop(first);
+        assert!(!journal.exists(), "a start that gave up leaves no journal");
+        fs::write(&started, b"{}")?;
+        second.keep();
+        assert!(started.exists(), "a started take keeps its journal");
+        let third = TakeClaim::new(&base).map_err(std::io::Error::other)?;
+        let written = third.journal.clone();
+        fs::write(&written, b"{}")?;
+        drop(third);
+        assert!(
+            written.exists(),
+            "a written journal is never removed by the claim"
+        );
+        fs::remove_dir_all(&base)
+    }
+
+    #[test]
+    fn monitors_whose_names_clean_to_the_same_file_get_their_own() {
+        let mut used = HashSet::new();
+        let stems: Vec<String> = ["DP 1", "DP_1", "DP?1", "HDMI-A-1", "DP_1-2"]
+            .iter()
+            .map(|name| monitor_file_stem(name, &mut used))
+            .collect();
+        assert_eq!(stems, ["DP_1", "DP_1-2", "DP_1-3", "HDMI-A-1", "DP_1-2-2"]);
+    }
+
+    #[test]
+    fn a_take_records_and_saves_one_frame_rate() -> Result<(), String> {
+        assert_eq!(normalize_fps(0), 60);
+        assert_eq!(normalize_fps(10), 24);
+        assert_eq!(normalize_fps(144), 144);
+        assert_eq!(normalize_fps(1000), 240);
+        for (asked, recorded) in [(0, "60"), (10, "24"), (30, "30"), (500, "240")] {
+            let opts: RecordStartOptions =
+                serde_json::from_value(serde_json::json!({ "source": "screen", "fps": asked }))
+                    .map_err(|err| err.to_string())?;
+            let args = build_gsr_args(
+                "screen",
+                &opts,
+                Path::new("output.mp4"),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            );
+            let rate = args
+                .iter()
+                .position(|arg| arg == "-f")
+                .and_then(|i| args.get(i + 1))
+                .ok_or("no -f")?;
+            assert_eq!(rate, recorded, "asked for {asked}");
+            assert_eq!(normalize_fps(asked).to_string(), *rate);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn detects_one_pixel_cursor_motion_at_1080p() {
         let previous = Some((0.5, 0.5));
         assert!(cursor_moved(previous, 0.5 + 1.0 / 1920.0, 0.5));
@@ -3205,6 +4238,609 @@ mod tests {
         assert!(!cursor_moved(previous, 0.5, 0.5));
         assert!(!cursor_moved(previous, 0.5 + 0.0001, 0.5));
         assert!(cursor_moved(None, 0.5, 0.5));
+    }
+
+    #[test]
+    fn a_monitor_whose_recorder_dies_is_marked_lost_and_the_take_goes_on() -> std::io::Result<()> {
+        let base =
+            std::env::temp_dir().join(format!("reaper-lost-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&base)?;
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let dying = Command::new("sh")
+            .args(["-c", "echo 'output disconnected' >&2; exit 3"])
+            .stderr(File::create(base.join("mon.log"))?)
+            .spawn()?;
+        let ctrl = RecorderController::new();
+        *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            created_at: now_iso(),
+            project_id: "take".into(),
+            video_path: base.join("take.mp4"),
+            telemetry_path: base.join("take.kcap.json"),
+            log_path: base.join("take.log"),
+            marker: Arc::new(Mutex::new(RecordingMarker {
+                path: base.join("marker"),
+                id: "take".into(),
+                since: 0,
+                target: "the screen".into(),
+                pid: 0,
+                paused_total_ms: 0,
+                connector: String::new(),
+                mode: "display",
+                paused_since: Some(0),
+                stopping: false,
+                closed: false,
+            })),
+            sidecar_path: base.join("take.active.json"),
+            ipc_socket: base.join("take.sock"),
+            child: Command::new("sleep").arg("30").spawn()?,
+            extra_monitors: vec![ExtraMonitorRecorder {
+                name: "HDMI-A-1".into(),
+                rect,
+                width: 1920,
+                height: 1080,
+                video_path: base.join("take.mon-HDMI-A-1.mp4"),
+                ipc_socket: base.join("mon.sock"),
+                log_path: base.join("mon.log"),
+                child: dying,
+                lost_at_ms: None,
+            }],
+            primary_monitor_name: Some("DP-1".into()),
+            primary_monitor_rect: rect,
+            camera: None,
+            started_at: Instant::now(),
+            started_realtime_us: 0,
+            paused_at: None,
+            paused_total_ms: Arc::new(AtomicU64::new(0)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            source: CaptureSource::Screen,
+            fps: 60,
+            preset: "share".into(),
+            width: 1920,
+            height: 1080,
+            logical_bounds: rect,
+            auto_zoom: false,
+            webcam_enabled: false,
+            cursor_baked_in: false,
+            audio_tracks: Vec::new(),
+            stop_telemetry: Arc::new(AtomicBool::new(false)),
+            samples: Arc::default(),
+            keystrokes: Arc::default(),
+            monitor_switches: Arc::default(),
+            ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(false),
+            mic_device: None,
+            pause_acknowledgements: Vec::new(),
+            surface_tracker: SurfaceTracker::disabled(),
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(ctrl.status().recording, "the take goes on");
+        let journal: ActiveRecordingSidecar =
+            serde_json::from_slice(&fs::read(base.join("take.active.json"))?)?;
+        let lost = journal.extra_monitors[0].track.lost_at_ms;
+        assert!(
+            lost.is_some_and(|ms| ms < 5_000),
+            "journalled as lost: {lost:?}"
+        );
+        let again = ctrl.status();
+        assert!(again.recording);
+        let still: ActiveRecordingSidecar =
+            serde_json::from_slice(&fs::read(base.join("take.active.json"))?)?;
+        assert_eq!(
+            still.extra_monitors[0].track.lost_at_ms, lost,
+            "stamped once"
+        );
+        drop(lock_unpoison(&ctrl.active).take());
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn events_keep_their_place_when_the_wall_clock_steps() {
+        let anchor = TakeAnchor {
+            realtime_us: 1_764_770_000_000_000,
+            mono_us: Some(50_000_000),
+        };
+        let stepped_back = 1_764_770_000_000_000 - 30_000_000;
+        assert_eq!(anchor.since_ms(stepped_back, 52_500_000), 2_500);
+        assert_eq!(
+            anchor.since_ms(stepped_back + 90_000_000, 54_000_000),
+            4_000
+        );
+        let wall_only = TakeAnchor {
+            mono_us: None,
+            ..anchor
+        };
+        assert_eq!(wall_only.since_ms(1_764_770_001_200_000, 52_500_000), 1_200);
+        assert!(now_mono_us() > 0);
+        let before = now_mono_us();
+        assert!(now_mono_us() >= before);
+    }
+
+    const STOP_STEPS: &[&str] = &[
+        "before-stop",
+        "recorders-stopped",
+        "telemetry-written",
+        "camera-joined",
+        "project-saved",
+        "camera-leftovers-removed",
+        "journal-retired",
+        "saved-marker",
+        "returned",
+    ];
+
+    const RECOVERY_STEPS: &[Option<&str>] = &[
+        None,
+        Some("recovery-primary-salvaged"),
+        Some("recovery-camera-assembled"),
+        Some("recovery-monitors-salvaged"),
+        Some("recovery-project-created"),
+        Some("recovery-leftovers-removed"),
+    ];
+
+    const KILL_ID: &str = "vid-killtest";
+
+    /// Runs inside a child of the kill test (`REAPER_KILL_ROLE`): records a take with an
+    /// extra monitor and a camera into `REAPER_DATA_DIR` and stops it, or recovers that
+    /// folder, until `REAPER_KILL_AT` kills it.
+    #[test]
+    fn kill_harness_child() {
+        match std::env::var("REAPER_KILL_ROLE").as_deref() {
+            Ok("take") => kill_harness_take(),
+            Ok("recover") => {
+                recover_orphaned_recordings_in(
+                    &media_dir(),
+                    &projects_dir(),
+                    &recording_marker_path(),
+                    false,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn kill_harness_take() {
+        let mdir = media_dir();
+        let run = reaper_runtime_dir();
+        let stamp = |video: &Path| {
+            fs::write(
+                first_frame_path(video),
+                format!("{} {}\n", now_mono_us(), now_realtime_us()),
+            )
+            .unwrap();
+        };
+        let video = mdir.join(format!("{KILL_ID}.mp4"));
+        let monitor = mdir.join(format!("{KILL_ID}.mon-HDMI-A-1.mp4"));
+        let camera = crate::camera_rec::CameraRecorder::start(
+            crate::camera_rec::CameraInput::Clock,
+            mdir.join(format!("{KILL_ID}.cam.mp4")),
+        )
+        .expect("camera starts");
+        let started_realtime_us = now_realtime_us();
+        stamp(&video);
+        stamp(&monitor);
+        make_video(&video, 3.0, true);
+        make_video(&monitor, 3.0, true);
+        thread::sleep(Duration::from_millis(2500));
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 90,
+        };
+        let sample = |ms: u64, x: f64| TimedCursorSample {
+            realtime_us: started_realtime_us + ms * 1000,
+            mono_us: 0,
+            paused_offset_ms: 0,
+            x,
+            y: 0.5,
+            clicked: false,
+            button: None,
+            monitor: None,
+            shape: None,
+        };
+        let ctrl = RecorderController::new();
+        *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            created_at: now_iso(),
+            project_id: KILL_ID.into(),
+            video_path: video.clone(),
+            telemetry_path: mdir.join(format!("{KILL_ID}.kcap.json")),
+            log_path: mdir.join(format!("{KILL_ID}.gsr.log")),
+            marker: Arc::new(Mutex::new(RecordingMarker {
+                path: recording_marker_path(),
+                id: KILL_ID.into(),
+                since: 0,
+                target: "the screen".into(),
+                pid: 0,
+                paused_total_ms: 0,
+                connector: "DP-1".into(),
+                mode: "display",
+                paused_since: None,
+                stopping: false,
+                closed: false,
+            })),
+            sidecar_path: mdir.join(format!("{KILL_ID}.active.json")),
+            ipc_socket: run.join(format!("gsr-{KILL_ID}.sock")),
+            child: Command::new("sleep").arg("30").spawn().unwrap(),
+            extra_monitors: vec![ExtraMonitorRecorder {
+                name: "HDMI-A-1".into(),
+                rect,
+                width: 160,
+                height: 90,
+                video_path: monitor,
+                ipc_socket: run.join(format!("gsr-{KILL_ID}-mon.sock")),
+                log_path: mdir.join(format!("{KILL_ID}.mon-HDMI-A-1.gsr.log")),
+                child: Command::new("sleep").arg("30").spawn().unwrap(),
+                lost_at_ms: None,
+            }],
+            primary_monitor_name: Some("DP-1".into()),
+            primary_monitor_rect: rect,
+            camera: Some(camera),
+            started_at: Instant::now(),
+            started_realtime_us,
+            paused_at: None,
+            paused_total_ms: Arc::new(AtomicU64::new(0)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            source: CaptureSource::Screen,
+            fps: 30,
+            preset: "share".into(),
+            width: 160,
+            height: 90,
+            logical_bounds: rect,
+            auto_zoom: true,
+            webcam_enabled: true,
+            cursor_baked_in: false,
+            audio_tracks: Vec::new(),
+            stop_telemetry: Arc::new(AtomicBool::new(false)),
+            samples: Arc::new(Mutex::new(vec![sample(400, 0.2), sample(1600, 0.8)])),
+            keystrokes: Arc::default(),
+            monitor_switches: Arc::default(),
+            ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(true),
+            mic_device: None,
+            pause_acknowledgements: Vec::new(),
+            surface_tracker: SurfaceTracker::disabled(),
+        });
+        if let Some(rec) = lock_unpoison(&ctrl.active).as_ref() {
+            rec.write_journal();
+        }
+        commit_point("before-stop");
+        let saved = ctrl.stop_recording();
+        assert!(saved.is_ok(), "the take saves: {saved:?}");
+        commit_point("returned");
+    }
+
+    fn kill_harness_run(root: &Path, role: &str, step: Option<&str>) -> std::process::ExitStatus {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "capture::tests::kill_harness_child",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env("REAPER_KILL_ROLE", role)
+        .env("REAPER_DATA_DIR", root.join("data"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env_remove("REAPER_KILL_AT")
+        .stdout(Stdio::null())
+        .stderr(File::create(root.join(format!("{role}.log"))).unwrap());
+        if let Some(step) = step {
+            cmd.env("REAPER_KILL_AT", step);
+        }
+        cmd.status().unwrap()
+    }
+
+    /// Copies a killed take's data and runtime folders, pointing its journals at the copy.
+    fn kill_harness_copy(root: &Path, copy: &Path) {
+        fs::create_dir_all(copy).unwrap();
+        let (from, to) = (root.join("data"), copy.join("data"));
+        let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+        for dir in ["data", "run"] {
+            let copied = Command::new("cp")
+                .arg("-a")
+                .arg(root.join(dir))
+                .arg(copy.join(dir))
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(copied, "copy {dir}");
+        }
+        for (rel, bytes) in kill_harness_snapshot(&copy.join("data")) {
+            if rel.ends_with(".json") {
+                let text = String::from_utf8_lossy(&bytes).replace(&*from, &to);
+                fs::write(copy.join("data").join(rel), text).unwrap();
+            }
+        }
+    }
+
+    fn kill_harness_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    files.insert(rel, fs::read(&path).unwrap_or_default());
+                }
+            }
+        }
+        files
+    }
+
+    /// Kills a take at every step of its stop where something becomes durable, then kills
+    /// its first recovery at every step of that, and requires two more restarts to leave
+    /// byte-identical data with the take saved once, whole, and nothing quarantined.
+    #[test]
+    fn a_take_killed_at_any_commit_point_recovers_the_same_project_twice() {
+        use std::os::unix::process::ExitStatusExt;
+        let base =
+            std::env::temp_dir().join(format!("reaper-kill-{}", uuid::Uuid::new_v4().simple()));
+        let workers: Vec<_> = STOP_STEPS
+            .iter()
+            .map(|&step| {
+                let root = base.join(step);
+                thread::spawn(move || -> Vec<String> {
+                    let mut failures = Vec::new();
+                    fs::create_dir_all(root.join("data")).unwrap();
+                    fs::create_dir_all(root.join("run")).unwrap();
+                    let status = kill_harness_run(&root, "take", Some(step));
+                    if status.signal() != Some(9) {
+                        let log = fs::read_to_string(root.join("take.log")).unwrap_or_default();
+                        return vec![format!("{step}: the take was not killed ({status}): {log}")];
+                    }
+                    for recovery_step in RECOVERY_STEPS {
+                        let label = format!("{step} / {}", recovery_step.unwrap_or("recovered"));
+                        let copy = root.join(recovery_step.unwrap_or("whole"));
+                        kill_harness_copy(&root, &copy);
+                        let status = kill_harness_run(&copy, "recover", *recovery_step);
+                        let unsaved = STOP_STEPS.iter().position(|s| *s == step)
+                            < STOP_STEPS.iter().position(|s| *s == "project-saved");
+                        let expected = if unsaved && recovery_step.is_some() {
+                            status.signal() == Some(9)
+                        } else {
+                            status.success()
+                        };
+                        if !expected {
+                            failures.push(format!("{label}: recovery ended with {status}"));
+                            continue;
+                        }
+                        let (mdir, pdir) = (copy.join("data/media"), copy.join("data/projects"));
+                        let marker = copy.join("run/reaper/recording.active");
+                        recover_orphaned_recordings_in(&mdir, &pdir, &marker, false, true);
+                        let first = kill_harness_snapshot(&copy.join("data"));
+                        recover_orphaned_recordings_in(&mdir, &pdir, &marker, false, true);
+                        let second = kill_harness_snapshot(&copy.join("data"));
+                        if first != second {
+                            let changed: Vec<_> = first
+                                .keys()
+                                .chain(second.keys())
+                                .filter(|k| first.get(*k) != second.get(*k))
+                                .collect();
+                            failures.push(format!("{label}: restarts differ in {changed:?}"));
+                        }
+                        let journals: Vec<_> = first
+                            .keys()
+                            .filter(|k| k.ends_with(".active.json"))
+                            .collect();
+                        if !journals.is_empty() {
+                            failures.push(format!("{label}: journals left {journals:?}"));
+                        }
+                        let quarantined: Vec<_> =
+                            first.keys().filter(|k| k.contains("quarantine/")).collect();
+                        if !quarantined.is_empty() {
+                            failures.push(format!("{label}: quarantined {quarantined:?}"));
+                        }
+                        let project = match crate::project::load_project(&pdir, KILL_ID) {
+                            Ok(ReaperProject::Video(project)) => project,
+                            other => {
+                                failures.push(format!("{label}: no project ({other:?})"));
+                                continue;
+                            }
+                        };
+                        let saved = first
+                            .keys()
+                            .filter(|k| k.starts_with("projects/") && k.ends_with(".reaper.json"))
+                            .filter(|k| !k.contains("revisions/"))
+                            .count();
+                        if saved != 1 {
+                            failures.push(format!("{label}: {saved} projects"));
+                        }
+                        let tracks: Vec<_> = project
+                            .monitor_tracks
+                            .iter()
+                            .map(|t| t.name.as_str())
+                            .collect();
+                        if tracks != ["DP-1", "HDMI-A-1"] {
+                            failures.push(format!("{label}: monitor tracks {tracks:?}"));
+                        }
+                        let media: Vec<&str> = std::iter::once(project.video_path.as_str())
+                            .chain(project.monitor_tracks.iter().map(|t| t.video_path.as_str()))
+                            .chain(project.webcam_path.as_deref())
+                            .chain(project.camera_parts.iter().map(String::as_str))
+                            .collect();
+                        for path in media {
+                            if !path.starts_with(&*copy.to_string_lossy())
+                                || probe_video_metadata(Path::new(path)).is_none()
+                            {
+                                failures.push(format!("{label}: {path} does not play"));
+                            }
+                        }
+                        if project.webcam_path.is_none() && project.camera_parts.is_empty() {
+                            failures.push(format!("{label}: the camera was lost"));
+                        }
+                    }
+                    failures
+                })
+            })
+            .collect();
+        let failures: Vec<String> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&base);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_take_is_journalled_and_stays_paused_through_sleep() -> std::io::Result<()> {
+        let base =
+            std::env::temp_dir().join(format!("reaper-sleep-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&base)?;
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let ctrl = RecorderController::new();
+        assert!(!ctrl.checkpoint_for_sleep(), "nothing to checkpoint");
+        fs::write(base.join("take.mp4"), b"frames")?;
+        *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            created_at: now_iso(),
+            project_id: "take".into(),
+            video_path: base.join("take.mp4"),
+            telemetry_path: base.join("take.kcap.json"),
+            log_path: base.join("take.log"),
+            marker: Arc::new(Mutex::new(RecordingMarker {
+                path: base.join("marker"),
+                id: "take".into(),
+                since: 0,
+                target: "the screen".into(),
+                pid: 0,
+                paused_total_ms: 0,
+                connector: String::new(),
+                mode: "display",
+                paused_since: Some(0),
+                stopping: false,
+                closed: false,
+            })),
+            sidecar_path: base.join("take.active.json"),
+            ipc_socket: base.join("take.sock"),
+            child: Command::new("sleep").arg("30").spawn()?,
+            extra_monitors: Vec::new(),
+            primary_monitor_name: None,
+            primary_monitor_rect: rect,
+            camera: None,
+            started_at: Instant::now(),
+            started_realtime_us: 0,
+            paused_at: Some(Instant::now()),
+            paused_total_ms: Arc::new(AtomicU64::new(0)),
+            paused_flag: Arc::new(AtomicBool::new(true)),
+            source: CaptureSource::Screen,
+            fps: 60,
+            preset: "share".into(),
+            width: 1920,
+            height: 1080,
+            logical_bounds: rect,
+            auto_zoom: false,
+            webcam_enabled: false,
+            cursor_baked_in: false,
+            audio_tracks: Vec::new(),
+            stop_telemetry: Arc::new(AtomicBool::new(false)),
+            samples: Arc::default(),
+            keystrokes: Arc::default(),
+            monitor_switches: Arc::default(),
+            ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(true),
+            mic_device: None,
+            pause_acknowledgements: Vec::new(),
+            surface_tracker: SurfaceTracker::disabled(),
+        });
+        assert!(ctrl.checkpoint_for_sleep());
+        let journal: ActiveRecordingSidecar =
+            serde_json::from_slice(&fs::read(base.join("take.active.json"))?)?;
+        assert_eq!(journal.project_id, "take");
+        assert!(
+            lock_unpoison(&ctrl.active)
+                .as_ref()
+                .is_some_and(|rec| rec.paused_at.is_some()),
+            "still paused after the checkpoint"
+        );
+        drop(lock_unpoison(&ctrl.active).take());
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopping_recorder_is_killed_only_after_it_stops_writing() -> std::io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("reaper-reap-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir)?;
+        let out = dir.join("take.mp4");
+        let mut writing = Command::new("sh")
+            .args([
+                "-c",
+                "for i in $(seq 12); do echo frame >> \"$1\"; sleep 0.25; done",
+                "sh",
+            ])
+            .arg(&out)
+            .spawn()?;
+        let started = Instant::now();
+        reap_child_while_writing(
+            &mut writing,
+            &[&out],
+            Duration::from_millis(800),
+            Duration::from_secs(30),
+        );
+        assert!(
+            writing.wait()?.success(),
+            "a recorder still writing finishes on its own"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(2500));
+        assert_eq!(fs::read_to_string(&out)?.lines().count(), 12);
+
+        let mut silent = Command::new("sleep").arg("30").spawn()?;
+        let started = Instant::now();
+        reap_child_while_writing(
+            &mut silent,
+            &[&out],
+            Duration::from_millis(500),
+            Duration::from_secs(30),
+        );
+        assert!(!silent.wait()?.success(), "a silent one is killed");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn free_space_is_read_for_the_media_folder() {
+        let free = free_bytes(&std::env::temp_dir());
+        assert!(free.is_some_and(|f| f > 0), "{free:?}");
+        const { assert!(DISK_FLOOR < DISK_TO_START) };
+    }
+
+    #[test]
+    fn a_take_is_recording_only_once_its_sources_show_frames() {
+        let soon = Duration::from_millis(300);
+        let late = SECONDARY_FIRST_FRAME;
+        assert!(!first_frames_in(false, &[], soon), "no screen frame yet");
+        assert!(
+            !first_frames_in(false, &[true], late),
+            "the screen never waits out"
+        );
+        assert!(first_frames_in(true, &[], soon));
+        assert!(
+            !first_frames_in(true, &[true, false], soon),
+            "camera still opening"
+        );
+        assert!(first_frames_in(true, &[true, true], soon));
+        assert!(
+            first_frames_in(true, &[false], late),
+            "a slow camera stops holding the take"
+        );
     }
 
     #[test]
@@ -3374,6 +5010,7 @@ mod tests {
                 ipc_socket,
                 log_path,
                 child: Command::new("sleep").arg("30").spawn()?,
+                lost_at_ms: None,
             });
         }
         let companion_pids: Vec<_> = std::iter::once(webcam_pid)
@@ -3382,6 +5019,7 @@ mod tests {
         let stop_telemetry = Arc::new(AtomicBool::new(false));
         let ctrl = RecorderController::new();
         *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            created_at: now_iso(),
             project_id: "take".into(),
             video_path: video.clone(),
             telemetry_path: base.join("take.kcap.json"),
@@ -3438,6 +5076,8 @@ mod tests {
             monitor_switches: Arc::default(),
             ipc_seq: AtomicU64::new(0),
             pause_acknowledgements: Vec::new(),
+            live: AtomicBool::new(false),
+            mic_device: None,
         });
         fs::write(&video, [])?;
 
@@ -3466,6 +5106,375 @@ mod tests {
         reap_child(&mut stuck_child, Instant::now());
         assert_eq!(stuck_child.wait()?.signal(), Some(9));
         Ok(())
+    }
+
+    fn make_video(path: &Path, seconds: f64, fragmented: bool) {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=160x90:rate=30:duration={seconds}"))
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "15",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        if fragmented {
+            cmd.args(["-movflags", "+frag_keyframe+empty_moov"]);
+        }
+        assert!(cmd.arg(path).status().is_ok_and(|s| s.success()));
+    }
+
+    struct Take {
+        base: PathBuf,
+        mdir: PathBuf,
+        pdir: PathBuf,
+        marker: PathBuf,
+    }
+
+    impl Take {
+        fn new() -> Self {
+            let base =
+                std::env::temp_dir().join(format!("reaper-take-{}", uuid::Uuid::new_v4().simple()));
+            let (mdir, pdir) = (base.join("media"), base.join("projects"));
+            fs::create_dir_all(&mdir).unwrap();
+            fs::create_dir_all(&pdir).unwrap();
+            let marker = base.join("recording.active");
+            Self {
+                base,
+                mdir,
+                pdir,
+                marker,
+            }
+        }
+
+        fn recover(&self) -> Vec<String> {
+            recover_orphaned_recordings_in(&self.mdir, &self.pdir, &self.marker, false, false)
+        }
+
+        fn project_bytes(&self, id: &str) -> Vec<u8> {
+            fs::read(self.pdir.join(format!("{id}.reaper.json"))).unwrap()
+        }
+
+        fn journal(&self, id: &str, extra: ActiveRecordingSidecar) -> PathBuf {
+            let path = self.mdir.join(format!("{id}.active.json"));
+            let meta = ActiveRecordingSidecar {
+                project_id: id.into(),
+                video_path: self.mdir.join(format!("{id}.mp4")),
+                telemetry_path: self.mdir.join(format!("{id}.kcap.json")),
+                ipc_socket: self.base.join(format!("gsr-{id}.sock")),
+                pid: 0,
+                fps: 30,
+                width: 160,
+                height: 90,
+                created_at: now_iso(),
+                started_realtime_us: 1_764_770_000_000_000,
+                ..extra
+            };
+            fs::write(&path, serde_json::to_string(&meta).unwrap()).unwrap();
+            path
+        }
+
+        fn camera_part(
+            &self,
+            name: &str,
+            seconds: f64,
+            start_us: u64,
+            paused_at: Option<u64>,
+        ) -> crate::camera_rec::CameraPart {
+            let path = self.mdir.join(name);
+            make_video(&path, seconds, true);
+            let log = path.with_extension("log");
+            fs::write(
+                &log,
+                format!(
+                    "  Duration: N/A, start: {:.6}, bitrate: N/A\n",
+                    start_us as f64 / 1e6
+                ),
+            )
+            .unwrap();
+            crate::camera_rec::CameraPart {
+                path,
+                log,
+                spawned_realtime_us: start_us,
+                paused_before_ms: 0,
+                paused_at_screen_ms: paused_at,
+            }
+        }
+    }
+
+    impl Drop for Take {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn scrub_proxies_are_420_without_b_frames_with_half_second_keyframes() {
+        let t = Take::new();
+        let src = t.mdir.join("mon.mp4");
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=3",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv444p",
+                "-g",
+                "300",
+            ])
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok);
+        let out = t.mdir.join("mon.proxy.mp4");
+        assert!(encode_scrub_proxy(&src, &out, false));
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .args([
+                "stream=height,pix_fmt,has_b_frames:packet=pts_time,flags",
+                "-of",
+                "json",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let stream = &v["streams"][0];
+        assert_eq!(stream["pix_fmt"], "yuv420p");
+        assert_eq!(stream["height"], 720);
+        assert_eq!(stream["has_b_frames"], 0);
+        let mut keys: Vec<f64> = v["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["flags"].as_str().is_some_and(|f| f.starts_with('K')))
+            .filter_map(|p| p["pts_time"].as_str()?.parse().ok())
+            .collect();
+        keys.sort_by(f64::total_cmp);
+        assert!(keys.len() >= 6, "keyframes at {keys:?}");
+        assert!(
+            keys.windows(2).all(|w| w[1] - w[0] <= 0.51),
+            "keyframes at {keys:?}"
+        );
+    }
+
+    #[test]
+    fn recovery_never_overwrites_a_committed_take() {
+        let t = Take::new();
+        let id = "vid-committed-1";
+        make_video(&t.mdir.join(format!("{id}.mp4")), 1.0, false);
+        let anchor = 1_764_770_000_000_000;
+        let part0 = t.camera_part(&format!("{id}.cam.mp4"), 0.5, anchor + 200_000, None);
+        let part1 = t.camera_part(&format!("{id}.cam.1.mp4"), 0.5, anchor + 900_000, None);
+        let mut committed: VideoProject = match crate::project::load_project(&t.pdir, id) {
+            Ok(ReaperProject::Video(v)) => v,
+            _ => {
+                t.journal(id, ActiveRecordingSidecar::default());
+                assert_eq!(t.recover(), vec![id.to_string()]);
+                match crate::project::load_project(&t.pdir, id).unwrap() {
+                    ReaperProject::Video(v) => v,
+                    ReaperProject::Screenshot(_) => unreachable!(),
+                }
+            }
+        };
+        committed.title = "Launch Take 10:00".into();
+        committed.revision = 7;
+        committed.webcam_path = Some(part0.path.to_string_lossy().into_owned());
+        save_project(&t.pdir, &ReaperProject::Video(committed)).unwrap();
+        let before = t.project_bytes(id);
+
+        let sidecar = t.journal(
+            id,
+            ActiveRecordingSidecar {
+                camera: Some(crate::camera_rec::CameraJournal {
+                    final_path: part0.path.clone(),
+                    parts: vec![part0.clone(), part1.clone()],
+                    pauses: Vec::new(),
+                }),
+                ..ActiveRecordingSidecar::default()
+            },
+        );
+        for _ in 0..2 {
+            assert!(t.recover().is_empty());
+            assert_eq!(
+                t.project_bytes(id),
+                before,
+                "a committed project is never rewritten"
+            );
+        }
+        assert!(!sidecar.exists());
+        assert!(part0.path.exists(), "the committed camera stays");
+        assert!(!part1.path.exists() && !part0.log.exists() && !part1.log.exists());
+    }
+
+    #[test]
+    fn recovery_salvages_every_journalled_track_once() {
+        let t = Take::new();
+        let id = "vid-crash-2";
+        let anchor = 1_764_770_000_000_000;
+        make_video(&t.mdir.join(format!("{id}.mp4")), 2.0, true);
+        let side = t.mdir.join(format!("{id}.mon-HDMI.mp4"));
+        make_video(&side, 2.0, true);
+        let part0 = t.camera_part(&format!("{id}.cam.mp4"), 0.8, anchor + 300_000, Some(1100));
+        let part1 = t.camera_part(&format!("{id}.cam.1.mp4"), 0.8, anchor + 1_500_000, None);
+        let track = |name: &str, path: &Path| MonitorTrack {
+            name: name.into(),
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 90,
+            logical_width: Some(160),
+            logical_height: Some(90),
+            video_path: path.to_string_lossy().into_owned(),
+            proxy_path: None,
+            first_frame_offset_ms: None,
+            lost_at_ms: None,
+        };
+        t.journal(
+            id,
+            ActiveRecordingSidecar {
+                primary_track: Some(track("DP-1", &t.mdir.join(format!("{id}.mp4")))),
+                extra_monitors: vec![JournalMonitor {
+                    track: track("HDMI", &side),
+                    identity: None,
+                }],
+                camera: Some(crate::camera_rec::CameraJournal {
+                    final_path: part0.path.clone(),
+                    parts: vec![part0.clone(), part1.clone()],
+                    pauses: vec![reaper_scene::CameraPause {
+                        screen_ms: 1100.0,
+                        paused_ms: 0.0,
+                    }],
+                }),
+                ..ActiveRecordingSidecar::default()
+            },
+        );
+        assert_eq!(t.recover(), vec![id.to_string()]);
+        let first = t.project_bytes(id);
+        let ReaperProject::Video(v) = crate::project::load_project(&t.pdir, id).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(v.webcam_path.as_deref(), Some(part0.path.to_str().unwrap()));
+        assert!(v.camera_parts.is_empty());
+        let sync = v.camera_sync.expect("camera clock map");
+        let starts: Vec<f64> = sync.segments.iter().map(|s| s.screen_ms.round()).collect();
+        assert_eq!(starts, [300.0, 1500.0]);
+        let joined = crate::camera_rec::tail_decodes(&part0.path);
+        assert!(
+            joined && !part1.path.exists(),
+            "parts are joined into the camera file"
+        );
+        let names: Vec<&str> = v.monitor_tracks.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["DP-1", "HDMI"]);
+        assert!(t.recover().is_empty());
+        assert_eq!(
+            t.project_bytes(id),
+            first,
+            "a second restart changes nothing"
+        );
+    }
+
+    #[test]
+    fn recovery_trims_a_truncated_take_and_quarantines_what_it_cannot_read() {
+        let t = Take::new();
+        let id = "vid-cut-1";
+        let video = t.mdir.join(format!("{id}.mp4"));
+        make_video(&video, 3.0, true);
+        let len = fs::metadata(&video).unwrap().len();
+        let f = fs::OpenOptions::new().write(true).open(&video).unwrap();
+        f.set_len(len - 11 * 1024).unwrap();
+        let garbage = t.mdir.join(format!("{id}.mon-HDMI.mp4"));
+        fs::write(&garbage, b"not a video at all ".repeat(64)).unwrap();
+        let track = MonitorTrack {
+            name: "HDMI".into(),
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 90,
+            logical_width: None,
+            logical_height: None,
+            video_path: garbage.to_string_lossy().into_owned(),
+            proxy_path: None,
+            first_frame_offset_ms: None,
+            lost_at_ms: None,
+        };
+        t.journal(
+            id,
+            ActiveRecordingSidecar {
+                extra_monitors: vec![JournalMonitor {
+                    track,
+                    identity: None,
+                }],
+                ..ActiveRecordingSidecar::default()
+            },
+        );
+        assert_eq!(t.recover(), vec![id.to_string()]);
+        let ReaperProject::Video(v) = crate::project::load_project(&t.pdir, id).unwrap() else {
+            unreachable!()
+        };
+        assert!(
+            v.duration_ms > 500 && v.duration_ms < 3000,
+            "{} ms",
+            v.duration_ms
+        );
+        assert!(crate::camera_rec::tail_decodes(&video));
+        assert!(v.monitor_tracks.is_empty());
+        assert!(t
+            .mdir
+            .join("quarantine")
+            .join(garbage.file_name().unwrap())
+            .is_file());
+
+        let lost = "vid-lost-1";
+        let lost_video = t.mdir.join(format!("{lost}.mp4"));
+        fs::write(&lost_video, b"\0\0\0\x18ftypisom".repeat(40)).unwrap();
+        let sidecar = t.journal(lost, ActiveRecordingSidecar::default());
+        assert!(t.recover().is_empty());
+        assert!(!sidecar.exists() && !lost_video.exists());
+        assert!(
+            t.mdir
+                .join("quarantine")
+                .join(format!("{lost}.mp4"))
+                .is_file(),
+            "never deleted"
+        );
+    }
+
+    #[test]
+    fn a_failed_camera_join_keeps_every_part_for_a_later_join() {
+        let t = Take::new();
+        let anchor = 1_764_770_000_000_000;
+        let part0 = t.camera_part("vid-j.cam.mp4", 0.5, anchor + 100_000, None);
+        let part1 = t.camera_part("vid-j.cam\n1.mp4", 0.5, anchor + 900_000, None);
+        let take = crate::camera_rec::assemble_camera(
+            crate::camera_rec::CameraJournal {
+                final_path: part0.path.clone(),
+                parts: vec![part0.clone(), part1.clone()],
+                pauses: Vec::new(),
+            },
+            anchor,
+            false,
+        )
+        .unwrap();
+        assert_eq!(take.path, part0.path);
+        assert_eq!(take.pending_parts, vec![part1.path.clone()]);
+        assert_eq!(take.sync.segments.len(), 2);
+        assert!(!take.leftovers.contains(&part1.path));
+        assert!(part0.path.is_file() && part1.path.is_file());
     }
 
     #[test]
@@ -3514,6 +5523,7 @@ mod tests {
             cursor_baked_in: false,
             audio_tracks: vec!["system".into()],
             created_at: now_iso(),
+            ..ActiveRecordingSidecar::default()
         };
         fs::write(&sidecar_path, serde_json::to_string(&sidecar).unwrap()).unwrap();
         fs::write(&marker, "vid-crash-1\n").unwrap();
@@ -3600,6 +5610,7 @@ mod tests {
             cursor_baked_in: false,
             audio_tracks: vec!["system".into()],
             created_at: now_iso(),
+            ..ActiveRecordingSidecar::default()
         };
         fs::write(&sidecar_path, serde_json::to_string(&sidecar).unwrap()).unwrap();
 
@@ -3729,6 +5740,106 @@ mod tests {
             "vid-456"
         );
         assert_eq!(marker_project_id("   "), "");
+    }
+
+    /// The peaks as they were made before they streamed: every sample kept.
+    fn exact_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
+        let n = buckets.clamp(64, 1200);
+        let step = (samples.len() / n).max(1);
+        let raw: Vec<f32> = (0..n)
+            .map(|i| {
+                let end = ((i + 1) * step).min(samples.len());
+                samples[(i * step).min(end)..end]
+                    .iter()
+                    .fold(0.0f32, |m, v| m.max(*v))
+            })
+            .collect();
+        let top = raw.iter().fold(0.0f32, |m, v| m.max(*v));
+        raw.iter()
+            .map(|p| ((p / top).sqrt() * 1000.0).round() / 1000.0)
+            .collect()
+    }
+
+    /// Hands out a byte stream in odd-sized pieces, as a pipe may.
+    struct Dribble<'a>(&'a [u8], usize);
+
+    impl Read for Dribble<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = self.1 % 7 + 1;
+            let n = self.1.min(buf.len()).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn peaks_stream_in_bounded_memory_and_match_the_exact_bars() -> std::io::Result<()> {
+        let wave = |i: usize| ((i * 2_654_435_761) % 65_536) as i16 / 3;
+        for count in [64, 5_000, 40_001] {
+            let pcm: Vec<i16> = (0..count).map(wave).collect();
+            let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut runs = PeakRuns::default();
+            runs.read_s16(&mut Dribble(&bytes, 0))?;
+            let samples: Vec<f32> = pcm
+                .iter()
+                .map(|v| (f32::from(*v) / 32768.0).abs())
+                .collect();
+            assert_eq!(
+                runs.buckets(600),
+                Some(exact_peaks(&samples, 600)),
+                "{count} samples"
+            );
+        }
+        let count = 45 * 60 * 8000;
+        let mut runs = PeakRuns::default();
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            let v =
+                (f32::from(wave(i)) / 32768.0).abs() * if i % 400_000 < 8_000 { 1.0 } else { 0.2 };
+            runs.push(v);
+            samples.push(v);
+        }
+        assert!(
+            runs.runs.len() < PeakRuns::LIMIT,
+            "{} runs kept",
+            runs.runs.len()
+        );
+        let streamed = runs.buckets(600).expect("bars for a long take");
+        let exact = exact_peaks(&samples, 600);
+        let off = streamed
+            .iter()
+            .zip(&exact)
+            .filter(|(a, b)| (*a - *b).abs() > 0.002)
+            .count();
+        assert!(off <= 12, "{off} of 600 bars moved");
+        Ok(())
+    }
+
+    #[test]
+    fn the_encoder_list_is_read_once_per_ffmpeg_binary() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("reaper-enc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let bin = dir.join("ffmpeg");
+        fs::write(&bin, "#!/bin/sh\n")?;
+        let cache = dir.join("cache").join("encoders.json");
+        let mut probes = 0;
+        let mut read = |listing: &str| {
+            ffmpeg_encoders(&cache, &bin, |_| {
+                probes += 1;
+                Some(listing.to_string())
+            })
+        };
+        let first = read(" V....D h264_nvenc ");
+        assert!(first.nvenc && !first.av1);
+        let again = read(" V....D av1_nvenc ");
+        assert_eq!(again, first, "an unchanged ffmpeg is not asked again");
+        fs::write(&bin, "#!/bin/sh\n# a new build\n")?;
+        let rebuilt = read(" V....D av1_nvenc ");
+        assert!(rebuilt.av1 && !rebuilt.nvenc);
+        assert_eq!(probes, 2);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
