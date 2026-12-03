@@ -359,6 +359,8 @@ struct ActiveRecording {
     ipc_seq: AtomicU64,
     /// Set once every source has shown a frame ([`ActiveRecording::sources_live`]).
     live: AtomicBool,
+    /// The microphone this take records by node name; `None` for the default input.
+    mic_device: Option<String>,
 }
 
 fn marker_project_id(contents: &str) -> &str {
@@ -1921,6 +1923,14 @@ impl RecorderController {
         }
     }
 
+    /// The microphone the active take records, by node name; `None` when it records the
+    /// default input, no microphone, or nothing is recording.
+    pub fn recording_mic(&self) -> Option<String> {
+        lock_unpoison(&self.active)
+            .as_ref()
+            .and_then(|rec| rec.mic_device.clone())
+    }
+
     pub fn take_screenshot(&self, opts: ScreenshotOptions) -> Result<ScreenshotProject, String> {
         let mdir = media_dir();
         let id = new_id("shot");
@@ -2454,6 +2464,10 @@ impl RecorderController {
             monitor_switches,
             ipc_seq: AtomicU64::new(0),
             live: AtomicBool::new(false),
+            mic_device: matches!(opts.audio.as_str(), "mic" | "both")
+                .then(|| opts.mic_audio_device.clone())
+                .flatten()
+                .filter(|d| !d.is_empty() && d != "default_input"),
         });
         if let Some(rec) = guard.as_ref() {
             rec.write_journal();
@@ -3816,6 +3830,7 @@ mod tests {
             monitor_switches: Arc::default(),
             ipc_seq: AtomicU64::new(0),
             live: AtomicBool::new(false),
+            mic_device: None,
         });
         thread::sleep(Duration::from_millis(300));
         assert!(ctrl.status().recording, "the take goes on");
@@ -4129,6 +4144,7 @@ mod tests {
             monitor_switches: Arc::default(),
             ipc_seq: AtomicU64::new(0),
             live: AtomicBool::new(false),
+            mic_device: None,
         });
         fs::write(&video, [])?;
 
