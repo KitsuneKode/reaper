@@ -2,6 +2,7 @@ import { ArrowLeft, Copy, Download, Redo2, ScanText, Undo2 } from "lucide-react"
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { BrandMark } from "../../components/Brand";
 import { Hint } from "../../components/hint";
 import { RevealButton } from "../../components/RevealButton";
 import { revealPathOf } from "../../lib/files";
@@ -92,6 +93,11 @@ export function ShotHeader({
             <ArrowLeft strokeWidth={1.75} />
           </Button>
         </Hint>
+        <BrandMark size={22} />
+        <span className="ve-crumb ve-hide-sm ml-0.5">Screenshots</span>
+        <span className="ve-crumb-sep ve-hide-sm" aria-hidden="true">
+          /
+        </span>
         <div className="flex min-w-0 flex-1 flex-col">
           <input
             aria-label="Title"
