@@ -13,7 +13,14 @@ import { effectiveWatermark } from "../../lib/watermark";
 import { drawVideoComposite, onBackdropImageReady } from "../composite";
 import { SHUTTLE_MAX } from "./constants";
 import { shouldForgetPlayhead } from "./projectEdits";
-import { frameStepTarget, nextShuttle, reverseTarget } from "./timeline";
+import {
+  frameStepTarget,
+  mediaPlaybackRate,
+  mixDriftCorrection,
+  monitorTrackMs,
+  nextShuttle,
+  reverseStepTarget,
+} from "./timeline";
 
 export type HoldSource = "space" | "pointer";
 
@@ -43,8 +50,16 @@ export interface ShuttleState {
 
 const IDLE_SHUTTLE: ShuttleState = { dir: 0, rate: 1 };
 
-function eachMonitor(videos: MonitorVideos, fn: (v: HTMLVideoElement) => void) {
-  for (const v of Object.values(videos)) if (v) fn(v);
+function eachMonitor(
+  videos: MonitorVideos,
+  project: Pick<VideoProject, "monitor_tracks">,
+  sourceMs: number,
+  fn: (v: HTMLVideoElement, trackMs: number) => void,
+) {
+  const tracks = new Map(project.monitor_tracks?.map((t) => [t.name, t]));
+  for (const [name, v] of Object.entries(videos)) {
+    if (v) fn(v, monitorTrackMs(sourceMs, tracks.get(name)));
+  }
 }
 
 function playQuietly(el: HTMLMediaElement) {
@@ -219,6 +234,7 @@ export function useVideoPlayer({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const mixAudioRef = useRef<HTMLAudioElement>(null);
+  const mixRateRef = useRef(1);
   const webcamVideoRef = useRef<HTMLVideoElement>(null);
   const pipVideoRef = useRef<HTMLVideoElement>(null);
   const monitorVideosRef = useRef<MonitorVideos>({});
@@ -276,7 +292,10 @@ export function useVideoPlayer({
     const a = mixAudioRef.current;
     if (!a || !mixActiveRef.current || a.readyState < 1) return;
     const target = sourceToOutputMs(sourceMs, projectRef.current.trim) / 1000;
-    if (force || Math.abs(a.currentTime - target) > 0.12) a.currentTime = target;
+    const { reseek, factor } = mixDriftCorrection((a.currentTime - target) * 1000);
+    if (force || reseek) a.currentTime = target;
+    const rate = mixRateRef.current * (force || reseek ? 1 : factor);
+    if (Math.abs(a.playbackRate - rate) > 1e-4) a.playbackRate = rate;
   }, []);
 
   const setPlayingBoth = useCallback((next: boolean) => {
@@ -296,8 +315,8 @@ export function useVideoPlayer({
       playheadRef.current = clamped;
       const vid = videoRef.current;
       if (vid && vid.readyState >= 1) vid.currentTime = clamped / 1000;
-      eachMonitor(monitorVideosRef.current, (mv) => {
-        if (mv.readyState >= 1) mv.currentTime = clamped / 1000;
+      eachMonitor(monitorVideosRef.current, projectRef.current, clamped, (mv, trackMs) => {
+        if (mv.readyState >= 1) mv.currentTime = trackMs / 1000;
       });
       alignWebcam(webcamVideoRef.current, projectRef.current.camera_sync, clamped, 0.001);
       syncMixAudio(clamped, true);
@@ -327,9 +346,11 @@ export function useVideoPlayer({
   const playbackRate = useCallback((speed?: number) => {
     const p = projectRef.current;
     const baseSpeed = speed ?? speedAtSourceMs(playheadRef.current, p.trim);
-    const base = holdRef.current.active ? HOLD_RATE : baseSpeed;
-    const s = shuttleRef.current;
-    return s.dir > 0 ? base * s.rate : base;
+    return mediaPlaybackRate(
+      baseSpeed,
+      holdRef.current.active ? HOLD_RATE : null,
+      shuttleRef.current,
+    );
   }, []);
 
   const togglePlay = useCallback(() => {
@@ -350,7 +371,7 @@ export function useVideoPlayer({
         vid.muted =
           mutedRef.current || mixActiveRef.current || voiceMuteRef.current || soloMuteRef.current;
       }
-      eachMonitor(monitorVideosRef.current, (mv) => {
+      eachMonitor(monitorVideosRef.current, projectRef.current, playheadRef.current, (mv) => {
         mv.playbackRate = rate;
         mv.muted = true;
       });
@@ -361,7 +382,8 @@ export function useVideoPlayer({
       }
       const mix = mixAudioRef.current;
       if (mix) {
-        mix.playbackRate = rate / Math.max(0.25, speed);
+        mixRateRef.current = rate / Math.max(0.25, speed);
+        mix.playbackRate = mixRateRef.current;
         mix.volume = volumeRef.current;
         mix.muted = mutedRef.current || !mixActiveRef.current || voiceMuteRef.current;
       }
@@ -432,7 +454,7 @@ export function useVideoPlayer({
       const now = performance.now();
       const dt = Math.min(REVERSE_MAX_STEP_MS, now - last);
       last = now;
-      const wanted = reverseTarget(playheadRef.current - dt * s.rate * trim.speed, trim.cuts);
+      const wanted = reverseStepTarget(playheadRef.current, dt, s.rate, trim);
       const landed = seekTo(Math.max(trim.start_ms, wanted));
       if (landed <= trim.start_ms) {
         finish(true);
@@ -612,7 +634,7 @@ export function useVideoPlayer({
     if (!playing) {
       vid?.pause();
       mix?.pause();
-      eachMonitor(monitors, (mv) => mv.pause());
+      eachMonitor(monitors, projectRef.current, 0, (mv) => mv.pause());
       recordedWebcam(webcamVideoRef.current)?.pause();
       return;
     }
@@ -626,8 +648,8 @@ export function useVideoPlayer({
       syncMixAudio(at);
       playQuietly(mix);
     }
-    eachMonitor(monitors, (mv) => {
-      alignMedia(mv, at, 120);
+    eachMonitor(monitors, projectRef.current, at, (mv, trackMs) => {
+      alignMedia(mv, trackMs, 120);
       playQuietly(mv);
     });
   }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio, playbackRate]);
@@ -665,8 +687,8 @@ export function useVideoPlayer({
       }
       playheadRef.current = next;
       syncMixAudio(next);
-      eachMonitor(monitorVideosRef.current, (mv) => {
-        if (mv.readyState >= 1) alignMedia(mv, next, 150);
+      eachMonitor(monitorVideosRef.current, p, next, (mv, trackMs) => {
+        if (mv.readyState >= 1) alignMedia(mv, trackMs, 150);
       });
       followWebcam(
         webcamVideoRef.current,
