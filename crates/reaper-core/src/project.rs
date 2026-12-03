@@ -288,6 +288,9 @@ pub struct MonitorTrack {
     pub proxy_path: Option<String>,
     #[serde(default)]
     pub first_frame_offset_ms: Option<i64>,
+    /// When this monitor's recorder died, on the take's clock: the track has nothing after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

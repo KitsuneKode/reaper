@@ -231,7 +231,11 @@ pub(crate) struct CameraRecorder {
     /// with libx264. Chosen once so every segment of a take uses the same encoder.
     vaapi: Option<(PathBuf, Option<&'static str>)>,
     mode: Option<V4l2Mode>,
+    last_restart: Option<Instant>,
 }
+
+/// The shortest time between two restarts of a camera that keeps dying.
+const RESTART_GAP: Duration = Duration::from_secs(2);
 
 /// How long a VA-API encoder gets to fail on a bad node before libx264 takes over.
 const VAAPI_PROBE: Duration = Duration::from_millis(80);
@@ -251,12 +255,32 @@ impl CameraRecorder {
             paused_screen_ms: None,
             vaapi: None,
             mode: None,
+            last_restart: None,
         };
         if let Some(device) = rec.input.device() {
             rec.mode = device_mode(device);
             rec.vaapi = crate::capture::find_vaapi_render_node();
         }
         rec.spawn_segment(0).then_some(rec)
+    }
+
+    /// Starts a new segment when the running one died on its own (not paused or stopped),
+    /// so the take keeps its camera; the time until the new segment's first frame stays
+    /// empty on the clock map. At most one restart every [`RESTART_GAP`], and none while
+    /// the device is gone. `paused_total_ms` counts every pause so far.
+    pub(crate) fn restart_if_dead(&mut self, paused_total_ms: u64) -> bool {
+        let dead = self.running.is_some() && !self.is_running();
+        if !dead
+            || self.paused_screen_ms.is_some()
+            || self.last_restart.is_some_and(|t| t.elapsed() < RESTART_GAP)
+            || !self.input.available()
+        {
+            return false;
+        }
+        self.last_restart = Some(Instant::now());
+        self.stop_running(None);
+        self.join_stopped();
+        self.spawn_segment(paused_total_ms)
     }
 
     /// True once the running segment's ffmpeg has logged its first frame's time; a paused
@@ -338,6 +362,7 @@ impl CameraRecorder {
             }
             let child = cmd
                 .args(["-movflags", "+hybrid_fragmented+frag_keyframe"])
+                .args(["-flush_packets", "1"])
                 .arg(&path)
                 .stdin(self.stdin())
                 .stdout(Stdio::null())
@@ -680,6 +705,7 @@ impl CameraRecorder {
             pauses: Vec::new(),
             vaapi: None,
             mode: None,
+            last_restart: None,
             paused_screen_ms: None,
         })
     }
@@ -907,6 +933,45 @@ mod tests {
     /// waits in the pipe while ffmpeg starts, which a real camera's capture clock doesn't, so
     /// it is left out; the rest carry the feeder thread's scheduling jitter, so the bound is on
     /// the mean and the 90th percentile.
+    #[test]
+    fn a_camera_that_dies_is_restarted_and_the_gap_stays_empty() {
+        let dir =
+            std::env::temp_dir().join(format!("reaper-camdie-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let anchor = realtime_us();
+        let mut rec = CameraRecorder::start(CameraInput::Clock, dir.join("take.cam.mp4"))
+            .expect("camera starts");
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(!rec.restart_if_dead(0), "a running camera is left alone");
+        let pid = rec.running.as_ref().unwrap().child.id();
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+        let died_at = realtime_us();
+        while rec.is_running() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(rec.restart_if_dead(0), "a dead camera gets a new segment");
+        assert!(!rec.restart_if_dead(0), "and only one at a time");
+        std::thread::sleep(Duration::from_millis(1500));
+        let take = rec.finish(anchor).expect("camera saved");
+        let segs = &take.sync.segments;
+        assert_eq!(segs.len(), 2, "{segs:?}");
+        let first_end = segs[0].screen_ms + segs[0].duration_ms;
+        let died_ms = (died_at - anchor) as f64 / 1000.0;
+        assert!(
+            first_end <= died_ms + 100.0,
+            "the dead part ends when it died"
+        );
+        assert!(
+            segs[1].screen_ms >= died_ms + 350.0,
+            "the restart starts after the gap: {} vs {died_ms}",
+            segs[1].screen_ms
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pauses_split_the_camera_into_unstretched_synced_segments() {
         let dir =

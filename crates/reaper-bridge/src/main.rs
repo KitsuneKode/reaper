@@ -3707,6 +3707,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &std::env::temp_dir(),
         Duration::from_secs(24 * 3600),
     );
+    {
+        let supervisor = Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = supervisor.ctrl.status();
+        });
+    }
     let orphaned_takes = reaper_core::project::sweep_orphaned_takes(&projects_dir(), &media_dir());
     if orphaned_takes > 0 {
         eprintln!("reaper-bridge: removed {orphaned_takes} orphaned voice-over take(s)");
