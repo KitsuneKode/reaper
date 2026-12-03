@@ -178,7 +178,13 @@ fn source_uv(local_uv: vec2<f32>, cam: Camera) -> vec2<f32> {
 // 9-tap bilinear-optimized Catmull-Rom bicubic filter for razor-sharp zoomed UI & code text.
 fn sample_screen_bicubic(uv: vec2<f32>) -> vec3<f32> {
     let tex_size = vec2<f32>(textureDimensions(frame_tex));
-    if (tex_size.x <= 4.0 || tex_size.y <= 4.0 || u.cam_params.x <= 1.01) {
+    // Plain bilinear only when the frame shows the texture at 1:1; a reframe crop or a
+    // canvas that enlarges the recording is resampled like a zoom.
+    let shown_px = tex_size * u.view_rect.zw;
+    let unscaled = u.cam_params.x <= 1.01
+        && u.frame_rect.z <= shown_px.x + 1.0
+        && u.frame_rect.w <= shown_px.y + 1.0;
+    if (tex_size.x <= 4.0 || tex_size.y <= 4.0 || unscaled) {
         return textureSampleLevel(frame_tex, frame_samp, uv, 0.0).rgb;
     }
     let inv_size = vec2<f32>(1.0) / tex_size;

@@ -70,6 +70,13 @@ function handleHistoryKey(e: KeyboardEvent, a: VideoKeyActions): boolean {
   return true;
 }
 
+const SPACE_OWNERS =
+  'button, a[href], summary, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="option"], [role="tab"]';
+
+function ownsSpaceKey(target: EventTarget | null): boolean {
+  return Boolean((target as HTMLElement | null)?.closest?.(SPACE_OWNERS));
+}
+
 const ARROW_OWNERS =
   '[role="radiogroup"], [role="tablist"], [role="slider"], [role="menu"], [role="listbox"], [data-slot="toggle-group"], [data-arrow-keys]';
 
@@ -139,6 +146,7 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
       const a = actionsRef.current;
       if (handleHistoryKey(e, a) || e.altKey || isTyping(e.target)) return;
       if (e.code === "Space") {
+        if (ownsSpaceKey(e.target)) return;
         onSpaceDown(e);
         return;
       }

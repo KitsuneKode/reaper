@@ -40,8 +40,18 @@ export interface ShuttleState {
 
 const IDLE_SHUTTLE: ShuttleState = { dir: 0, rate: 1 };
 
-function eachMonitor(videos: MonitorVideos, fn: (v: HTMLVideoElement) => void) {
-  for (const v of Object.values(videos)) if (v) fn(v);
+function eachMonitor(videos: MonitorVideos, fn: (v: HTMLVideoElement, name: string) => void) {
+  for (const [name, v] of Object.entries(videos)) if (v) fn(v, name);
+}
+
+function monitorTrackMs(project: VideoProject, name: string, sourceMs: number): number {
+  const offset = project.monitor_tracks?.find((t) => t.name === name)?.first_frame_offset_ms ?? 0;
+  return Math.max(0, sourceMs - offset);
+}
+
+function webcamTrackMs(project: VideoProject, sourceMs: number): number {
+  const offset = project.webcam_offset_ms ?? 0;
+  return Math.max(0, sourceMs - offset);
 }
 
 function playQuietly(el: HTMLMediaElement) {
@@ -258,10 +268,11 @@ export function useVideoPlayer({
       playheadRef.current = clamped;
       const vid = videoRef.current;
       if (vid && vid.readyState >= 1) vid.currentTime = clamped / 1000;
-      eachMonitor(monitorVideosRef.current, (mv) => {
-        if (mv.readyState >= 1) mv.currentTime = clamped / 1000;
+      const curProj = projectRef.current;
+      eachMonitor(monitorVideosRef.current, (mv, name) => {
+        if (mv.readyState >= 1) mv.currentTime = monitorTrackMs(curProj, name, clamped) / 1000;
       });
-      alignWebcam(webcamVideoRef.current, clamped, 0.001);
+      alignWebcam(webcamVideoRef.current, webcamTrackMs(curProj, clamped), 0.001);
       syncMixAudio(clamped, true);
       renderAt(clamped);
       syncUi(clamped);
@@ -583,13 +594,14 @@ export function useVideoPlayer({
       alignMedia(vid, at, 120);
       playQuietly(vid);
     }
-    followWebcam(webcamVideoRef.current, at);
+    const curProj = projectRef.current;
+    followWebcam(webcamVideoRef.current, webcamTrackMs(curProj, at));
     if (mix) {
       syncMixAudio(at);
       playQuietly(mix);
     }
-    eachMonitor(monitors, (mv) => {
-      alignMedia(mv, at, 120);
+    eachMonitor(monitors, (mv, name) => {
+      alignMedia(mv, monitorTrackMs(curProj, name, at), 120);
       playQuietly(mv);
     });
   }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio]);
@@ -616,10 +628,10 @@ export function useVideoPlayer({
       }
       playheadRef.current = next;
       syncMixAudio(next);
-      eachMonitor(monitorVideosRef.current, (mv) => {
-        if (mv.readyState >= 1) alignMedia(mv, next, 150);
+      eachMonitor(monitorVideosRef.current, (mv, name) => {
+        if (mv.readyState >= 1) alignMedia(mv, monitorTrackMs(p, name, next), 150);
       });
-      followWebcam(webcamVideoRef.current, next);
+      followWebcam(webcamVideoRef.current, webcamTrackMs(p, next));
       renderAt(next);
       syncUi(next);
       schedule();

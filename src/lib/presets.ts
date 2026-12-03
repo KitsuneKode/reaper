@@ -148,7 +148,20 @@ export const DEFAULT_BACKDROP = BACKDROP_PRESETS[0]!;
 
 const LEGACY_DEFAULT = { preset_id: "cobalt-dusk", color_a: "#0f172a", color_b: "#1d4ed8" };
 
-export function normalizeProject<T extends ReaperProject>(p: T): T {
+/**
+ * Projects saved by the 2026-12 audit build carry `frame.fit: "fill"` (a cursor-centred
+ * cover crop) instead of `frame.reframe`; they open as Follow, like `FrameStyleWire` does.
+ */
+function migrateFrameFit<T extends ReaperProject>(p: T): T {
+  if (p.kind !== "video") return p;
+  const { fit, ...frame } = p.frame as typeof p.frame & { fit?: string };
+  if (fit === undefined) return p;
+  const reframe = frame.reframe ?? (fit === "fill" ? "follow" : undefined);
+  return { ...p, frame: reframe ? { ...frame, reframe } : frame };
+}
+
+export function normalizeProject<T extends ReaperProject>(raw: T): T {
+  const p = migrateFrameFit(raw);
   const b = p.backdrop;
   if (
     b &&

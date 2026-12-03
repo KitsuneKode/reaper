@@ -110,6 +110,8 @@ impl DecoderTiming {
 struct SegmentDecoder {
     process: Child,
     output: BufReader<ChildStdout>,
+    ten_bit: bool,
+    scratch_16bit: Vec<u8>,
 }
 
 impl SegmentDecoder {
@@ -119,6 +121,7 @@ impl SegmentDecoder {
         source_fps: f64,
         frames: u64,
         size: Option<(u32, u32)>,
+        ten_bit: bool,
     ) -> Result<Self> {
         // Let the fps filter see the preceding keyframe so a low-rate webcam still
         // shows the frame held at the cut. Both streams sample the same source clock.
@@ -132,7 +135,9 @@ impl SegmentDecoder {
             "tpad=stop_mode=clone:stop=-1,fps={source_fps:.9}:start_time=0:round=up"
         ));
         if let Some((w, h)) = size {
-            filter.push_str(&format!(",scale={w}:{h}:flags=lanczos"));
+            filter.push_str(&format!(
+                ",scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+            ));
         }
         let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
             let mut c = Command::new("/usr/bin/setpriv");
@@ -141,6 +146,7 @@ impl SegmentDecoder {
         } else {
             Command::new("ffmpeg")
         };
+        let pix_fmt = if ten_bit { "rgba64be" } else { "rgba" };
         let mut process = cmd
             .args([
                 "-loglevel",
@@ -165,7 +171,7 @@ impl SegmentDecoder {
                 "-threads:v",
                 "0",
                 "-pix_fmt",
-                "rgba",
+                pix_fmt,
                 "-f",
                 "image2pipe",
                 "pipe:1",
@@ -178,7 +184,12 @@ impl SegmentDecoder {
         let stdout = process.stdout.take().context("missing decoder output")?;
         let _ = rustix::pipe::fcntl_setpipe_size(&stdout, 1024 * 1024);
         let output = BufReader::with_capacity(4 * 1024 * 1024, stdout);
-        Ok(Self { process, output })
+        Ok(Self {
+            process,
+            output,
+            ten_bit,
+            scratch_16bit: Vec::new(),
+        })
     }
 
     fn read_frame(&mut self, frame: &mut DecodedFrame) -> Result<bool> {
@@ -192,7 +203,7 @@ impl SegmentDecoder {
             return Ok(false);
         }
         ensure!(line.trim_end() == "P7", "invalid decoder image header");
-        let (mut width, mut height, mut depth) = (0u32, 0u32, 0u32);
+        let (mut width, mut height, mut depth, mut maxval) = (0u32, 0u32, 0u32, 255u32);
         loop {
             line.clear();
             ensure!(
@@ -208,6 +219,7 @@ impl SegmentDecoder {
                     "WIDTH" => width = value.parse()?,
                     "HEIGHT" => height = value.parse()?,
                     "DEPTH" => depth = value.parse()?,
+                    "MAXVAL" => maxval = value.parse()?,
                     _ => (),
                 }
             }
@@ -216,13 +228,39 @@ impl SegmentDecoder {
             depth == 4 && width > 0 && height > 0,
             "invalid RGBA frame dimensions"
         );
-        let bytes = usize::try_from(u64::from(width) * u64::from(height))?
+        let pixel_count = usize::try_from(u64::from(width) * u64::from(height))?;
+        let bytes = pixel_count
             .checked_mul(4)
             .context("oversized decoder frame")?;
-        frame.pixels.resize(bytes, 0);
-        self.output
-            .read_exact(&mut frame.pixels)
-            .context("incomplete decoded RGBA frame")?;
+        if self.ten_bit && maxval > 255 {
+            let raw_bytes = pixel_count
+                .checked_mul(8)
+                .context("oversized 16-bit decoder frame")?;
+            self.scratch_16bit.resize(raw_bytes, 0);
+            self.output
+                .read_exact(&mut self.scratch_16bit)
+                .context("incomplete decoded RGBA64 frame")?;
+            frame.pixels.resize(bytes, 0);
+            for (src, dst) in self
+                .scratch_16bit
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(frame.pixels.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let r10 = u32::from(u16::from_be_bytes([src[0], src[1]]) >> 6);
+                let g10 = u32::from(u16::from_be_bytes([src[2], src[3]]) >> 6);
+                let b10 = u32::from(u16::from_be_bytes([src[4], src[5]]) >> 6);
+                let a2 = u32::from(u16::from_be_bytes([src[6], src[7]]) >> 14);
+                let packed = r10 | (g10 << 10) | (b10 << 20) | (a2 << 30);
+                dst.copy_from_slice(&packed.to_le_bytes());
+            }
+        } else {
+            frame.pixels.resize(bytes, 0);
+            self.output
+                .read_exact(&mut frame.pixels)
+                .context("incomplete decoded RGBA frame")?;
+        }
         frame.width = width;
         frame.height = height;
         Ok(true)
@@ -275,10 +313,12 @@ fn evaluate_monitor_state(
             let eased = (1.0 - (1.0 - linear).powi(3)) as f32;
             let from_t = &tracks[from_idx];
             let to_t = &tracks[to_idx];
-            let vx = (to_t.x as f32 + to_t.width as f32 * 0.5)
-                - (from_t.x as f32 + from_t.width as f32 * 0.5);
-            let vy = (to_t.y as f32 + to_t.height as f32 * 0.5)
-                - (from_t.y as f32 + from_t.height as f32 * 0.5);
+            let from_w = from_t.logical_width.unwrap_or(from_t.width) as f32;
+            let from_h = from_t.logical_height.unwrap_or(from_t.height) as f32;
+            let to_w = to_t.logical_width.unwrap_or(to_t.width) as f32;
+            let to_h = to_t.logical_height.unwrap_or(to_t.height) as f32;
+            let vx = (to_t.x as f32 + to_w * 0.5) - (from_t.x as f32 + from_w * 0.5);
+            let vy = (to_t.y as f32 + to_h * 0.5) - (from_t.y as f32 + from_h * 0.5);
             let mag = (vx * vx + vy * vy).sqrt();
             let (dx, dy) = if mag > 1.0 {
                 (vx / mag, vy / mag)
@@ -377,13 +417,22 @@ fn emit_progress(frame: u64, total_frames: u64, started: Instant, stage: &str, o
     }
 }
 
-fn load_backdrop_rgba(path: &Path, out_w: u32, out_h: u32) -> Option<DecodedFrame> {
+fn load_backdrop_rgba(
+    path: &Path,
+    out_w: u32,
+    out_h: u32,
+    blur_strength: f32,
+) -> Option<DecodedFrame> {
     if !path.is_file() {
         return None;
     }
-    let scale_filter = format!(
+    let mut scale_filter = format!(
         "scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h}"
     );
+    if blur_strength > 0.01 {
+        let sigma = (blur_strength.clamp(0.0, 1.0) * 18.0).max(0.5);
+        scale_filter.push_str(&format!(",gblur=sigma={sigma:.2}"));
+    }
     let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
         let mut c = Command::new("/usr/bin/setpriv");
         c.args(["--pdeathsig=TERM", "--", "ffmpeg"]);
@@ -478,10 +527,9 @@ fn render_video_gpu(
     let fps = fps.clamp(24, 120);
     let (src_w, src_h) = frame_size(proj.width, proj.height, max_height);
     let layout_input = LayoutInput::of(proj);
-    let fixed = format::base_canvas(&proj.frame.aspect).is_some();
     let layout = format::export_layout(
         &layout_input,
-        if fixed { canvas_height } else { max_height },
+        format::export_out_height(&layout_input, canvas_height, max_height),
     );
     let (out_w, out_h) = (layout.out_w, layout.out_h);
     let content_size = [layout.frame.w as f32, layout.frame.h as f32];
@@ -633,12 +681,19 @@ fn render_video_gpu(
     )?;
     let _ = encoder.is_high_bit_depth();
 
-    // Load custom image/wallpaper backdrop once onto the GPU if configured.
+    // Load custom image/wallpaper backdrop once onto the GPU (pre-blurred once if configured).
     let backdrop_kind = BackdropKind::parse(&proj.backdrop.kind);
+    let mut backdrop_preblurred = false;
     if backdrop_kind == BackdropKind::Image {
         if let Some(bg_path) = proj.backdrop.image_path.as_deref() {
-            if let Some(bg_frame) = load_backdrop_rgba(Path::new(bg_path), out_w, out_h) {
+            if let Some(bg_frame) = load_backdrop_rgba(
+                Path::new(bg_path),
+                out_w,
+                out_h,
+                proj.backdrop.image_blur as f32,
+            ) {
                 comp.set_backdrop_image(bg_frame.image())?;
+                backdrop_preblurred = true;
             }
         }
     }
@@ -713,6 +768,7 @@ fn render_video_gpu(
         let local_out_ms =
             |index: u64| (index as f64 * 1000.0 / f64::from(fps) - seg_out_start_ms).max(0.0);
         let first_ms = start as f64 + local_out_ms(out_frame_idx) * seg_speed;
+        let decode_10bit = use_10bit && !multi_monitor;
         let mut video = if multi_monitor {
             None
         } else {
@@ -722,6 +778,7 @@ fn render_video_gpu(
                 source_fps,
                 count,
                 Some((src_w, src_h)),
+                decode_10bit,
             )?)
         };
         let mut monitor_decoders: Vec<SegmentDecoder> = if multi_monitor {
@@ -733,6 +790,7 @@ fn render_video_gpu(
                     source_fps,
                     count,
                     Some((src_w, src_h)),
+                    false,
                 )?);
             }
             decs
@@ -743,10 +801,11 @@ fn render_video_gpu(
             .map(|path| {
                 SegmentDecoder::open(
                     path,
-                    DecoderTiming::new(first_ms, None),
+                    DecoderTiming::new(first_ms, proj.webcam_offset_ms),
                     source_fps,
                     count,
                     None,
+                    false,
                 )
             })
             .transpose()?;
@@ -795,7 +854,11 @@ fn render_video_gpu(
                 frame_tilt: proj.frame.tilt as f32,
                 backdrop_kind,
                 backdrop_image: None,
-                backdrop_blur: proj.backdrop.image_blur as f32,
+                backdrop_blur: if backdrop_preblurred {
+                    0.0
+                } else {
+                    proj.backdrop.image_blur as f32
+                },
                 halftone: proj.backdrop.halftone,
                 grad_angle_deg: proj.backdrop.angle as f32,
                 color_a,
@@ -873,7 +936,11 @@ fn render_video_gpu(
             } else {
                 (&screen.pixels, screen.width, screen.height)
             };
-            comp.submit_frame_rgba(frame_pixels, frame_w, frame_h, &params)?;
+            if decode_10bit {
+                comp.submit_frame_rgb10a2(frame_pixels, frame_w, frame_h, &params)?;
+            } else {
+                comp.submit_frame_rgba(frame_pixels, frame_w, frame_h, &params)?;
+            }
             if out_frame_idx > 0 {
                 let index = out_frame_idx - 1;
                 let sent = comp.read_frame_rgba(encoder.input()?).with_context(|| {
@@ -1104,6 +1171,7 @@ mod tests {
                 10.0,
                 count,
                 None,
+                false,
             )?;
             let mut frame = DecodedFrame::default();
             (0..count)
@@ -1139,6 +1207,8 @@ mod tests {
                 y: 0,
                 width: 2560,
                 height: 1440,
+                logical_width: Some(2560),
+                logical_height: Some(1440),
                 video_path: "/tmp/a.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
@@ -1149,6 +1219,8 @@ mod tests {
                 y: 0,
                 width: 2560,
                 height: 1440,
+                logical_width: Some(2560),
+                logical_height: Some(1440),
                 video_path: "/tmp/b.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
