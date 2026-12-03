@@ -646,7 +646,9 @@ struct MicMeter {
     last_poll_ms: Arc<AtomicU64>,
     retry_after_ms: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
-    volumes: Mutex<Option<(Instant, AudioVolumes)>>,
+    /// The source to meter by node name; `None` for the default input.
+    target: Arc<Mutex<Option<String>>>,
+    volumes: Mutex<Option<(Instant, Option<String>, AudioVolumes)>>,
 }
 
 fn mic_block_levels(buf: &[u8], smooth_lvl: f32, smooth_pk: f32) -> (f32, f32) {
@@ -685,6 +687,7 @@ impl MicMeter {
             last_poll_ms: Arc::new(AtomicU64::new(0)),
             retry_after_ms: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(false)),
+            target: Arc::new(Mutex::new(None)),
             volumes: Mutex::new(None),
         }
     }
@@ -715,13 +718,15 @@ impl MicMeter {
         let last_poll_ms = Arc::clone(&self.last_poll_ms);
         let retry_after_ms = Arc::clone(&self.retry_after_ms);
         let running = Arc::clone(&self.running);
+        let target = Arc::clone(&self.target);
         let spawned = std::thread::Builder::new()
             .name("mic-meter".into())
             .spawn(move || {
                 let started = Self::now_ms();
-                Self::supervise(program, &level_bits, &peak_bits, &last_poll_ms);
+                let retargeted =
+                    Self::supervise(program, &level_bits, &peak_bits, &last_poll_ms, &target);
                 let ended = Self::now_ms();
-                if ended.saturating_sub(started) < MIC_METER_MIN_RUN_MS {
+                if !retargeted && ended.saturating_sub(started) < MIC_METER_MIN_RUN_MS {
                     retry_after_ms.store(ended + MIC_METER_RETRY_MS, Ordering::Relaxed);
                 }
                 level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -733,32 +738,34 @@ impl MicMeter {
         }
     }
 
+    /// Meters the target source until nobody asks, the stream stalls, or the target
+    /// changes; true in the last case, so the next read starts on the new source at once.
     fn supervise(
         program: &str,
         level_bits: &Arc<AtomicU32>,
         peak_bits: &Arc<AtomicU32>,
         last_poll_ms: &AtomicU64,
-    ) {
+        target: &Mutex<Option<String>>,
+    ) -> bool {
+        let lock_target = || {
+            target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let mine = lock_target();
         let Ok(mut child) = reaper_core::capture::pdeathsig_command(program)
-            .args([
-                "--record",
-                "--target",
-                "@DEFAULT_AUDIO_SOURCE@",
-                "--format",
-                "s16",
-                "--rate",
-                "8000",
-                "--channels",
-                "1",
-                "-",
-            ])
+            .args(["--record", "--target"])
+            .arg(mine.as_deref().unwrap_or("@DEFAULT_AUDIO_SOURCE@"))
+            .args(["--format", "s16", "--rate", "8000", "--channels", "1", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
         else {
-            return;
+            return false;
         };
+        let mut retargeted = false;
         let last_sample_ms = Arc::new(AtomicU64::new(Self::now_ms()));
         let reader = child.stdout.take().and_then(|mut stdout| {
             let level_bits = Arc::clone(level_bits);
@@ -782,6 +789,10 @@ impl MicMeter {
             loop {
                 std::thread::sleep(MIC_METER_TICK);
                 let now = Self::now_ms();
+                if lock_target() != mine {
+                    retargeted = true;
+                    break;
+                }
                 if reader.is_finished()
                     || now.saturating_sub(last_poll_ms.load(Ordering::Relaxed)) > MIC_METER_IDLE_MS
                     || now.saturating_sub(last_sample_ms.load(Ordering::Relaxed))
@@ -796,9 +807,19 @@ impl MicMeter {
         if let Some(reader) = reader {
             let _ = reader.join();
         }
+        retargeted
     }
 
-    fn read(&self, active: bool) -> (f32, f32, bool) {
+    fn read(&self, active: bool, source: Option<&str>) -> (f32, f32, bool) {
+        {
+            let mut target = self
+                .target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if target.as_deref() != source {
+                *target = source.map(str::to_string);
+            }
+        }
         if active {
             self.ensure_started();
         }
@@ -808,18 +829,18 @@ impl MicMeter {
         (lvl, pk, is_live)
     }
 
-    fn volumes(&self, probe: impl FnOnce() -> AudioVolumes) -> AudioVolumes {
+    fn volumes(&self, source: Option<&str>, probe: impl FnOnce() -> AudioVolumes) -> AudioVolumes {
         let mut cached = self
             .volumes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((at, v)) = *cached {
-            if at.elapsed() < AUDIO_VOLUME_TTL {
+        if let Some((at, ref of, v)) = *cached {
+            if at.elapsed() < AUDIO_VOLUME_TTL && of.as_deref() == source {
                 return v;
             }
         }
         let v = probe();
-        *cached = Some((Instant::now(), v));
+        *cached = Some((Instant::now(), source.map(str::to_string), v));
         v
     }
 }
@@ -890,9 +911,52 @@ fn wpctl_volume(target: &str) -> (f64, bool) {
     (vol, muted)
 }
 
-fn read_audio_level_snapshot(meter: &MicMeter, want_live: bool) -> serde_json::Value {
-    let v = meter.volumes(|| {
-        let (mic_volume, mic_muted) = wpctl_volume("@DEFAULT_AUDIO_SOURCE@");
+/// A named source's volume and mute, from `pactl` (wpctl takes only node ids). A source
+/// it cannot read counts as unmuted, so the meter still shows its level.
+fn pactl_source_volume(name: &str) -> (f64, bool) {
+    let ask = |what: &str| {
+        reaper_core::capture::pdeathsig_command("pactl")
+            .arg(what)
+            .arg(name)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let muted = ask("get-source-mute").is_some_and(|t| t.trim().ends_with("yes"));
+    let volume = ask("get-source-volume")
+        .and_then(|t| {
+            t.split_whitespace()
+                .find_map(|w| w.strip_suffix('%')?.parse::<f64>().ok())
+        })
+        .map_or(0.0, |pct| pct / 100.0);
+    (volume, muted)
+}
+
+/// A microphone named in a level request: a PipeWire node name, never anything else.
+fn meter_source(raw: &str) -> Option<&str> {
+    let ok = !raw.is_empty()
+        && raw.len() <= 255
+        && raw != "default_input"
+        && !raw.starts_with('-')
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@'));
+    ok.then_some(raw)
+}
+
+fn read_audio_level_snapshot(
+    meter: &MicMeter,
+    want_live: bool,
+    source: Option<&str>,
+) -> serde_json::Value {
+    let v = meter.volumes(source, || {
+        let (mic_volume, mic_muted) = source.map_or_else(
+            || wpctl_volume("@DEFAULT_AUDIO_SOURCE@"),
+            pactl_source_volume,
+        );
         let (system_volume, system_muted) = wpctl_volume("@DEFAULT_AUDIO_SINK@");
         AudioVolumes {
             mic_volume,
@@ -904,7 +968,7 @@ fn read_audio_level_snapshot(meter: &MicMeter, want_live: bool) -> serde_json::V
     let (mic_level, mic_peak, live) = if v.mic_muted {
         (0.0, 0.0, false)
     } else {
-        meter.read(want_live)
+        meter.read(want_live, source)
     };
     serde_json::json!({
         "mic_level": mic_level,
@@ -2580,12 +2644,18 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         (Method::Get, "/api/cameras") => json_ok(&list_cameras(), origin_ref),
         (Method::Get, "/api/audio") => json_ok(&state.ctrl.audio_inventory(), origin_ref),
         (Method::Get, "/api/audio/level") => {
-            let want_live = req
-                .url()
-                .split_once('?')
-                .is_some_and(|(_, q)| q.split('&').any(|pair| pair == "live=1"))
-                || state.ctrl.status().recording;
-            json_ok(&read_audio_level_snapshot(&state.mic_meter, want_live), origin_ref)
+            let query = req.url().split_once('?').map_or("", |(_, q)| q);
+            let want_live =
+                query.split('&').any(|pair| pair == "live=1") || state.ctrl.status().recording;
+            let asked = extract_query_param(query, "device");
+            let source = state
+                .ctrl
+                .recording_mic()
+                .or_else(|| asked.and_then(meter_source).map(str::to_string));
+            json_ok(
+                &read_audio_level_snapshot(&state.mic_meter, want_live, source.as_deref()),
+                origin_ref,
+            )
         }
         (Method::Get, "/api/wallpaper") => match detect_current_wallpaper() {
             Some(wp) => match import_backdrop_image_to_media(&wp) {
@@ -4732,9 +4802,65 @@ mod tests {
     }
 
     #[test]
+    fn the_meter_follows_the_recorded_microphone() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reaper-meter-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let log = dir.join("targets.log");
+        let fake = dir.join("pw-cat");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$3\" >> '{}'\nwhile :; do head -c 800 /dev/zero; sleep 0.05; done\n",
+                log.display()
+            ),
+        )?;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
+        let program: &'static str = Box::leak(fake.to_string_lossy().into_owned().into_boxed_str());
+        let meter = MicMeter::with_program(program);
+        let targets = || fs::read_to_string(&log).unwrap_or_default();
+        let wait_for = |want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !targets().lines().any(|l| l == want) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let _ = meter.read(true, None);
+        wait_for("@DEFAULT_AUDIO_SOURCE@");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !targets().contains("alsa_input.usb-boya") && Instant::now() < deadline {
+            let _ = meter.read(true, Some("alsa_input.usb-boya"));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            targets().lines().collect::<Vec<_>>(),
+            ["@DEFAULT_AUDIO_SOURCE@", "alsa_input.usb-boya"],
+            "the meter moves to the recorded microphone without backing off"
+        );
+        meter.last_poll_ms.store(0, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while meter.running.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn only_node_names_reach_the_meter() {
+        assert_eq!(
+            meter_source("alsa_input.usb-BOYA_mic-00.analog-stereo"),
+            Some("alsa_input.usb-BOYA_mic-00.analog-stereo")
+        );
+        for bad in ["", "default_input", "--volume=9", "a b", "a;b", "x/../y"] {
+            assert_eq!(meter_source(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn mic_meter_backs_off_when_the_recorder_is_missing() {
         let meter = MicMeter::with_program("reaper-test-no-such-pw-cat");
-        let (lvl, pk, _) = meter.read(true);
+        let (lvl, pk, _) = meter.read(true, None);
         assert_eq!((lvl, pk), (0.0, 0.0));
         let deadline = Instant::now() + Duration::from_secs(5);
         while meter.running.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -4745,7 +4871,7 @@ mod tests {
             "meter thread must exit"
         );
         assert!(meter.retry_after_ms.load(Ordering::Relaxed) > MicMeter::now_ms());
-        let (_, _, live) = meter.read(true);
+        let (_, _, live) = meter.read(true, None);
         assert!(!live, "a failing recorder is not respawned on every poll");
         assert!(!meter.running.load(Ordering::SeqCst));
     }
@@ -4764,7 +4890,7 @@ mod tests {
             }
         };
         for _ in 0..5 {
-            let v = meter.volumes(probe);
+            let v = meter.volumes(None, probe);
             assert_eq!(v.mic_volume, 0.5);
         }
         assert_eq!(calls.get(), 1);
