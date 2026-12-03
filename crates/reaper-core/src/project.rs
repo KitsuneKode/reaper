@@ -73,6 +73,10 @@ pub struct FrameStyle {
     pub browser_bar: bool,
     #[serde(default)]
     pub tilt: f64,
+    /// `"follow"` crops a window of the recording that tracks the cursor and zooms;
+    /// anything else fits the whole recording inside the canvas.
+    #[serde(default)]
+    pub reframe: String,
 }
 
 impl Default for FrameStyle {
@@ -85,6 +89,7 @@ impl Default for FrameStyle {
             aspect: "auto".into(),
             browser_bar: false,
             tilt: 0.0,
+            reframe: String::new(),
         }
     }
 }
@@ -139,6 +144,9 @@ pub struct WebcamConfig {
     pub bg_blur: f64,
     #[serde(default)]
     pub keyframes: Vec<WebcamKeyframe>,
+    /// `"stack"` puts the camera in a panel above the screen; anything else is a bubble.
+    #[serde(default)]
+    pub layout: String,
 }
 
 fn default_webcam_shape() -> String {
@@ -173,6 +181,7 @@ impl Default for WebcamConfig {
             crop_y: 0.0,
             bg_blur: 0.0,
             keyframes: Vec::new(),
+            layout: String::new(),
         }
     }
 }
@@ -355,6 +364,12 @@ pub struct VideoProject {
     pub monitor_transition_ms: u64,
     #[serde(default)]
     pub telemetry: Option<TelemetrySidecar>,
+    /// Output format id from the studio (`"reels"`, `"youtube-4k"`, …); sets the safe area.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Whether exports carry the "Shot on REAPER" mark; unset means on.
+    #[serde(default)]
+    pub watermark: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

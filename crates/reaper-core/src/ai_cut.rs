@@ -675,6 +675,8 @@ mod tests {
             monitor_switches: vec![],
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         apply_agent_patch(
             &mut proj,

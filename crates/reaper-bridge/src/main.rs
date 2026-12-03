@@ -2483,6 +2483,8 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         monitor_switches: Vec::new(),
                         monitor_transition_ms: 320,
                         telemetry: None,
+                        format: None,
+                        watermark: None,
                     };
                     if spec.auto_cut {
                         if let Ok(rep) = analyze_video_project(&proj, &AnalyzeOptions::default()) {

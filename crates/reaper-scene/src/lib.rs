@@ -690,6 +690,124 @@ pub fn evaluate_frame(
     }
 }
 
+pub const REFRAME_STEP_MS: f64 = 20.0;
+const REFRAME_ZOOM_ENGAGE: f64 = 0.2;
+const REFRAME_DEAD_ZONE: f64 = 0.18;
+
+/// Where a reframed (cropped) view looks over time: the cursor, or the zoom target once a
+/// zoom engages, with a dead zone so small moves don't pan, smoothed by
+/// [`SCREEN_ZOOM_SPRING`]. Integrated at a fixed 20 ms step from the trim start, so the
+/// preview (`src/lib/reframe.ts`) and both exporters read identical centres at any time.
+#[derive(Debug, Clone, Default)]
+pub struct ReframeTrack {
+    start_ms: f64,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+}
+
+impl ReframeTrack {
+    /// `view` is the share of the recording the crop shows; `(1, 1)` builds an empty track.
+    pub fn build(
+        start_ms: u64,
+        end_ms: u64,
+        zooms: &[SceneZoom],
+        samples: &[SceneCursorSample],
+        view: (f64, f64),
+    ) -> Self {
+        let start = start_ms as f64;
+        if view.0 >= 1.0 - 1e-9 && view.1 >= 1.0 - 1e-9 {
+            return Self {
+                start_ms: start,
+                ..Self::default()
+            };
+        }
+        let target = |t: f64| {
+            let (s, zx, zy) = evaluate_zoom_target(t, zooms);
+            let (cx, cy) = if samples.is_empty() {
+                (0.5, 0.5)
+            } else {
+                let (x, y, _) = sample_cursor(t, samples, false);
+                (x, y)
+            };
+            let e = ((s - 1.0) / REFRAME_ZOOM_ENGAGE).clamp(0.0, 1.0);
+            (cx + (zx - cx) * e, cy + (zy - cy) * e, e)
+        };
+        let clamp_axis = |v: f64, span: f64| v.clamp(span / 2.0, 1.0 - span / 2.0);
+        let follow = |anchor: f64, target: f64, dead: f64| {
+            if target > anchor + dead {
+                target - dead
+            } else if target < anchor - dead {
+                target + dead
+            } else {
+                anchor
+            }
+        };
+        let steps =
+            ((end_ms.saturating_sub(start_ms)) as f64 / REFRAME_STEP_MS).ceil() as usize + 1;
+        let (tx, ty, _) = target(start);
+        let mut anchor = (clamp_axis(tx, view.0), clamp_axis(ty, view.1));
+        let mut sx = SpringState::new(anchor.0);
+        let mut sy = SpringState::new(anchor.1);
+        let mut xs = Vec::with_capacity(steps);
+        let mut ys = Vec::with_capacity(steps);
+        xs.push(anchor.0);
+        ys.push(anchor.1);
+        let dt = REFRAME_STEP_MS / 1000.0;
+        for i in 1..steps {
+            let (tx, ty, e) = target(start + i as f64 * REFRAME_STEP_MS);
+            anchor = (
+                clamp_axis(
+                    follow(anchor.0, tx, view.0 * REFRAME_DEAD_ZONE * (1.0 - e)),
+                    view.0,
+                ),
+                clamp_axis(
+                    follow(anchor.1, ty, view.1 * REFRAME_DEAD_ZONE * (1.0 - e)),
+                    view.1,
+                ),
+            );
+            xs.push(clamp_axis(
+                sx.step(anchor.0, SCREEN_ZOOM_SPRING, dt),
+                view.0,
+            ));
+            ys.push(clamp_axis(
+                sy.step(anchor.1, SCREEN_ZOOM_SPRING, dt),
+                view.1,
+            ));
+        }
+        Self {
+            start_ms: start,
+            xs,
+            ys,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.xs.is_empty()
+    }
+
+    /// Centre of the crop in recording-normalized coordinates at source time `t_ms`.
+    pub fn at(&self, t_ms: f64) -> (f64, f64) {
+        let n = self.xs.len();
+        if n == 0 {
+            return (0.5, 0.5);
+        }
+        let f = ((t_ms - self.start_ms) / REFRAME_STEP_MS).clamp(0.0, (n - 1) as f64);
+        let i = (f.floor() as usize).min(n - 1);
+        let j = (i + 1).min(n - 1);
+        let u = f - i as f64;
+        (
+            self.xs[i] + (self.xs[j] - self.xs[i]) * u,
+            self.ys[i] + (self.ys[j] - self.ys[i]) * u,
+        )
+    }
+
+    /// The crop as `[left, top, width, height]` of the recording at `t_ms`.
+    pub fn view_rect(&self, t_ms: f64, view: (f64, f64)) -> [f64; 4] {
+        let (cx, cy) = self.at(t_ms);
+        [cx - view.0 / 2.0, cy - view.1 / 2.0, view.0, view.1]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,5 +1067,82 @@ mod tests {
         assert_eq!(edl.speed_at_source_ms(3_000.0), 4.0);
         assert_eq!(edl.speed_at_source_ms(9_000.0), 2.0);
         assert_eq!(edl.speed_at_source_ms(500.0), 1.0);
+    }
+
+    #[test]
+    fn reframe_track_matches_golden_probes_shared_with_the_preview() {
+        #[derive(Deserialize)]
+        struct Probe {
+            t_ms: f64,
+            x: f64,
+            y: f64,
+        }
+        #[derive(Deserialize)]
+        struct Case {
+            start_ms: u64,
+            end_ms: u64,
+            view: (f64, f64),
+            zooms: Vec<SceneZoom>,
+            samples: Vec<SceneCursorSample>,
+            probes: Vec<Probe>,
+        }
+        #[derive(Deserialize)]
+        struct Fixture {
+            reframe: Vec<Case>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../../tests/fixtures/format-golden.json"))
+                .expect("format golden parses");
+        assert!(!fixture.reframe.is_empty());
+        for case in &fixture.reframe {
+            let track = ReframeTrack::build(
+                case.start_ms,
+                case.end_ms,
+                &case.zooms,
+                &case.samples,
+                case.view,
+            );
+            for p in &case.probes {
+                let (x, y) = track.at(p.t_ms);
+                assert!((x - p.x).abs() < 1e-9, "x at {}: {x} vs {}", p.t_ms, p.x);
+                assert!((y - p.y).abs() < 1e-9, "y at {}: {y} vs {}", p.t_ms, p.y);
+            }
+        }
+    }
+
+    #[test]
+    fn reframe_follows_the_cursor_smoothly_and_stays_inside_the_recording() {
+        let samples: Vec<SceneCursorSample> = (0..=40)
+            .map(|i| SceneCursorSample {
+                t_ms: i * 100,
+                x: if i < 20 { 0.1 } else { 0.95 },
+                y: 0.5,
+                clicked: false,
+                shape: None,
+            })
+            .collect();
+        let view = (0.316, 1.0);
+        let track = ReframeTrack::build(0, 4000, &[], &samples, view);
+        let (x0, _) = track.at(0.0);
+        assert!(
+            (x0 - view.0 / 2.0).abs() < 1e-12,
+            "starts clamped at the left edge"
+        );
+        let mut prev = x0;
+        let mut max_step: f64 = 0.0;
+        for t in (0..=4000).step_by(20) {
+            let (x, y) = track.at(f64::from(t));
+            assert!(x >= view.0 / 2.0 - 1e-12 && x <= 1.0 - view.0 / 2.0 + 1e-12);
+            assert!((y - 0.5).abs() < 1e-12);
+            max_step = max_step.max((x - prev).abs());
+            prev = x;
+        }
+        let (x_end, _) = track.at(4000.0);
+        assert!(
+            (x_end - (1.0 - view.0 / 2.0)).abs() < 0.01,
+            "settles on the right: {x_end}"
+        );
+        assert!(max_step < 0.05, "no jump between 20 ms steps: {max_step}");
+        assert!(ReframeTrack::build(0, 4000, &[], &samples, (1.0, 1.0)).is_empty());
     }
 }

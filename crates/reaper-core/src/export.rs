@@ -1193,6 +1193,8 @@ mod tests {
             monitor_switches: vec![],
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         let opts = ExportOptions {
             preset: ExportPreset::Sharp,
@@ -1293,6 +1295,8 @@ mod tests {
             monitor_switches: vec![],
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         let opts = ExportOptions {
             preset: ExportPreset::Share,
@@ -1417,6 +1421,8 @@ mod tests {
             monitor_switches: vec![],
             monitor_transition_ms: 320,
             telemetry: None,
+            format: None,
+            watermark: None,
         };
         let opts = ExportOptions {
             preset: ExportPreset::Share,
