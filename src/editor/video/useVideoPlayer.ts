@@ -13,7 +13,14 @@ import { effectiveWatermark } from "../../lib/watermark";
 import { drawVideoComposite, onBackdropImageReady } from "../composite";
 import { SHUTTLE_MAX } from "./constants";
 import { shouldForgetPlayhead } from "./projectEdits";
-import { frameStepTarget, nextShuttle, reverseTarget } from "./timeline";
+import {
+  frameStepTarget,
+  mediaPlaybackRate,
+  mixDriftCorrection,
+  monitorTrackMs,
+  nextShuttle,
+  reverseStepTarget,
+} from "./timeline";
 
 export type HoldSource = "space" | "pointer";
 
@@ -30,8 +37,8 @@ const OSD_MS = 900;
 const SPINNER_DELAY_MS = 300;
 const HOLD_RATE = 2;
 const WEBCAM_RESEEK_S = 0.15;
-const WEBCAM_NUDGE_PER_S = 4;
-const WEBCAM_NUDGE_MAX = 0.25;
+const WEBCAM_NUDGE_PER_S = 6;
+const WEBCAM_NUDGE_MAX = 0.5;
 const WEBCAM_TAIL_S = 0.05;
 const REVERSE_SAFETY_MS = 250;
 const REVERSE_MAX_STEP_MS = 250;
@@ -43,13 +50,16 @@ export interface ShuttleState {
 
 const IDLE_SHUTTLE: ShuttleState = { dir: 0, rate: 1 };
 
-function eachMonitor(videos: MonitorVideos, fn: (v: HTMLVideoElement, name: string) => void) {
-  for (const [name, v] of Object.entries(videos)) if (v) fn(v, name);
-}
-
-function monitorTrackMs(project: VideoProject, name: string, sourceMs: number): number {
-  const offset = project.monitor_tracks?.find((t) => t.name === name)?.first_frame_offset_ms ?? 0;
-  return Math.max(0, sourceMs - offset);
+function eachMonitor(
+  videos: MonitorVideos,
+  project: Pick<VideoProject, "monitor_tracks">,
+  sourceMs: number,
+  fn: (v: HTMLVideoElement, trackMs: number) => void,
+) {
+  const tracks = new Map(project.monitor_tracks?.map((t) => [t.name, t]));
+  for (const [name, v] of Object.entries(videos)) {
+    if (v) fn(v, monitorTrackMs(sourceMs, tracks.get(name)));
+  }
 }
 
 function playQuietly(el: HTMLMediaElement) {
@@ -139,9 +149,15 @@ function nextFrameMs(
     const at = presentedMs ?? vid.currentTime * 1000;
     const skipped = skipCutAt(at, p.trim.cuts);
     if (skipped !== at) vid.currentTime = skipped / 1000;
-    return skipped;
+    return { ms: skipped, jumped: skipped !== at };
   }
-  return skipCutAt(from + Math.min(64, dt) * rate, p.trim.cuts);
+  return { ms: skipCutAt(from + Math.min(64, dt) * rate, p.trim.cuts), jumped: false };
+}
+
+/** The screen frame on display, or -1 while the screen is still seeking to it. */
+function screenShownMs(vid: HTMLVideoElement | null, presentedMs: number | undefined) {
+  if (presentedMs !== undefined) return presentedMs;
+  return vid && !vid.seeking && !vid.paused ? vid.currentTime * 1000 : -1;
 }
 
 type FrameTick = (now: number, presentedMs?: number) => void;
@@ -218,6 +234,7 @@ export function useVideoPlayer({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const mixAudioRef = useRef<HTMLAudioElement>(null);
+  const mixRateRef = useRef(1);
   const webcamVideoRef = useRef<HTMLVideoElement>(null);
   const pipVideoRef = useRef<HTMLVideoElement>(null);
   const monitorVideosRef = useRef<MonitorVideos>({});
@@ -275,7 +292,10 @@ export function useVideoPlayer({
     const a = mixAudioRef.current;
     if (!a || !mixActiveRef.current || a.readyState < 1) return;
     const target = sourceToOutputMs(sourceMs, projectRef.current.trim) / 1000;
-    if (force || Math.abs(a.currentTime - target) > 0.12) a.currentTime = target;
+    const { reseek, factor } = mixDriftCorrection((a.currentTime - target) * 1000);
+    if (force || reseek) a.currentTime = target;
+    const rate = mixRateRef.current * (force || reseek ? 1 : factor);
+    if (Math.abs(a.playbackRate - rate) > 1e-4) a.playbackRate = rate;
   }, []);
 
   const setPlayingBoth = useCallback((next: boolean) => {
@@ -295,9 +315,8 @@ export function useVideoPlayer({
       playheadRef.current = clamped;
       const vid = videoRef.current;
       if (vid && vid.readyState >= 1) vid.currentTime = clamped / 1000;
-      const curProj = projectRef.current;
-      eachMonitor(monitorVideosRef.current, (mv, name) => {
-        if (mv.readyState >= 1) mv.currentTime = monitorTrackMs(curProj, name, clamped) / 1000;
+      eachMonitor(monitorVideosRef.current, projectRef.current, clamped, (mv, trackMs) => {
+        if (mv.readyState >= 1) mv.currentTime = trackMs / 1000;
       });
       alignWebcam(webcamVideoRef.current, projectRef.current.camera_sync, clamped, 0.001);
       syncMixAudio(clamped, true);
@@ -327,9 +346,11 @@ export function useVideoPlayer({
   const playbackRate = useCallback((speed?: number) => {
     const p = projectRef.current;
     const baseSpeed = speed ?? speedAtSourceMs(playheadRef.current, p.trim);
-    const base = holdRef.current.active ? HOLD_RATE : baseSpeed;
-    const s = shuttleRef.current;
-    return s.dir > 0 ? base * s.rate : base;
+    return mediaPlaybackRate(
+      baseSpeed,
+      holdRef.current.active ? HOLD_RATE : null,
+      shuttleRef.current,
+    );
   }, []);
 
   const togglePlay = useCallback(() => {
@@ -350,7 +371,7 @@ export function useVideoPlayer({
         vid.muted =
           mutedRef.current || mixActiveRef.current || voiceMuteRef.current || soloMuteRef.current;
       }
-      eachMonitor(monitorVideosRef.current, (mv) => {
+      eachMonitor(monitorVideosRef.current, projectRef.current, playheadRef.current, (mv) => {
         mv.playbackRate = rate;
         mv.muted = true;
       });
@@ -361,7 +382,8 @@ export function useVideoPlayer({
       }
       const mix = mixAudioRef.current;
       if (mix) {
-        mix.playbackRate = rate / Math.max(0.25, speed);
+        mixRateRef.current = rate / Math.max(0.25, speed);
+        mix.playbackRate = mixRateRef.current;
         mix.volume = volumeRef.current;
         mix.muted = mutedRef.current || !mixActiveRef.current || voiceMuteRef.current;
       }
@@ -432,7 +454,7 @@ export function useVideoPlayer({
       const now = performance.now();
       const dt = Math.min(REVERSE_MAX_STEP_MS, now - last);
       last = now;
-      const wanted = reverseTarget(playheadRef.current - dt * s.rate * trim.speed, trim.cuts);
+      const wanted = reverseStepTarget(playheadRef.current, dt, s.rate, trim);
       const landed = seekTo(Math.max(trim.start_ms, wanted));
       if (landed <= trim.start_ms) {
         finish(true);
@@ -612,7 +634,7 @@ export function useVideoPlayer({
     if (!playing) {
       vid?.pause();
       mix?.pause();
-      eachMonitor(monitors, (mv) => mv.pause());
+      eachMonitor(monitors, projectRef.current, 0, (mv) => mv.pause());
       recordedWebcam(webcamVideoRef.current)?.pause();
       return;
     }
@@ -627,8 +649,8 @@ export function useVideoPlayer({
       syncMixAudio(at);
       playQuietly(mix);
     }
-    eachMonitor(monitors, (mv, name) => {
-      alignMedia(mv, monitorTrackMs(curProj, name, at), 120);
+    eachMonitor(monitors, projectRef.current, at, (mv, trackMs) => {
+      alignMedia(mv, trackMs, 120);
       playQuietly(mv);
     });
   }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio, playbackRate]);
@@ -641,24 +663,41 @@ export function useVideoPlayer({
     const vid = videoRef.current;
     let cancel: (() => void) | null = null;
     let last = performance.now();
+    let cameraWaitsFor: number | null = null;
     const tick: FrameTick = (now, presentedMs) => {
       const p = projectRef.current;
       const segSpeed = speedAtSourceMs(playheadRef.current, p.trim);
       const rate = playbackRate(segSpeed);
       const vidEl = videoRef.current;
       if (vidEl && Math.abs(vidEl.playbackRate - rate) > 0.01) applyMediaRate(segSpeed);
-      const next = nextFrameMs(p, vidEl, playheadRef.current, now - last, rate, presentedMs);
+      const { ms: next, jumped } = nextFrameMs(
+        p,
+        vidEl,
+        playheadRef.current,
+        now - last,
+        rate,
+        presentedMs,
+      );
       last = now;
+      if (jumped) cameraWaitsFor = next;
+      else if (cameraWaitsFor !== null && screenShownMs(vidEl, presentedMs) > cameraWaitsFor)
+        cameraWaitsFor = null;
       if (next >= p.trim.end_ms) {
         stopAtEnd(p.trim.end_ms);
         return;
       }
       playheadRef.current = next;
       syncMixAudio(next);
-      eachMonitor(monitorVideosRef.current, (mv, name) => {
-        if (mv.readyState >= 1) alignMedia(mv, monitorTrackMs(p, name, next), 150);
+      eachMonitor(monitorVideosRef.current, p, next, (mv, trackMs) => {
+        if (mv.readyState >= 1) alignMedia(mv, trackMs, 150);
       });
-      followWebcam(webcamVideoRef.current, p.camera_sync, next, rate, vidEl?.seeking);
+      followWebcam(
+        webcamVideoRef.current,
+        p.camera_sync,
+        next,
+        rate,
+        cameraWaitsFor !== null || Boolean(vidEl?.seeking),
+      );
       renderAt(next);
       syncUi(next);
       schedule();

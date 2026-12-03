@@ -14,7 +14,7 @@ struct Uniforms {
     webcam_rect: vec4<f32>,     // x, y, w, h in output pixels
     webcam_flags: vec4<f32>,    // enabled, mirror, border, crop_zoom
     webcam_crop: vec4<f32>,     // crop_x, crop_y, shadow_strength, corner_radius_px
-    webcam_fx: vec4<f32>,       // opacity (0..1), bg_blur (0..1), dip_black (0..1), unused
+    webcam_fx: vec4<f32>,       // opacity (0..1), bg_blur (0..1), dip_black (0..1), output px per preview px
     hud_rect: vec4<f32>,
     caption_rect: vec4<f32>,
     hud_alpha: f32,
@@ -453,10 +453,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let half_size = u.webcam_rect.zw * 0.5;
         let rel = px - (u.webcam_rect.xy + half_size);
         let radius_wc = min(u.webcam_crop.w, min(half_size.x, half_size.y));
-        // The shadow and rim are drawn at 1080p sizes and scale with the output (webcam_fx.w).
-        let wc_unit = max(u.webcam_fx.w, 0.25);
-        let shadow_dist = sd_rounded_box(rel - vec2<f32>(0.0, 8.0 * wc_unit), half_size, radius_wc);
-        color *= 1.0 - u.scene_alpha * wc_opacity * u.webcam_crop.z * (1.0 - smoothstep(-24.0 * wc_unit, 24.0 * wc_unit, shadow_dist));
+        let k = max(u.webcam_fx.w, 0.01);
+        let shadow_dist = sd_rounded_box(rel - vec2<f32>(0.0, 8.0 * k), half_size, radius_wc);
+        color *= 1.0 - u.scene_alpha * wc_opacity * u.webcam_crop.z * (1.0 - smoothstep(-24.0 * k, 24.0 * k, shadow_dist));
         let dist = sd_rounded_box(rel, half_size, radius_wc);
         let coverage = clamp(0.5 - dist, 0.0, 1.0);
         if (coverage > 0.0) {
@@ -494,7 +493,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let face_alpha = coverage * u.scene_alpha * wc_opacity;
             color = mix(color, vec3<f32>(21.0, 21.0, 23.0) / 255.0, face_alpha);
             color = mix(color, camera.rgb, camera.a * face_alpha);
-            let rim = coverage - clamp(0.5 - (dist + max(1.5 * wc_unit, 1.0)), 0.0, 1.0);
+            let rim = coverage - clamp(0.5 - (dist + 1.5 * k), 0.0, 1.0);
             color = mix(color, vec3<f32>(1.0), rim * 0.22 * u.webcam_flags.z * u.scene_alpha * wc_opacity);
         }
     }
@@ -502,21 +501,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (dip_black > 0.001) {
         color = mix(color, vec3<f32>(0.0), dip_black);
     }
-    if (u.hud_alpha > 0.0) {
+    let hud_alpha = u.hud_alpha * u.scene_alpha;
+    if (hud_alpha > 0.0) {
         let uv = (px - u.hud_rect.xy) / max(u.hud_rect.zw, vec2<f32>(1e-4));
         if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
             // The pill texture stores premultiplied RGBA so filtered edges stay clean.
             let pill = textureSampleLevel(hud_tex, frame_samp, uv, 0.0);
-            let hud_a = u.hud_alpha * u.scene_alpha;
-            color = color * (1.0 - pill.a * hud_a) + pill.rgb * hud_a;
+            color = color * (1.0 - pill.a * hud_alpha) + pill.rgb * hud_alpha;
         }
     }
-    if (u.caption_alpha > 0.0) {
+    let caption_alpha = u.caption_alpha * u.scene_alpha;
+    if (caption_alpha > 0.0) {
         let uv = (px - u.caption_rect.xy) / max(u.caption_rect.zw, vec2<f32>(1e-4));
         if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
             let cap = textureSampleLevel(caption_tex, frame_samp, uv, 0.0);
-            let cap_a = u.caption_alpha * u.scene_alpha;
-            color = color * (1.0 - cap.a * cap_a) + cap.rgb * cap_a;
+            color = color * (1.0 - cap.a * caption_alpha) + cap.rgb * caption_alpha;
         }
     }
     if (u.wm_params.x > 0.5) {

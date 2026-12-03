@@ -54,8 +54,24 @@ Platforms change these often. Each limit and its sentence live on one preset in
   (`ReframeTrack` in `reaper-scene`, `src/lib/reframe.ts`).
 - **Fit** shows the whole recording, letterboxed over the backdrop.
 
-The fallback follows the same track. It uses ffmpeg `sendcmd` driving a `crop` filter, with
-one command per output frame whose crop moves.
+## One render plan
+
+Both exporters read one `RenderPlan` (`crates/reaper-core/src/render_plan.rs`): for every
+output frame, the source moment, the reframe slice, the zoom inside it, the cursor and the
+camera's read. The GPU export samples the recording with it; the ffmpeg fallback turns it
+into one `crop@view` command per output frame whose view changes (via `sendcmd`), scaled to
+the frame, so Follow tracking and zooms land on the same rectangle. The fallback draws the
+browser bar from the compositor's recipe as a still, and the cursor (shape, size, click,
+idle fade, ripple, motion blur) as a gray + alpha layer streamed to ffmpeg, painted on the
+CPU from the compositor's shapes (`cursor_paint.rs`). In the parity test the two land within
+4/255 on geometry and 0.11 px on the cursor.
+
+The fallback still leaves out 3D tilt, the halftone backdrop, the keystroke overlay,
+switching between monitors, and the camera's motion, border, crop zoom and background blur
+(`fallback_gaps`). When an export would run on the fallback (no GPU worker, or the worker
+exits with status 3 because it found no usable GPU) and the project uses any of them, the
+bridge answers 409 with the list and renders nothing; the studio asks, and exports again
+with `accept_fallback_gaps` once the person agrees.
 
 ## Safe areas
 
@@ -68,7 +84,7 @@ inset. The ffmpeg fallback burns captions with libass using the bundled Geist an
 placement rules (`subtitle_force_style`), so they land within a few pixels of the GPU export;
 its box has square corners. Cut transitions (fade dips to black, dissolve shows the backdrop)
 run in all three renderers and in every format; the fallback ramps them linearly where the
-others ease them, and it does not do the zoom punch at cuts. The insets (`safe_insets` / `safeInsets`) approximate each app's current
+others ease them. The insets (`safe_insets` / `safeInsets`) approximate each app's current
 layout. They are not published numbers.
 
 ## Webcam layouts
