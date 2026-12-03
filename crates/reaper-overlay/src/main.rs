@@ -724,6 +724,12 @@ fn unpark(win: &ApplicationWindow, pos: &Rc<Cell<Option<PillPos>>>, saved: Parke
     pos.set(saved.pos);
     if let Some(m) = saved.monitor_connector.as_deref().and_then(monitor_named) {
         move_pill_to_monitor(win, pos, &m);
+    } else {
+        let Some(m) = pointer_gdk_monitor().or_else(|| gdk_monitors().into_iter().next()) else {
+            return;
+        };
+        pos.set(None);
+        move_pill_to_monitor(win, pos, &m);
     }
     place_pill(win, pos.get());
     if saved.hidden {
@@ -3878,6 +3884,7 @@ fn build_ui(
         let stop = Rc::clone(&stop_record);
         let client = Rc::clone(&client);
         let state = Rc::clone(&state);
+        let parked = Rc::clone(&parked);
         let path = pos_path.clone();
         display
             .monitors()
@@ -3886,6 +3893,22 @@ fn build_ui(
                     return;
                 }
                 if let Ok(marker) = fs::read_to_string(runtime_dir().join("recording.active")) {
+                    if let Some(win) = win.upgrade().filter(WidgetExt::is_visible) {
+                        let bound =
+                            LayerShell::monitor(&win).and_then(|monitor| monitor.connector());
+                        let bound_was_removed =
+                            bound.is_none_or(|connector| monitor_named(&connector).is_none());
+                        if bound_was_removed {
+                            let mut parked = parked.borrow_mut();
+                            if parked.is_none() {
+                                *parked = apply_parking(&win, &pos, &park::Park::Hide);
+                            }
+                            if let Some(saved) = parked.as_mut() {
+                                saved.hidden = true;
+                            }
+                            win.set_visible(false);
+                        }
+                    }
                     if let Some(connector) =
                         marker.split('\t').nth(6).filter(|name| !name.is_empty())
                     {
