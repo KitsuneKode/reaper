@@ -16,7 +16,9 @@ const repoLink = (path = ""): string | null => (PUBLISHED ? `${REPO_URL}${path}`
 /** The release version, read from the repo's package.json when the site builds. */
 function releaseVersion(): string {
   const file = join(process.cwd(), "..", "package.json");
-  const { version } = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown };
+  const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+  const version =
+    typeof parsed === "object" && parsed !== null && "version" in parsed ? parsed.version : undefined;
   if (typeof version !== "string" || version === "") {
     throw new Error(`${file} has no version string`);
   }
