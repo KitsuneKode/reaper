@@ -119,7 +119,9 @@ function BackdropGroup({ project, edits, tasks }: InspectorContext) {
           max={1}
           step={0.02}
           value={backdrop.image_blur ?? 0}
-          onChange={(v) => edits.updateProject({ backdrop: { ...backdrop, image_blur: v } })}
+          onChange={(v) =>
+            edits.updateProject({ backdrop: { ...backdrop, image_blur: v } }, "backdrop:image_blur")
+          }
           format={(v) => `${Math.round(v * 100)}%`}
         />
       )}
@@ -457,7 +459,7 @@ function DisplaysGroup({ view, edits }: InspectorContext) {
         max={800}
         step={20}
         value={view.monitorTransitionMs}
-        onChange={(v) => edits.updateProject({ monitor_transition_ms: v })}
+        onChange={(v) => edits.updateProject({ monitor_transition_ms: v }, "monitor_transition_ms")}
         format={(v) => (v === 0 ? "Cut" : `${v} ms`)}
       />
     </InspectorGroup>

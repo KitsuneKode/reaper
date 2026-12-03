@@ -12,10 +12,11 @@ import { buildSubtitles, type SubtitleFormat, subtitleEntries } from "../../lib/
 import { DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
 import type { EditorNote } from "./ExportControls";
 import { uniqueCuts } from "./projectEdits";
+import type { UpdateProject } from "./useVideoHistory";
 
 interface TaskDeps {
   projectRef: RefObject<VideoProject>;
-  updateProject: (patch: Partial<VideoProject>) => void;
+  updateProject: UpdateProject;
   showNote: (note: EditorNote) => void;
   bumpMix: () => void;
 }

@@ -16,6 +16,7 @@ import {
 import {
   applyVideoPatch,
   cutsWithPauseAt,
+  fieldsKey,
   insertZoom,
   retimeCue,
   trimAtPlayhead,
@@ -26,11 +27,12 @@ import {
 import { markerStopsOf } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
 import type { ZoomSelection } from "./useZoomSelection";
+import type { UpdateProject } from "./useVideoHistory";
 
 interface EditsDeps {
   player: VideoPlayer;
   selection: ZoomSelection;
-  updateProject: (patch: Partial<VideoProject>) => void;
+  updateProject: UpdateProject;
   onFocusMotion: () => void;
 }
 
@@ -98,7 +100,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       const next = projectRef.current.zooms
         .map((z) => (z.id === id ? { ...z, start_ms, end_ms, auto: false } : z))
         .toSorted((a, b) => a.start_ms - b.start_ms);
-      updateProject({ zooms: next });
+      updateProject({ zooms: next }, `zoom:${id}:range`);
     },
     [projectRef, updateProject],
   );
@@ -145,7 +147,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
         ramps.push(r.id === id ? { ...r, ...patch } : r);
       }
       ramps.sort((a, b) => a.start_ms - b.start_ms);
-      updateProject({ trim: { ...trim, speed_ramps: ramps } });
+      updateProject({ trim: { ...trim, speed_ramps: ramps } }, fieldsKey(`ramp:${id}`, patch));
     },
     [projectRef, updateProject],
   );
@@ -188,16 +190,22 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       const cues = (projectRef.current.captions ?? [])
         .map((c) => (c.id === id ? retimeCue(c, start_ms, end_ms) : c))
         .toSorted((a, b) => a.start_ms - b.start_ms);
-      updateProject({ captions: cues });
+      updateProject({ captions: cues }, `caption:${id}:range`);
     },
     [projectRef, updateProject],
   );
 
   const updateCaptionStyle = useCallback(
     (patch: Partial<CaptionStyle>) => {
-      updateProject({
-        caption_style: { ...(projectRef.current.caption_style ?? DEFAULT_CAPTION_STYLE), ...patch },
-      });
+      updateProject(
+        {
+          caption_style: {
+            ...(projectRef.current.caption_style ?? DEFAULT_CAPTION_STYLE),
+            ...patch,
+          },
+        },
+        fieldsKey("caption_style", patch),
+      );
     },
     [projectRef, updateProject],
   );
@@ -210,7 +218,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
         keyframes.push(kf.id === id ? { ...kf, start_ms, end_ms } : kf);
       }
       keyframes.sort((a, b) => a.start_ms - b.start_ms);
-      updateProject({ webcam: { ...wc, keyframes } });
+      updateProject({ webcam: { ...wc, keyframes } }, `camera:${id}:range`);
     },
     [projectRef, updateProject],
   );
@@ -269,7 +277,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       const p = projectRef.current;
       const trim = trimEdgeAt(side, ms, p.trim, p.duration_ms);
       if (!trim) return;
-      updateProject({ trim });
+      updateProject({ trim }, `trim:${side}`);
       seekTo(side === "start" ? trim.start_ms : trim.end_ms);
     },
     [projectRef, seekTo, updateProject],
@@ -321,9 +329,10 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
     (patch: Partial<ZoomKeyframe>) => {
       const id = selectedIdRef.current;
       if (!id) return;
-      updateProject({
-        zooms: projectRef.current.zooms.map((z) => (z.id === id ? { ...z, ...patch } : z)),
-      });
+      updateProject(
+        { zooms: projectRef.current.zooms.map((z) => (z.id === id ? { ...z, ...patch } : z)) },
+        fieldsKey(`zoom:${id}`, patch),
+      );
     },
     [projectRef, selectedIdRef, updateProject],
   );
@@ -336,7 +345,10 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
 
   const updateWebcam = useCallback(
     (patch: Partial<WebcamConfig>) =>
-      updateProject({ webcam: { ...(projectRef.current.webcam ?? DEFAULT_WEBCAM), ...patch } }),
+      updateProject(
+        { webcam: { ...(projectRef.current.webcam ?? DEFAULT_WEBCAM), ...patch } },
+        fieldsKey("webcam", patch),
+      ),
     [projectRef, updateProject],
   );
 
@@ -359,16 +371,22 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
 
   const updateAudioMix = useCallback(
     (patch: Partial<AudioMixConfig>) =>
-      updateProject({
-        audio_mix: { ...(projectRef.current.audio_mix ?? DEFAULT_AUDIO_MIX), ...patch },
-        preview_audio_path: null,
-      }),
+      updateProject(
+        {
+          audio_mix: { ...(projectRef.current.audio_mix ?? DEFAULT_AUDIO_MIX), ...patch },
+          preview_audio_path: null,
+        },
+        fieldsKey("audio_mix", patch),
+      ),
     [projectRef, updateProject],
   );
 
   const updateFrame = useCallback(
     (patch: Partial<FrameStyle>) =>
-      updateProject({ frame: { ...projectRef.current.frame, ...patch } }),
+      updateProject(
+        { frame: { ...projectRef.current.frame, ...patch } },
+        fieldsKey("frame", patch),
+      ),
     [projectRef, updateProject],
   );
 
