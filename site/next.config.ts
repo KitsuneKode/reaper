@@ -1,4 +1,4 @@
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NextConfig } from "next";
 
@@ -8,7 +8,7 @@ const config: NextConfig = {
   poweredByHeader: false,
   reactStrictMode: true,
   experimental: { inlineCss: true },
-  turbopack: { root: dirname(fileURLToPath(import.meta.url)) },
+  turbopack: { root: join(dirname(fileURLToPath(import.meta.url)), "..") },
 };
 
 export default config;
