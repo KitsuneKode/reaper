@@ -5,7 +5,6 @@ import type {
   CaptureCapabilities,
   CaptureSource,
   ExportOptions,
-  ExportProgress,
   FallbackGap,
   HyprWindow,
   ReaperProject,
@@ -14,6 +13,7 @@ import type {
   TelemetrySidecar,
   VideoProject,
 } from "./types";
+import type { BridgeExportEvent } from "./exportJobs";
 
 function bridgeBase(): string {
   if (
@@ -455,13 +455,13 @@ export async function revealFolder(folder: RevealFolder): Promise<void> {
   });
 }
 
-export async function exportVideoRemote(
+export async function startVideoExport(
   projectId: string,
   options: ExportOptions,
-  expectedRevision?: number,
-  acceptFallbackGaps = false,
-): Promise<{ output_path: string; size_bytes: number; fallback?: boolean }> {
-  return httpJson("/api/export/video", {
+  expectedRevision: number | undefined,
+  acceptFallbackGaps: boolean,
+): Promise<{ job: number }> {
+  return httpJson("/api/export/video/start", {
     method: "POST",
     body: JSON.stringify({
       project_id: projectId,
@@ -472,8 +472,12 @@ export async function exportVideoRemote(
   });
 }
 
-export async function cancelVideoExport(): Promise<{ cancelled: boolean }> {
-  return httpJson("/api/export/cancel", { method: "POST", body: "{}" });
+export async function cancelVideoExport(job: number): Promise<{ cancelled: boolean }> {
+  return httpJson("/api/export/cancel", { method: "POST", body: JSON.stringify({ job }) });
+}
+
+export async function fetchExportStatus(): Promise<BridgeExportEvent> {
+  return httpJson("/api/export/status");
 }
 
 export async function copyExportedFile(path: string): Promise<void> {
@@ -508,37 +512,26 @@ export async function transcribeVideoRemote(
   });
 }
 
-export interface ExportEvent {
-  job?: number;
-  active?: boolean;
-  project_id?: string | null;
-  progress?: ExportProgress | null;
-}
-
-export function subscribeExportProgress(
-  projectId: string,
-  onProgress: (progress: ExportProgress) => void,
+export function subscribeExportEvents(
+  onEvent: (ev: BridgeExportEvent) => void,
+  onOpen: () => void,
 ): () => void {
   if (typeof EventSource === "undefined") return () => {};
   const tok = getBridgeToken();
   const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
   const es = new EventSource(`${bridgeBase()}/api/events${q}`, { withCredentials: true });
   const onExport = (ev: Event) => {
-    const msg = ev as MessageEvent<string>;
-    let parsed: ExportEvent;
     try {
-      parsed = JSON.parse(msg.data) as ExportEvent;
+      onEvent(JSON.parse((ev as MessageEvent<string>).data) as BridgeExportEvent);
     } catch {
       // ignore malformed SSE payloads
-      return;
-    }
-    if (parsed.active && parsed.project_id === projectId && parsed.progress) {
-      onProgress(parsed.progress);
     }
   };
   es.addEventListener("export", onExport);
+  es.addEventListener("open", onOpen);
   return () => {
     es.removeEventListener("export", onExport);
+    es.removeEventListener("open", onOpen);
     es.close();
   };
 }

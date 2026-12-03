@@ -32,7 +32,6 @@ interface VideoEditorProps {
   onChange: (next: VideoProject) => void;
   onFlushSave?: FlushSave;
   onBack: () => void;
-  onExported?: (path: string) => void;
   canReveal?: boolean;
 }
 
@@ -51,7 +50,6 @@ export function VideoEditor({
   onChange,
   onFlushSave,
   onBack,
-  onExported,
   canReveal = false,
 }: VideoEditorProps) {
   const storageKey = `reaper:playhead:${project.id}`;
@@ -208,8 +206,6 @@ export function VideoEditor({
         onToggleInspector={() => layout.setOpen((o) => !o)}
         onBack={onBack}
         onNote={showNote}
-        onFlushSave={onFlushSave}
-        onExported={onExported}
       />
       <div className="ve-body">
         <section className="ve-player" aria-label="Player" data-space-plays>

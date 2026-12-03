@@ -6,6 +6,7 @@ import { type TourName, tourSeen } from "./lib/tours";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Skeleton } from "./components/ui/skeleton";
 import { CommandPalette } from "./components/CommandPalette";
+import { ExportJobToasts } from "./components/ExportJobs";
 import { FloatingPill } from "./components/FloatingPill";
 import { StudioView } from "./components/StudioView";
 import { Toaster } from "./components/ui/sonner";
@@ -139,6 +140,7 @@ export function App() {
         <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
         {tour && <Tour name={tour} onClose={closeTour} />}
         <Toaster theme={appearance.theme} position="top-center" offset={64} />
+        <ExportJobToasts openProjectId={library.activeProject?.id ?? null} />
         {Agentation && (
           <Suspense fallback={null}>
             <Agentation />
