@@ -1243,6 +1243,7 @@ mod tests {
                 video_path: "/tmp/a.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
+                lost_at_ms: None,
             },
             MonitorTrack {
                 name: "DP-3".into(),
@@ -1255,6 +1256,7 @@ mod tests {
                 video_path: "/tmp/b.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
+                lost_at_ms: None,
             },
         ];
         let switches = vec![MonitorSwitch {

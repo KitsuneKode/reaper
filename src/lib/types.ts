@@ -215,6 +215,7 @@ export interface MonitorTrack {
   video_path: string;
   proxy_path?: string | null;
   first_frame_offset_ms?: number | null;
+  lost_at_ms?: number | null;
 }
 
 export interface MonitorSwitch {

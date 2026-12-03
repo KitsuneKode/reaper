@@ -319,6 +319,8 @@ struct ExtraMonitorRecorder {
     ipc_socket: PathBuf,
     log_path: PathBuf,
     child: Child,
+    /// When its recorder died, on the take's clock ([`ActiveRecording::supervise`]).
+    lost_at_ms: Option<u64>,
 }
 
 struct ActiveRecording {
@@ -456,6 +458,7 @@ impl ActiveRecording {
             video_path: path.to_string_lossy().into_owned(),
             proxy_path: None,
             first_frame_offset_ms: None,
+            lost_at_ms: None,
         };
         let journal = ActiveRecordingSidecar {
             project_id: self.project_id.clone(),
@@ -485,7 +488,10 @@ impl ActiveRecording {
                 .extra_monitors
                 .iter()
                 .map(|em| JournalMonitor {
-                    track: track(&em.name, em.rect, em.width, em.height, &em.video_path),
+                    track: MonitorTrack {
+                        lost_at_ms: em.lost_at_ms,
+                        ..track(&em.name, em.rect, em.width, em.height, &em.video_path)
+                    },
                     identity: ProcessIdentity::of(em.child.id()),
                 })
                 .collect(),
@@ -538,6 +544,45 @@ impl ActiveRecording {
             .map(|p| p.elapsed().as_millis() as u64)
             .unwrap_or(0);
         wall.saturating_sub(paused_done + paused_live)
+    }
+
+    /// Marks an extra monitor whose recorder died with the moment it did, and restarts a
+    /// camera that stopped on its own; the take goes on, and the journal records what is
+    /// missing.
+    fn supervise(&mut self) {
+        let now = self.current_elapsed_ms();
+        let mut changed = false;
+        for em in &mut self.extra_monitors {
+            if em.lost_at_ms.is_none() && em.child.try_wait().is_ok_and(|s| s.is_some()) {
+                em.lost_at_ms = Some(now);
+                let reason = fs::read_to_string(&em.log_path)
+                    .ok()
+                    .and_then(|log| {
+                        log.lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                eprintln!(
+                    "reaper: {} stopped recording at {now} ms: {reason}",
+                    em.name
+                );
+                changed = true;
+            }
+        }
+        if self.paused_at.is_none() {
+            let paused_total = self.paused_total_ms.load(Ordering::Relaxed);
+            if let Some(camera) = &mut self.camera {
+                if camera.restart_if_dead(paused_total) {
+                    eprintln!("reaper: the camera stopped at {now} ms and was restarted");
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.write_journal();
+        }
     }
 
     /// True once the screen has delivered its first frame and each extra monitor and the
@@ -1742,6 +1787,11 @@ impl RecorderController {
             let exited = active
                 .as_mut()
                 .is_some_and(|rec| rec.child.try_wait().is_ok_and(|status| status.is_some()));
+            if !exited && !self.stopping.load(Ordering::SeqCst) {
+                if let Some(rec) = active.as_mut() {
+                    rec.supervise();
+                }
+            }
             if exited && !self.stopping.swap(true, Ordering::SeqCst) {
                 active.take()
             } else {
@@ -2147,6 +2197,7 @@ impl RecorderController {
                             ipc_socket: extra_sock,
                             log_path: extra_log,
                             child: extra_child,
+                            lost_at_ms: None,
                         });
                     }
                 }
@@ -2411,7 +2462,13 @@ impl RecorderController {
             let first_frame_offset_ms =
                 first_frame_offset_ms(first_frame_ts, parse_first_frame_ts(&ts_path));
             let _ = fs::remove_file(ts_path);
-            if fs::metadata(&em.video_path).is_ok_and(|m| m.len() > 1024) {
+            let has_data = fs::metadata(&em.video_path).is_ok_and(|m| m.len() > 0);
+            let readable = has_data
+                && (probe_video_metadata(&em.video_path).is_some()
+                    || crate::camera_rec::salvage(&em.video_path).is_some());
+            if has_data && !readable {
+                quarantine_file(&em.video_path);
+            } else if readable {
                 saved_extra_tracks.push(MonitorTrack {
                     name: em.name,
                     x: em.rect.x,
@@ -2423,6 +2480,7 @@ impl RecorderController {
                     video_path: em.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms,
+                    lost_at_ms: em.lost_at_ms,
                 });
             } else {
                 let _ = fs::remove_file(&em.video_path);
@@ -2551,6 +2609,7 @@ impl RecorderController {
                     video_path: rec.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms: None,
+                    lost_at_ms: None,
                 });
             }
             monitor_tracks.extend(saved_extra_tracks);
@@ -3626,6 +3685,90 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_whose_recorder_dies_is_marked_lost_and_the_take_goes_on() -> std::io::Result<()> {
+        let base =
+            std::env::temp_dir().join(format!("reaper-lost-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&base)?;
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let dying = Command::new("sh")
+            .args(["-c", "echo 'output disconnected' >&2; exit 3"])
+            .stderr(File::create(base.join("mon.log"))?)
+            .spawn()?;
+        let ctrl = RecorderController::new();
+        *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            created_at: now_iso(),
+            project_id: "take".into(),
+            video_path: base.join("take.mp4"),
+            telemetry_path: base.join("take.kcap.json"),
+            log_path: base.join("take.log"),
+            marker_path: base.join("marker"),
+            sidecar_path: base.join("take.active.json"),
+            ipc_socket: base.join("take.sock"),
+            child: Command::new("sleep").arg("30").spawn()?,
+            extra_monitors: vec![ExtraMonitorRecorder {
+                name: "HDMI-A-1".into(),
+                rect,
+                width: 1920,
+                height: 1080,
+                video_path: base.join("take.mon-HDMI-A-1.mp4"),
+                ipc_socket: base.join("mon.sock"),
+                log_path: base.join("mon.log"),
+                child: dying,
+                lost_at_ms: None,
+            }],
+            primary_monitor_name: Some("DP-1".into()),
+            primary_monitor_rect: rect,
+            camera: None,
+            started_at: Instant::now(),
+            started_realtime_us: 0,
+            paused_at: None,
+            paused_total_ms: Arc::new(AtomicU64::new(0)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            source: CaptureSource::Screen,
+            fps: 60,
+            preset: "share".into(),
+            width: 1920,
+            height: 1080,
+            logical_bounds: rect,
+            auto_zoom: false,
+            webcam_enabled: false,
+            cursor_baked_in: false,
+            audio_tracks: Vec::new(),
+            stop_telemetry: Arc::new(AtomicBool::new(false)),
+            samples: Arc::default(),
+            keystrokes: Arc::default(),
+            monitor_switches: Arc::default(),
+            ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(false),
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(ctrl.status().recording, "the take goes on");
+        let journal: ActiveRecordingSidecar =
+            serde_json::from_slice(&fs::read(base.join("take.active.json"))?)?;
+        let lost = journal.extra_monitors[0].track.lost_at_ms;
+        assert!(
+            lost.is_some_and(|ms| ms < 5_000),
+            "journalled as lost: {lost:?}"
+        );
+        let again = ctrl.status();
+        assert!(again.recording);
+        let still: ActiveRecordingSidecar =
+            serde_json::from_slice(&fs::read(base.join("take.active.json"))?)?;
+        assert_eq!(
+            still.extra_monitors[0].track.lost_at_ms, lost,
+            "stamped once"
+        );
+        drop(lock_unpoison(&ctrl.active).take());
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
     fn a_take_is_recording_only_once_its_sources_show_frames() {
         let soon = Duration::from_millis(300);
         let late = SECONDARY_FIRST_FRAME;
@@ -3813,6 +3956,7 @@ mod tests {
                 ipc_socket,
                 log_path,
                 child: Command::new("sleep").arg("30").spawn()?,
+                lost_at_ms: None,
             });
         }
         let companion_pids: Vec<_> = std::iter::once(webcam_pid)
@@ -4129,6 +4273,7 @@ mod tests {
             video_path: path.to_string_lossy().into_owned(),
             proxy_path: None,
             first_frame_offset_ms: None,
+            lost_at_ms: None,
         };
         t.journal(
             id,
@@ -4196,6 +4341,7 @@ mod tests {
             video_path: garbage.to_string_lossy().into_owned(),
             proxy_path: None,
             first_frame_offset_ms: None,
+            lost_at_ms: None,
         };
         t.journal(
             id,
