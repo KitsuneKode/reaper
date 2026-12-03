@@ -316,6 +316,7 @@ export const VideoTimeline = memo(function VideoTimeline({
               onSeek={player.seekTo}
               onUpdateCaptionRange={edits.updateCaptionRange}
               onUpdateWebcamRange={edits.updateWebcamKeyframeRange}
+              onSetWebcamMode={edits.setWebcamKeyframeMode}
             />
             {snapMs !== null && (
               <div
