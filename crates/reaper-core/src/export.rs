@@ -1692,7 +1692,7 @@ fn render_follow_source(
         .arg(graph_path)
         .args(["-map", "[follow]", "-c:v", "ffv1", "-level", "3", "-an"])
         .arg(output);
-    let result = run_cancellable(&mut cmd, cancel, None)
+    let result = run_cancellable(&mut cmd, cancel, None, None)
         .map_err(|error| cancelled_or(error, output, "monitor transition render failed"))?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).trim().to_owned());
