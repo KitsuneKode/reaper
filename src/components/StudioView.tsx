@@ -61,7 +61,6 @@ export function StudioView({
         project={active}
         onChange={actions.updateProject}
         onFlushSave={actions.flushSave}
-        onExported={actions.rememberExport}
         onBack={back}
         canReveal={canReveal}
       />

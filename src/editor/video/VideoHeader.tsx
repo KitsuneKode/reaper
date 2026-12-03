@@ -3,13 +3,13 @@ import { Separator } from "@/components/ui/separator";
 import { Button } from "@/components/ui/button";
 import { BrandMark } from "../../components/Brand";
 import { Hint } from "../../components/hint";
+import { JobsButton } from "../../components/ExportJobs";
 import { RevealButton } from "../../components/RevealButton";
 import { revealPathOf } from "../../lib/files";
 import type { ExportPreset, VideoProject } from "../../lib/types";
 import type { FormatPreset } from "./constants";
 import { type EditorNote, ExportControls } from "./ExportControls";
 import type { VideoHistory } from "./useVideoHistory";
-import type { FlushSave } from "../../lib/saveQueue";
 
 interface VideoHeaderProps {
   project: VideoProject;
@@ -22,8 +22,6 @@ interface VideoHeaderProps {
   onToggleInspector: () => void;
   onBack: () => void;
   onNote: (note: EditorNote) => void;
-  onFlushSave?: FlushSave;
-  onExported?: (path: string) => void;
 }
 
 export function VideoHeader({
@@ -37,8 +35,6 @@ export function VideoHeader({
   onToggleInspector,
   onBack,
   onNote,
-  onFlushSave,
-  onExported,
 }: VideoHeaderProps) {
   const sourcePath = canReveal ? revealPathOf(project) : null;
   const onRevealError = (text: string) => onNote({ text, error: true });
@@ -91,6 +87,7 @@ export function VideoHeader({
           </Hint>
           {sourcePath && <RevealButton path={sourcePath} onError={onRevealError} />}
         </div>
+        <JobsButton />
         <Hint label={inspectorLabel} side="bottom">
           <Button
             variant="ghost"
@@ -116,9 +113,7 @@ export function VideoHeader({
             format={format}
             onWatermarkChange={(watermark) => history.updateProject({ watermark })}
             onPresetChange={onExportPresetChange}
-            onFlushSave={onFlushSave}
             onNote={onNote}
-            onExported={onExported}
           />
         </span>
       </div>

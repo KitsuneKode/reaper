@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  BridgeHttpError,
-  deleteProjectRemote,
-  exportVideoRemote,
-  revealInFiles,
-} from "../lib/bridge";
+import { BridgeHttpError, deleteProjectRemote } from "../lib/bridge";
 import { activeFormat, DEFAULT_EXPORT_PRESET, exportOptionsFor } from "../editor/video/constants";
 import { effectiveWatermark } from "../lib/watermark";
 import { errorText } from "../lib/dom";
-import { exportSummary, isAbsolutePath } from "../lib/files";
+import { latestExportPath } from "../lib/exportJobs";
+import { exportQueue, setExportFlush } from "../lib/exportQueueInstance";
+import { useExportJobs } from "./useExportJobs";
+import { isAbsolutePath } from "../lib/files";
 import { readRawPref, writeRawPref } from "../lib/prefs";
 import type { FlushOptions } from "../lib/saveQueue";
 import { isSampleProject } from "../lib/presets";
@@ -33,18 +31,16 @@ export function restoreAt<T extends { id: string }>(list: T[], item: T, index: n
 }
 
 export function useProjectActions({ library, showToast, dismissToast }: ActionDeps) {
-  const { queue, pendingDeleteRef, setProjects, setActiveId, projects, capabilities } = library;
-  const [lastExportPath, setLastExportPath] = useState<string | null>(
+  const { queue, pendingDeleteRef, setProjects, setActiveId, projects } = library;
+  const [storedExportPath] = useState<string | null>(
     () => readRawPref(LAST_EXPORT_KEY, isPathPref, "") || null,
   );
+  const jobs = useExportJobs();
+  const lastExportPath = latestExportPath(jobs) ?? storedExportPath;
 
   useEffect(() => {
     if (lastExportPath) writeRawPref(LAST_EXPORT_KEY, lastExportPath);
   }, [lastExportPath]);
-
-  const rememberExport = useCallback((path: string) => {
-    if (isAbsolutePath(path)) setLastExportPath(path);
-  }, []);
 
   const flushSave = useCallback(
     async function attemptFlush(id: string, opts: FlushOptions = {}): Promise<number | undefined> {
@@ -114,13 +110,7 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
     [queue, setProjects],
   );
 
-  const revealExport = useCallback(
-    (path: string) =>
-      void revealInFiles(path).catch((err) =>
-        showToast(errorText(err, "Couldn’t open the folder"), { error: true }),
-      ),
-    [showToast],
-  );
+  useEffect(() => setExportFlush((id) => flushSave(id)), [flushSave]);
 
   const exportProject = async (id: string, preset: ExportPreset = DEFAULT_EXPORT_PRESET) => {
     const p = projects.find((item) => item.id === id);
@@ -129,26 +119,20 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
       showToast("Samples can’t be exported. Record a clip first.");
       return;
     }
-    showToast(`Exporting “${p.title || "Untitled"}”…`, { ms: 60_000 });
     try {
-      const rev = await flushSave(id);
-      const res = await exportVideoRemote(
-        id,
-        exportOptionsFor(
+      await exportQueue().enqueue({
+        projectId: id,
+        title: p.title,
+        preset,
+        options: exportOptionsFor(
           preset,
           p.fps,
           activeFormat(p.format, p.frame.aspect),
           effectiveWatermark(p),
         ),
-        rev,
-      );
-      rememberExport(res.output_path);
-      const action = capabilities.bridge_connected
-        ? { label: "Show in Files", run: () => revealExport(res.output_path) }
-        : undefined;
-      showToast(exportSummary(res), { action });
+      });
     } catch (err) {
-      showToast(errorText(err, "Export failed"), { error: true });
+      showToast(errorText(err, "Couldn’t start the export"), { error: true });
     }
   };
 
@@ -192,7 +176,6 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
 
   return {
     lastExportPath,
-    rememberExport,
     flushSave,
     updateProject,
     exportProject,

@@ -94,9 +94,9 @@ All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/e
 | `GET`  | `/api/projects/:id/captions.srt` | Downloads EDL-synced SubRip (`.srt`) captions honoring trims, cuts, and speed ramps                             |
 | `GET`  | `/api/projects/:id/captions.vtt` | Downloads EDL-synced WebVTT (`.vtt`) captions                                                                   |
 | `POST` | `/api/export/video`              | Runs synchronous GPU/hardware export (`{ project_id, options, expected_revision }`, `409` if busy or recording) |
-| `POST` | `/api/export/video/start`        | Starts an asynchronous background export (`202 Accepted`, returns `{ job, active, project_id }`)                |
-| `GET`  | `/api/export/status`             | Returns active/last export job progress, outcome, error, and `output_path`                                      |
-| `POST` | `/api/export/cancel`             | Cancels the active export job (`{ cancelled, job }`)                                                            |
+| `POST` | `/api/export/video/start`        | Starts an asynchronous background export (`202 Accepted`, returns `{ job, active, project_id, revision, preset }`; takes `accept_fallback_gaps`)|
+| `GET`  | `/api/export/status`             | Returns the active or last job: `job`, `project_id`, `revision`, `preset`, `progress`, `outcome` (`done`, `failed`, `cancelled`, `needs_consent` with `fallback_gaps`), `error`, `output_path`, `size_bytes`|
+| `POST` | `/api/export/cancel`             | Cancels the active export; with `{ "job": n }` only if job `n` is still the one running (`{ cancelled, job }`)|
 
 ### Patchable Fields (`POST /api/projects/:id/patch`)
 
