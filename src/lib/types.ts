@@ -329,6 +329,16 @@ export interface CameraSync {
   pauses?: { screen_ms: number; paused_ms: number }[];
 }
 
+/** The studio's playback file: the screen with the camera packed beside it on one clock. */
+export interface PreviewVideo {
+  path: string;
+  width: number;
+  height: number;
+  /** x, y, width, height of each region in the packed frame. */
+  screen: [number, number, number, number];
+  camera: [number, number, number, number];
+}
+
 export interface VideoProject {
   kind: "video";
   id: string;
@@ -341,6 +351,7 @@ export interface VideoProject {
   poster_path?: string | null;
   webcam_path?: string | null;
   camera_sync?: CameraSync | null;
+  preview_video?: PreviewVideo | null;
   telemetry_path?: string | null;
   cursor_baked_in?: boolean;
   audio_tracks?: string[];

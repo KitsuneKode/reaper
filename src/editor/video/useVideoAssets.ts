@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
+import { requestPreviewVideo } from "../../lib/bridge";
 import type { VideoProject } from "../../lib/types";
 import { demoPeaks, loadFilmstrip, loadPeaks, videoSources } from "./media";
+
+const previewRequested = new Set<string>();
 
 export function useVideoSources(project: VideoProject) {
   const [mixRev, setMixRev] = useState(0);
   const bumpMix = useCallback(() => setMixRev((r) => r + 1), []);
+  const { id } = project;
+  const needsPreview = !project.demo_mode && Boolean(project.webcam_path) && !project.preview_video;
+  useEffect(() => {
+    if (!needsPreview || previewRequested.has(id)) return;
+    previewRequested.add(id);
+    void requestPreviewVideo(id).catch(() => previewRequested.delete(id));
+  }, [id, needsPreview]);
   return { ...videoSources(project, mixRev), bumpMix };
 }
 

@@ -439,6 +439,45 @@ function isReady(v: HTMLVideoElement | null | undefined): v is HTMLVideoElement 
   return Boolean(v && v.readyState >= 2 && v.videoWidth > 0);
 }
 
+type Region = [number, number, number, number];
+
+interface Packed {
+  source: CanvasImageSource;
+  screen: Region;
+  camera: Region;
+}
+
+/** The screen and camera regions when `v` is the project's packed preview, else null. */
+function packedRegions(
+  project: VideoProject,
+  v: HTMLVideoElement | null | undefined,
+): (Packed & { video: HTMLVideoElement }) | null {
+  const p = project.preview_video;
+  if (project.demo_mode || !p || !isReady(v)) return null;
+  if (v.videoWidth !== p.width || v.videoHeight !== p.height) return null;
+  return { video: v, source: v, screen: p.screen, camera: p.camera };
+}
+
+/** One decoded frame of a playing video, so two regions drawn from it share a frame. */
+function snapshot(v: HTMLVideoElement): VideoFrame | null {
+  if (typeof VideoFrame === "undefined") return null;
+  try {
+    return new VideoFrame(v);
+  } catch {
+    return null;
+  }
+}
+
+/** The camera frame to draw: a live camera first, then the packed preview, then the camera file. */
+function cameraSource(
+  webcam: HTMLVideoElement | null | undefined,
+  packed: Packed | null,
+): { el: CanvasImageSource; region: Region } | null {
+  if (isReady(webcam) && (webcam.srcObject || !packed))
+    return { el: webcam, region: [0, 0, webcam.videoWidth, webcam.videoHeight] };
+  return packed ? { el: packed.source, region: packed.camera } : null;
+}
+
 function drawContained(ctx: CanvasRenderingContext2D, v: HTMLVideoElement, W: number, H: number) {
   const s = Math.min(W / v.videoWidth, H / v.videoHeight);
   const w = v.videoWidth * s;
@@ -646,6 +685,30 @@ export function drawVideoComposite(
   media: CompositeMedia = {},
   options: CompositeOptions = {},
 ) {
+  const regions = packedRegions(project, media.video);
+  const frame = regions ? snapshot(regions.video) : null;
+  try {
+    paintComposite(
+      canvas,
+      project,
+      tMs,
+      media,
+      options,
+      regions && { ...regions, source: frame ?? regions.video },
+    );
+  } finally {
+    frame?.close();
+  }
+}
+
+function paintComposite(
+  canvas: HTMLCanvasElement,
+  project: VideoProject,
+  tMs: number,
+  media: CompositeMedia,
+  options: CompositeOptions,
+  packed: Packed | null,
+) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const geo = outputGeometry(project);
@@ -731,6 +794,9 @@ export function drawVideoComposite(
       : false;
   if (drewMonitors) {
     ctx.globalAlpha = alpha;
+  } else if (packed) {
+    const [sx, sy, sw, sh] = packed.screen;
+    ctx.drawImage(packed.source, sx, sy, sw, sh, 0, 0, fullW, fullH);
   } else if (isReady(vid) && !project.demo_mode) {
     ctx.drawImage(vid, 0, 0, fullW, fullH);
   } else if (project.demo_mode) {
@@ -817,22 +883,23 @@ export function drawVideoComposite(
       ctx.translate(cx + cropX * wl.w * (cropZoom - 1), cy + cropY * wl.h * (cropZoom - 1));
       ctx.scale(cropZoom, cropZoom);
       ctx.translate(-cx, -cy);
-      const wv = media.webcam;
-      if (wv && wv.readyState >= 2 && wv.videoWidth > 0) {
+      const camSrc = cameraSource(media.webcam, packed);
+      if (camSrc) {
+        const [rx, ry, rw, rh] = camSrc.region;
         const boxAspect = wl.w / Math.max(1, wl.h);
-        const vidAspect = wv.videoWidth / Math.max(1, wv.videoHeight);
-        let sw = wv.videoWidth;
-        let sh = wv.videoHeight;
-        if (vidAspect > boxAspect) sw = wv.videoHeight * boxAspect;
-        else sh = wv.videoWidth / boxAspect;
-        const sx = (wv.videoWidth - sw) / 2;
-        const sy = (wv.videoHeight - sh) / 2;
+        const vidAspect = rw / Math.max(1, rh);
+        let sw = rw;
+        let sh = rh;
+        if (vidAspect > boxAspect) sw = rh * boxAspect;
+        else sh = rw / boxAspect;
+        const sx = rx + (rw - sw) / 2;
+        const sy = ry + (rh - sh) / 2;
         if (wc.mirror) {
           ctx.translate(wl.x + wl.w, wl.y);
           ctx.scale(-1, 1);
-          ctx.drawImage(wv, sx, sy, sw, sh, 0, 0, wl.w, wl.h);
+          ctx.drawImage(camSrc.el, sx, sy, sw, sh, 0, 0, wl.w, wl.h);
         } else {
-          ctx.drawImage(wv, sx, sy, sw, sh, wl.x, wl.y, wl.w, wl.h);
+          ctx.drawImage(camSrc.el, sx, sy, sw, sh, wl.x, wl.y, wl.w, wl.h);
         }
       } else {
         drawCameraPlaceholder(ctx, wl.x, wl.y, Math.max(wl.w, wl.h));

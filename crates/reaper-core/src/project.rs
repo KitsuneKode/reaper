@@ -483,6 +483,9 @@ pub struct VideoProject {
     /// else reads it and it is never written.
     #[serde(default, skip_serializing)]
     pub webcam_offset_ms: Option<i64>,
+    /// The studio's playback file when the take has a camera (`crate::preview`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_video: Option<PreviewVideo>,
     pub telemetry_path: Option<String>,
     #[serde(default)]
     pub cursor_baked_in: bool,
@@ -534,6 +537,17 @@ pub struct VideoProject {
     /// Whether exports carry the "Shot on REAPER" mark; unset means on.
     #[serde(default)]
     pub watermark: Option<bool>,
+}
+
+/// A playback file with the screen and the camera packed side by side, both on the screen
+/// clock. Rects are `[x, y, w, h]` in the file's pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewVideo {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub screen: [u32; 4],
+    pub camera: [u32; 4],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1023,6 +1037,7 @@ fn video_media_paths(v: &VideoProject) -> Vec<&str> {
             v.preview_audio_path.as_deref(),
             v.audio_mix.music_path.as_deref(),
             v.backdrop.image_path.as_deref(),
+            v.preview_video.as_ref().map(|p| p.path.as_str()),
         ]
         .into_iter()
         .flatten(),

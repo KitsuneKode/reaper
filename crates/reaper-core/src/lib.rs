@@ -5,6 +5,7 @@ pub mod capture;
 pub mod export;
 pub mod format;
 pub mod hypr;
+pub mod preview;
 pub mod project;
 pub mod scroll;
 pub mod telemetry;

@@ -193,6 +193,11 @@ export async function renderAudioMixRemote(
   });
 }
 
+/** Asks the bridge to build the packed camera preview of an older take. */
+export async function requestPreviewVideo(projectId: string): Promise<{ started: boolean }> {
+  return httpJson(`/api/projects/${encodeURIComponent(projectId)}/preview`, { method: "POST" });
+}
+
 export async function analyzeVideoRemote(projectId: string, apply = true): Promise<AnalysisReport> {
   return httpJson<AnalysisReport>(`/api/projects/${encodeURIComponent(projectId)}/analyze`, {
     method: "POST",
