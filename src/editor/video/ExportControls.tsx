@@ -1,6 +1,7 @@
-import { Copy, Upload, X } from "lucide-react";
+import { ChevronDown, Copy, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
 import { Hint } from "../../components/hint";
 import type { EditorNote } from "../../hooks/useEditorNote";
@@ -13,15 +14,20 @@ import {
 import { errorText } from "../../lib/dom";
 import { exportSummary } from "../../lib/files";
 import type { ExportPreset, ExportProgress, VideoProject } from "../../lib/types";
-import { EXPORT_PRESETS, exportOptionsFor, type SocialPreset } from "./constants";
 import type { FlushSave } from "../../lib/saveQueue";
+import { formatDuration, outputDurationMs } from "../../lib/spring";
+import { effectiveWatermark } from "../../lib/watermark";
+import { EXPORT_PRESETS, exportOptionsFor, type FormatPreset, isOverDuration } from "./constants";
+import { exportSizeLabel } from "./formatInfo";
+import { WatermarkToggle } from "./WatermarkToggle";
 
 export type { EditorNote } from "../../hooks/useEditorNote";
 
 interface ExportControlsProps {
   project: VideoProject;
   preset: ExportPreset;
-  social: SocialPreset | null;
+  format: FormatPreset | null;
+  onWatermarkChange: (on: boolean) => void;
   onPresetChange: (preset: ExportPreset) => void;
   onFlushSave?: FlushSave;
   onNote: (note: EditorNote) => void;
@@ -45,10 +51,44 @@ function progressLabel(p: ExportProgress | null): string {
   return pct > 0 ? `${pct}%` : "Exporting";
 }
 
+function ExportMenu({
+  project,
+  preset,
+  format,
+  disabled,
+  onWatermarkChange,
+}: {
+  project: VideoProject;
+  preset: ExportPreset;
+  format: FormatPreset | null;
+  disabled: boolean;
+  onWatermarkChange: (on: boolean) => void;
+}) {
+  const out = outputDurationMs(project.trim);
+  const over = isOverDuration(format, out);
+  return (
+    <>
+      <div className="export-menu-meta">
+        <strong>{format?.hint.split(" · ")[0] ?? "Export"}</strong>
+        <span className="tnum">
+          {exportSizeLabel(project, preset, format)} · {formatDuration(out)}
+        </span>
+        {over && format && <span className="insp-warn">{format.durationNote}</span>}
+      </div>
+      <WatermarkToggle
+        on={effectiveWatermark(project)}
+        disabled={disabled}
+        onChange={onWatermarkChange}
+      />
+    </>
+  );
+}
+
 export function ExportControls({
   project,
   preset,
-  social,
+  format,
+  onWatermarkChange,
   onPresetChange,
   onFlushSave,
   onNote,
@@ -68,7 +108,7 @@ export function ExportControls({
       unsubRef.current = null;
     };
   }, []);
-  const hint = social?.hint ?? EXPORT_PRESETS.find((p) => p.value === preset)?.hint ?? "";
+  const hint = format?.hint ?? EXPORT_PRESETS.find((p) => p.value === preset)?.hint ?? "";
 
   const runExport = async () => {
     if (project.demo_mode || !project.video_path) {
@@ -86,7 +126,7 @@ export function ExportControls({
       const rev = onFlushSave ? await onFlushSave(project.id) : project.revision;
       const res = await exportVideoRemote(
         project.id,
-        exportOptionsFor(preset, project.fps, social),
+        exportOptionsFor(preset, project.fps, format, effectiveWatermark(project)),
         rev,
       );
       if (mountedRef.current) setLastExportPath(res.output_path);
@@ -162,7 +202,7 @@ export function ExportControls({
         </Hint>
       )}
       <Button
-        className="ve-cta"
+        className="ve-cta rounded-r-none"
         disabled={exporting}
         aria-busy={exporting}
         onClick={() => void runExport()}
@@ -176,6 +216,28 @@ export function ExportControls({
           {exporting ? (cancelling ? "Cancelling…" : progressLabel(progress)) : "Export"}
         </span>
       </Button>
+      <Popover>
+        <PopoverTrigger
+          render={
+            <Button
+              className="ml-px w-6.5 rounded-l-none"
+              size="icon"
+              aria-label="Export options"
+            />
+          }
+        >
+          <ChevronDown strokeWidth={2} />
+        </PopoverTrigger>
+        <PopoverContent align="end" sideOffset={8} className="w-72">
+          <ExportMenu
+            project={project}
+            preset={preset}
+            format={format}
+            disabled={exporting}
+            onWatermarkChange={onWatermarkChange}
+          />
+        </PopoverContent>
+      </Popover>
       {exporting && (
         <Hint label="Cancel export" side="bottom">
           <Button

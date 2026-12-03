@@ -1,6 +1,7 @@
 import { type PointerEvent as ReactPointerEvent, useEffect, useRef } from "react";
 import { useTimeout } from "../../hooks/useTimeout";
-import type { VideoProject } from "../../lib/types";
+import type { CursorSample, VideoProject, ZoomKeyframe } from "../../lib/types";
+import { reframeTrackFor, viewRectAt } from "../../lib/reframe";
 import { outputGeometry, webcamRectAt } from "../composite";
 import { HOLD_MS, TAP_SLOP_PX } from "./constants";
 import { bubbleGrabOffset, bubblePositionAt, zoomFocusAt } from "./projectEdits";
@@ -8,6 +9,9 @@ import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
 
 type CanvasPointer = ReactPointerEvent<HTMLCanvasElement>;
+
+const AIM_ZOOMS: ZoomKeyframe[] = [];
+const NO_SAMPLES: CursorSample[] = [];
 
 interface PointerSession {
   id: number;
@@ -96,8 +100,23 @@ export function useStagePointer(player: VideoPlayer, edits: VideoEdits) {
     const isTap = !s.moved && performance.now() - s.t < HOLD_MS;
     if (!isTap || s.grab) return;
     if (aimRef.current) {
-      const { ox, oy, g } = toOutput(e, projectRef.current);
-      aimSelectedZoom(zoomFocusAt(ox, oy, g));
+      const p = projectRef.current;
+      const { ox, oy, g } = toOutput(e, p);
+      const view =
+        g.view[0] < 1 || g.view[1] < 1
+          ? viewRectAt(
+              reframeTrackFor(
+                p.trim.start_ms,
+                p.trim.end_ms,
+                AIM_ZOOMS,
+                p.telemetry?.samples ?? NO_SAMPLES,
+                g.view,
+              ),
+              playheadRef.current,
+              g.view,
+            )
+          : undefined;
+      aimSelectedZoom(zoomFocusAt(ox, oy, g, view));
       return;
     }
     togglePlay();

@@ -2,6 +2,7 @@ use ab_glyph::{point, Font, FontRef, InvalidFont, ScaleFont, VariableFont};
 use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use reaper_core::{
+    format,
     project::{CaptionCue, WebcamConfig},
     telemetry::KeystrokeEvent,
 };
@@ -36,6 +37,9 @@ pub struct CompositorUniforms {
     pub scene_alpha: f32,
     pub browser_bar_height: f32,
     pub caption_alpha: f32,
+    pub view_rect: [f32; 4],
+    pub wm_rect: [f32; 4],
+    pub wm_params: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,7 +150,20 @@ pub struct FrameRenderParams<'a> {
     pub webcam: Option<WebcamFrame<'a>>,
     pub hud: Option<ActiveKeystroke<'a>>,
     pub caption: Option<ActiveCaption<'a>>,
+    /// Crop of the recording the frame shows, `[left, top, width, height]` in 0..1; the
+    /// camera, cursor and velocities above are relative to this crop.
+    pub view_rect: [f32; 4],
+    /// Output pixels per preview pixel, for the frame shadow's blur and drop.
+    pub pixel_scale: f32,
+    /// Short-form safe area `[x, y, w, h]` captions, the HUD and the bubble stay inside.
+    pub safe_rect: Option<[f32; 4]>,
+    /// Camera panel above the screen when the webcam is stacked.
+    pub webcam_panel: Option<[f32; 4]>,
+    /// Top-left of the screen frame (below any browser bar); centred when `None`.
+    pub frame_origin: Option<[f32; 2]>,
 }
+
+pub const FULL_VIEW: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 pub const BROWSER_BAR_RATIO: f32 = 0.026;
 
@@ -181,34 +198,52 @@ pub fn webcam_layout_at(
     height: f32,
     zoom: f32,
 ) -> WebcamLayout {
-    let full = (height * config.size.clamp(0.1, 0.36) as f32).round();
-    let size = if config.auto_shrink_on_zoom && zoom > 1.02 {
-        full * (1.0 - 0.32 * ((zoom - 1.0) / 0.85).min(1.0))
+    webcam_layout_in(config, source_t_ms, width, height, zoom, None, None, 0.0)
+}
+
+/// Where the camera sits: a bubble inside `safe` (the whole canvas when `None`), or the
+/// stacked `panel` with `panel_radius` corners, then blended toward any keyframed mode.
+#[allow(clippy::too_many_arguments)]
+pub fn webcam_layout_in(
+    config: &WebcamConfig,
+    source_t_ms: f64,
+    width: f32,
+    height: f32,
+    zoom: f32,
+    safe: Option<[f32; 4]>,
+    panel: Option<[f32; 4]>,
+    panel_radius: f32,
+) -> WebcamLayout {
+    let (base_rect, base_radius) = if let Some(panel) = panel {
+        let radius = panel_radius.max(0.0).min(panel[2].min(panel[3]) / 2.0);
+        (panel, radius)
     } else {
-        full
-    };
-    let anchor = |fraction: f64, extent: f32| {
-        let start = (fraction as f32 * extent - full / 2.0)
-            .min(extent - full - 8.0)
-            .max(8.0);
-        if start + full / 2.0 > extent / 2.0 {
-            start + full - size
+        let shrink = if config.auto_shrink_on_zoom && zoom > 1.02 {
+            1.0 - 0.32 * ((zoom - 1.0) / 0.85).min(1.0)
         } else {
-            start
-        }
+            1.0
+        };
+        let [bx, by, bw, bh] = safe.unwrap_or([0.0, 0.0, width, height]);
+        let r = format::bubble_rect(
+            f64::from(width),
+            f64::from(height),
+            format::Rect {
+                x: f64::from(bx),
+                y: f64::from(by),
+                w: f64::from(bw),
+                h: f64::from(bh),
+            },
+            config,
+            f64::from(shrink),
+        );
+        let radius_frac = match config.shape.as_str() {
+            "circle" => 0.5,
+            "squircle" => 0.28,
+            _ => 0.14,
+        };
+        let size = r.w as f32;
+        ([r.x as f32, r.y as f32, size, size], size * radius_frac)
     };
-    let radius_frac = match config.shape.as_str() {
-        "circle" => 0.5,
-        "squircle" => 0.28,
-        _ => 0.14,
-    };
-    let base_rect = [
-        anchor(config.x, width),
-        anchor(config.y, height),
-        size,
-        size,
-    ];
-    let base_radius = size * radius_frac;
 
     let mut best: Option<(&str, f32)> = None;
     for kf in &config.keyframes {
@@ -347,6 +382,25 @@ pub fn parse_hex_rgb(hex: &str) -> [f32; 3] {
     let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(24) as f32 / 255.0;
     let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(28) as f32 / 255.0;
     [r, g, b]
+}
+
+/// Keeps a bottom-centred overlay inside the safe area: no lower than `room` plus a margin
+/// above its bottom edge, and within its sides.
+fn place_in_safe(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    safe: Option<[f32; 4]>,
+    room: f32,
+    unit: f32,
+) -> (f32, f32) {
+    let Some([sx, sy, sw, sh]) = safe else {
+        return (x, y);
+    };
+    let y = y.min(sy + sh - h - 12.0 * unit - room);
+    let x = x.max(sx).min((sx + sw - w).max(sx));
+    (x, y)
 }
 
 fn rasterize_pill(label: &str, font_px: u32, max_width: u32) -> Result<(u32, u32, Vec<u8>)> {
@@ -649,6 +703,7 @@ struct FrameBindings {
     hud: wgpu::TextureView,
     backdrop: wgpu::TextureView,
     caption: wgpu::TextureView,
+    watermark: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
 }
 
@@ -681,6 +736,7 @@ pub struct GpuCompositor {
     hud_cache: HashMap<String, wgpu::TextureView>,
     caption_font_px: u32,
     caption_cache: HashMap<(String, Option<usize>), wgpu::TextureView>,
+    watermark: Option<(wgpu::TextureView, [f32; 4])>,
 }
 
 impl GpuCompositor {
@@ -756,6 +812,7 @@ impl GpuCompositor {
                 texture_binding(4),
                 texture_binding(5),
                 texture_binding(6),
+                texture_binding(7),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -854,6 +911,7 @@ impl GpuCompositor {
             hud_cache: HashMap::new(),
             caption_font_px: 0,
             caption_cache: HashMap::new(),
+            watermark: None,
             device,
             queue,
             pipeline,
@@ -885,6 +943,15 @@ impl GpuCompositor {
     pub fn set_backdrop_image(&mut self, frame: RgbaFrame<'_>) -> Result<()> {
         upload_frame(&self.device, &self.queue, &mut self.backdrop, frame)?;
         self.backdrop_uploaded = true;
+        Ok(())
+    }
+
+    /// Composites `image` (straight-alpha RGBA, already at its output size) at `rect` on
+    /// every frame, over everything else.
+    pub fn set_watermark(&mut self, image: RgbaFrame<'_>, rect: [f32; 4]) -> Result<()> {
+        let mut view = self.dummy.clone();
+        upload_frame(&self.device, &self.queue, &mut view, image)?;
+        self.watermark = Some((view, rect));
         Ok(())
     }
 
@@ -939,12 +1006,15 @@ impl GpuCompositor {
         if let Some(camera) = webcam {
             upload_frame(&self.device, &self.queue, &mut self.webcam, camera.image)?;
             let cfg = camera.config;
-            let layout = webcam_layout_at(
+            let layout = webcam_layout_in(
                 cfg,
                 params.source_t_ms,
                 self.out_width as f32,
                 self.out_height as f32,
                 params.scale,
+                params.safe_rect,
+                params.webcam_panel,
+                params.radius,
             );
             rect = layout.rect;
             flags = [
@@ -974,8 +1044,10 @@ impl GpuCompositor {
         if params.content_size.is_none() {
             fh = (fh - bar).max(2.0);
         }
-        let fx = ((self.out_width as f32 - fw) * 0.5).round();
-        let fy = ((self.out_height as f32 - fh - bar) * 0.5).round() + bar;
+        let [fx, fy] = params.frame_origin.unwrap_or([
+            ((self.out_width as f32 - fw) * 0.5).round(),
+            ((self.out_height as f32 - fh - bar) * 0.5).round() + bar,
+        ]);
         let unit = fh / 1080.0;
         let font_px = (22.0 * unit).round().max(1.0) as u32;
         if font_px != self.hud_font_px {
@@ -1005,7 +1077,16 @@ impl GpuCompositor {
                 let w = view.texture().width() as f32;
                 let h = view.texture().height() as f32;
                 hud_view = view;
-                hud_rect = [fx + (fw - w) / 2.0, fy + fh - h - 36.0 * unit, w, h];
+                let (x, y) = place_in_safe(
+                    fx + (fw - w) / 2.0,
+                    fy + fh - h - 36.0 * unit,
+                    w,
+                    h,
+                    params.safe_rect,
+                    0.0,
+                    unit,
+                );
+                hud_rect = [x, y, w, h];
                 hud_alpha = hud.alpha.clamp(0.0, 1.0);
             }
         }
@@ -1027,7 +1108,10 @@ impl GpuCompositor {
                 if self.caption_cache.len() > 64 {
                     self.caption_cache.clear();
                 }
-                let max_cap_w = ((fw * 0.88).round() as u32).clamp(64, self.out_width);
+                let safe_w = params
+                    .safe_rect
+                    .map_or(self.out_width, |s| s[2].max(64.0) as u32);
+                let max_cap_w = ((fw * 0.88).round() as u32).clamp(64, self.out_width.min(safe_w));
                 let (w, h, pixels) =
                     rasterize_caption_pill(cap.cue, cap.active_word, cap_font_px, max_cap_w)?;
                 let mut view = self.dummy.clone();
@@ -1052,7 +1136,36 @@ impl GpuCompositor {
                     40.0 * unit
                 };
                 caption_view = view;
-                caption_rect = [fx + (fw - w) * 0.5, fy + fh - h - bottom_offset, w, h];
+                let hud_room = if hud_alpha > 0.01 {
+                    hud_rect[3] + 10.0 * unit
+                } else {
+                    0.0
+                };
+                let (x, y) = place_in_safe(
+                    fx + (fw - w) * 0.5,
+                    fy + fh - h - bottom_offset,
+                    w,
+                    h,
+                    params.safe_rect,
+                    hud_room,
+                    unit,
+                );
+                let lifted = format::lift_clear_of(
+                    format::Rect {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                        w: f64::from(w),
+                        h: f64::from(h),
+                    },
+                    self.watermark.as_ref().map(|(_, r)| format::Rect {
+                        x: f64::from(r[0]),
+                        y: f64::from(r[1]),
+                        w: f64::from(r[2]),
+                        h: f64::from(r[3]),
+                    }),
+                    f64::from(12.0 * unit),
+                );
+                caption_rect = [x, lifted.y as f32, w, h];
                 caption_alpha = cap.alpha.clamp(0.0, 1.0);
             }
         }
@@ -1076,6 +1189,14 @@ impl GpuCompositor {
             scene_alpha: params.scene_alpha.clamp(0.0, 1.0),
             browser_bar_height: bar,
             caption_alpha,
+            view_rect: params.view_rect,
+            wm_rect: self.watermark.as_ref().map_or([0.0; 4], |(_, r)| *r),
+            wm_params: [
+                if self.watermark.is_some() { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+                0.0,
+            ],
             frame_rect: [fx, fy, fw, fh],
             cam_params: [
                 params.scale,
@@ -1120,7 +1241,8 @@ impl GpuCompositor {
             shadow_params: {
                 let s = params.shadow.max(0.0);
                 if s > 0.0 {
-                    [0.18 + s * 0.5, s * 32.0, s * 22.0, 0.0]
+                    let k = params.pixel_scale.max(0.01);
+                    [0.18 + s * 0.5, s * 32.0 * k, s * 22.0 * k, 0.0]
                 } else {
                     [0.0; 4]
                 }
@@ -1142,12 +1264,14 @@ impl GpuCompositor {
         } else {
             &self.dummy
         };
+        let watermark_view = self.watermark.as_ref().map_or(&self.dummy, |(v, _)| v);
         if self.bindings.as_ref().is_none_or(|bindings| {
             bindings.screen != self.screen
                 || bindings.webcam != *webcam_view
                 || bindings.hud != *hud_view
                 || bindings.backdrop != *backdrop_view
                 || bindings.caption != *caption_view
+                || bindings.watermark != *watermark_view
         }) {
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("reaper-compositor-bg"),
@@ -1178,6 +1302,10 @@ impl GpuCompositor {
                         resource: wgpu::BindingResource::TextureView(caption_view),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(watermark_view),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
@@ -1190,6 +1318,7 @@ impl GpuCompositor {
                 hud: hud_view.clone(),
                 backdrop: backdrop_view.clone(),
                 caption: caption_view.clone(),
+                watermark: watermark_view.clone(),
                 bind_group,
             });
         }
@@ -1380,6 +1509,11 @@ mod tests {
             webcam: None,
             hud: None,
             caption: None,
+            view_rect: FULL_VIEW,
+            pixel_scale: 1.0,
+            safe_rect: None,
+            webcam_panel: None,
+            frame_origin: None,
         }
     }
 
@@ -1871,7 +2005,7 @@ mod tests {
             }
         }
         bound_slots.sort_unstable();
-        assert_eq!(bound_slots, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(bound_slots, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 
         let uniforms_ty = module
             .types

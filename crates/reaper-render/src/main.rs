@@ -3,17 +3,15 @@ mod encode;
 use anyhow::{bail, ensure, Context, Result};
 use encode::{VideoEncoder, EXPORT_AUDIO_BITRATE_BPS};
 use reaper_core::export::{video_bitrate_budget, ExportProgress};
-use reaper_core::project::{
-    resolve_canvas_dims, MonitorSwitch, MonitorTrack, ReaperProject, VideoProject,
-};
+use reaper_core::format::{self, LayoutInput};
+use reaper_core::project::{MonitorSwitch, MonitorTrack, ReaperProject, VideoProject};
 use reaper_render::{
-    active_caption, active_keystroke, browser_bar_height, parse_hex_rgb, per_output_frame,
-    BackdropKind, FrameRenderParams, GpuCompositor, OutputBitDepth, RgbaFrame, WebcamFrame,
-    BROWSER_BAR_RATIO,
+    active_caption, active_keystroke, parse_hex_rgb, per_output_frame, BackdropKind,
+    FrameRenderParams, GpuCompositor, OutputBitDepth, RgbaFrame, WebcamFrame,
 };
 use reaper_scene::{
-    cursor_shape_id, evaluate_frame, CameraPath, CursorTrack, EditDecisionList, SceneCursorSample,
-    SceneZoom,
+    cursor_shape_id, evaluate_frame, CameraPath, CursorTrack, EditDecisionList, ReframeTrack,
+    SceneCursorSample, SceneZoom,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -68,40 +66,6 @@ fn frame_size(width: u32, height: u32, max_height: Option<u32>) -> (u32, u32) {
         h = (max_h / 2) * 2;
     }
     ((w & !1).max(2), (h & !1).max(2))
-}
-
-fn output_geometry(
-    (source_w, source_h): (u32, u32),
-    aspect: &str,
-    pad: u32,
-    browser_bar: bool,
-) -> ((u32, u32), [f32; 2]) {
-    if !matches!(aspect.trim(), "16:9" | "1:1" | "4:5" | "9:16") {
-        let bar = if browser_bar {
-            browser_bar_height(source_w as f32) as u32
-        } else {
-            0
-        };
-        let height = source_h.saturating_add(bar).saturating_add(bar % 2);
-        return (
-            resolve_canvas_dims(source_w, height, Some(aspect), pad),
-            [source_w as f32, source_h as f32],
-        );
-    }
-    let (width, height) = resolve_canvas_dims(source_w, source_h, Some(aspect), pad);
-    let available_w = (width - pad * 2) as f32;
-    let available_h = (height - pad * 2) as f32;
-    let bar = if browser_bar {
-        source_w as f32 * BROWSER_BAR_RATIO
-    } else {
-        0.0
-    };
-    let scale = (available_w / source_w as f32).min(available_h / (source_h as f32 + bar));
-    let even = |n: f32| ((n * scale / 2.0).floor() * 2.0).max(2.0);
-    (
-        (width, height),
-        [even(source_w as f32), even(source_h as f32)],
-    )
 }
 
 #[cfg(test)]
@@ -455,24 +419,83 @@ fn load_backdrop_rgba(path: &Path, out_w: u32, out_h: u32) -> Option<DecodedFram
     })
 }
 
+/// The studio mark at its exact output size, decoded by the same ffmpeg scaler the
+/// fallback exporter uses so both paths put down identical pixels.
+fn load_watermark_rgba(width: u32, height: u32) -> Result<DecodedFrame> {
+    let png = TempFile::unique("reaper-render-mark", "png")?;
+    fs::write(&png.path, format::WATERMARK_PNG).context("writing watermark")?;
+    let out = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i"])
+        .arg(&png.path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={width}:{height}:flags=lanczos"),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .context("running ffmpeg for the watermark")?;
+    let expected = width as usize * height as usize * 4;
+    ensure!(
+        out.status.success() && out.stdout.len() >= expected,
+        "decoding the watermark failed"
+    );
+    Ok(DecodedFrame {
+        width,
+        height,
+        pixels: out.stdout[..expected].to_vec(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RenderOptions {
+    max_height: Option<u32>,
+    max_size_mb: Option<f64>,
+    canvas_height: Option<u32>,
+    bitrate: Option<u32>,
+}
+
 fn render_video_gpu(
     proj: &VideoProject,
     out_path: &Path,
     preset: &str,
     fps: u32,
-    max_height: Option<u32>,
-    max_size_mb: Option<f64>,
+    opts: RenderOptions,
 ) -> Result<()> {
+    let RenderOptions {
+        max_height,
+        max_size_mb,
+        canvas_height,
+        bitrate: bitrate_target,
+    } = opts;
     let started = Instant::now();
     let fps = fps.clamp(24, 120);
-    let pad = (proj.frame.padding.round().clamp(0.0, 180.0) as u32) & !1;
     let (src_w, src_h) = frame_size(proj.width, proj.height, max_height);
-    let ((out_w, out_h), content_size) = output_geometry(
-        (src_w, src_h),
-        &proj.frame.aspect,
-        pad,
-        proj.frame.browser_bar,
+    let layout_input = LayoutInput::of(proj);
+    let fixed = format::base_canvas(&proj.frame.aspect).is_some();
+    let layout = format::export_layout(
+        &layout_input,
+        if fixed { canvas_height } else { max_height },
     );
+    let (out_w, out_h) = (layout.out_w, layout.out_h);
+    let content_size = [layout.frame.w as f32, layout.frame.h as f32];
+    let safe_rect = format::safe_insets(proj.format.as_deref()).map(|_| {
+        [
+            layout.safe.x as f32,
+            layout.safe.y as f32,
+            layout.safe.w as f32,
+            layout.safe.h as f32,
+        ]
+    });
+    let webcam_panel = layout
+        .camera
+        .map(|c| [c.x as f32, c.y as f32, c.w as f32, c.h as f32]);
 
     let edl = EditDecisionList::build_with_ramps(
         proj.trim.start_ms,
@@ -527,6 +550,13 @@ fn render_video_gpu(
         })
         .unwrap_or_default();
     let cursor = CursorTrack::new(samples);
+    let reframe = ReframeTrack::build(
+        proj.trim.start_ms,
+        proj.trim.end_ms,
+        &zooms,
+        cursor.samples(),
+        layout.view,
+    );
 
     let total_out_ms: f64 = timed_segments
         .iter()
@@ -566,7 +596,8 @@ fn render_video_gpu(
         .filter(|_| preset != "gif")
         .map(|limit| video_bitrate_budget(limit, duration_s, audio_bps))
         .transpose()
-        .map_err(anyhow::Error::msg)?;
+        .map_err(anyhow::Error::msg)?
+        .or(bitrate_target.filter(|_| preset != "gif"));
     let selected_encoder =
         VideoEncoder::select_depth_for_preset(preset, (out_w, out_h), fps, bitrate)?;
     let requested_depth = if selected_encoder.is_ten_bit() {
@@ -610,6 +641,20 @@ fn render_video_gpu(
                 comp.set_backdrop_image(bg_frame.image())?;
             }
         }
+    }
+
+    if proj.watermark != Some(false) {
+        let mark = format::mark_rect(
+            f64::from(out_w),
+            f64::from(out_h),
+            layout.safe,
+            &proj.webcam,
+        );
+        let image = load_watermark_rgba(mark.w as u32, mark.h as u32)?;
+        comp.set_watermark(
+            image.image(),
+            [mark.x as f32, mark.y as f32, mark.w as f32, mark.h as f32],
+        )?;
     }
 
     // Decode source frames cleanly per kept EDL timed segment
@@ -743,11 +788,13 @@ fn render_video_gpu(
                 proj.smooth_cursor,
                 local_out_ms(out_frame_idx),
             );
+            let view = reframe.view_rect(ev.source_t_ms, layout.view);
+            let [u0, v0, vw, vh] = view;
             let params = FrameRenderParams {
-                padding: pad as f32,
+                padding: layout.pad as f32,
                 content_size: Some(content_size),
                 browser_bar: proj.frame.browser_bar,
-                radius: proj.frame.radius as f32,
+                radius: (proj.frame.radius * layout.scale) as f32,
                 shadow: proj.frame.shadow as f32,
                 frame_tilt: proj.frame.tilt as f32,
                 backdrop_kind,
@@ -759,15 +806,15 @@ fn render_video_gpu(
                 color_b,
                 color_c,
                 scale: ev.scale as f32,
-                center_x: ev.center_x as f32,
-                center_y: ev.center_y as f32,
-                vel_x_uv: per_output_frame(ev.vel_x, seg_speed, fps),
-                vel_y_uv: per_output_frame(ev.vel_y, seg_speed, fps),
+                center_x: ((ev.center_x - u0) / vw) as f32,
+                center_y: ((ev.center_y - v0) / vh) as f32,
+                vel_x_uv: per_output_frame(ev.vel_x / vw, seg_speed, fps),
+                vel_y_uv: per_output_frame(ev.vel_y / vh, seg_speed, fps),
                 vel_scale: per_output_frame(ev.vel_scale, seg_speed, fps),
-                cursor_x: ev.cursor_x as f32,
-                cursor_y: ev.cursor_y as f32,
-                cursor_vel_x_uv: per_output_frame(ev.cursor_vel_x, seg_speed, fps),
-                cursor_vel_y_uv: per_output_frame(ev.cursor_vel_y, seg_speed, fps),
+                cursor_x: ((ev.cursor_x - u0) / vw) as f32,
+                cursor_y: ((ev.cursor_y - v0) / vh) as f32,
+                cursor_vel_x_uv: per_output_frame(ev.cursor_vel_x / vw, seg_speed, fps),
+                cursor_vel_y_uv: per_output_frame(ev.cursor_vel_y / vh, seg_speed, fps),
                 cursor_shape: cursor_style_override.unwrap_or(ev.cursor_shape),
                 cursor_scale: proj.cursor_scale as f32,
                 cursor_click_scale: ev.cursor_click_scale as f32,
@@ -793,6 +840,11 @@ fn render_video_gpu(
                 }),
                 hud: active_keystroke(keys, ev.source_t_ms),
                 caption: active_caption(captions, ev.source_t_ms),
+                view_rect: view.map(|v| v as f32),
+                pixel_scale: layout.scale as f32,
+                safe_rect,
+                webcam_panel,
+                frame_origin: Some([layout.frame.x as f32, layout.frame.y as f32]),
             };
             let (frame_pixels, frame_w, frame_h): (&[u8], u32, u32) = if multi_monitor {
                 match evaluate_monitor_state(
@@ -867,17 +919,21 @@ fn render_video_gpu(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: reaper-render <project.json> <output.mp4|output.gif> [preset] [fps] [max_height] [max_size_mb]");
+        eprintln!("Usage: reaper-render <project.json> <output.mp4|output.gif> [preset] [fps] [max_height] [max_size_mb] [--canvas-height N] [--bitrate BPS]");
         std::process::exit(2);
     }
-    let proj_path = PathBuf::from(&args[1]);
-    let out_path = PathBuf::from(&args[2]);
-    let preset = args.get(3).map(String::as_str).unwrap_or("share");
-    let fps: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60);
-    let max_height: Option<u32> = args.get(5).and_then(|s| s.parse().ok()).filter(|&h| h > 0);
+    let (positional, flags) = split_args(&args[1..])?;
+    let proj_path = PathBuf::from(&positional[0]);
+    let out_path = PathBuf::from(&positional[1]);
+    let preset = positional.get(2).map(String::as_str).unwrap_or("share");
+    let fps: u32 = positional.get(3).and_then(|s| s.parse().ok()).unwrap_or(60);
+    let max_height: Option<u32> = positional
+        .get(4)
+        .and_then(|s| s.parse().ok())
+        .filter(|&h| h > 0);
 
-    let max_size_mb = args
-        .get(6)
+    let max_size_mb = positional
+        .get(5)
         .map(|value| value.parse::<f64>())
         .transpose()
         .context("invalid export size limit in MB")?;
@@ -890,7 +946,48 @@ fn main() -> Result<()> {
             .context("failed to parse VideoProject json")?,
     };
 
-    render_video_gpu(&proj, &out_path, preset, fps, max_height, max_size_mb)
+    render_video_gpu(
+        &proj,
+        &out_path,
+        preset,
+        fps,
+        RenderOptions {
+            max_height,
+            max_size_mb,
+            canvas_height: flags.canvas_height,
+            bitrate: flags.bitrate,
+        },
+    )
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Flags {
+    canvas_height: Option<u32>,
+    bitrate: Option<u32>,
+}
+
+/// Positional arguments, then `--canvas-height N` and `--bitrate BPS` in any order.
+fn split_args(args: &[String]) -> Result<(Vec<String>, Flags)> {
+    let mut positional = Vec::new();
+    let mut flags = Flags::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| -> Result<u32> {
+            it.next()
+                .with_context(|| format!("{name} needs a value"))?
+                .parse::<u32>()
+                .with_context(|| format!("invalid {name}"))
+        };
+        match arg.as_str() {
+            "--canvas-height" => flags.canvas_height = Some(value("--canvas-height")?),
+            "--bitrate" => flags.bitrate = Some(value("--bitrate")?),
+            _ => positional.push(arg.clone()),
+        }
+    }
+    ensure!(positional.len() >= 2, "missing project or output path");
+    flags.canvas_height = flags.canvas_height.filter(|&h| h >= 240);
+    flags.bitrate = flags.bitrate.filter(|&b| b > 0);
+    Ok((positional, flags))
 }
 
 #[cfg(test)]
@@ -914,43 +1011,40 @@ mod tests {
     }
 
     #[test]
+    fn flags_follow_positionals_in_any_order() -> Result<()> {
+        let args: Vec<String> = [
+            "p.json",
+            "--bitrate",
+            "12000000",
+            "o.mp4",
+            "share",
+            "60",
+            "--canvas-height",
+            "2160",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (positional, flags) = split_args(&args)?;
+        assert_eq!(positional, ["p.json", "o.mp4", "share", "60"]);
+        assert_eq!(
+            flags,
+            Flags {
+                canvas_height: Some(2160),
+                bitrate: Some(12_000_000)
+            }
+        );
+        assert!(split_args(&args[..1]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn max_height_scales_to_even_sides() {
         assert_eq!(frame_size(2560, 1440, Some(720)), (1280, 720));
         assert_eq!(frame_size(1919, 1081, None), (1918, 1080));
         assert_eq!(frame_size(1280, 720, Some(1080)), (1280, 720));
         assert_eq!(frame_size(1280, 720, Some(100)), (1280, 720));
         assert_eq!(frame_size(1366, 768, Some(481)), (856, 480));
-    }
-
-    #[test]
-    fn fixed_canvas_sizes_fit_the_padded_video_and_chrome() {
-        for (aspect, size) in [
-            ("16:9", (1920, 1080)),
-            ("1:1", (1080, 1080)),
-            ("4:5", (1080, 1350)),
-            ("9:16", (1080, 1920)),
-        ] {
-            for source in [(2560, 1440), (1080, 1920)] {
-                let (canvas, [w, h]) = output_geometry(source, aspect, 48, true);
-                assert_eq!(canvas, size, "{aspect}");
-                assert!(w <= canvas.0 as f32 - 96.0);
-                assert!(h + browser_bar_height(w) <= canvas.1 as f32 - 96.0);
-                assert!((w / h - source.0 as f32 / source.1 as f32).abs() < 0.01);
-            }
-        }
-    }
-
-    #[test]
-    fn source_canvas_adds_padding_and_rounds_browser_chrome_to_even_output() {
-        let source = frame_size(1919, 1081, None);
-        assert_eq!(
-            output_geometry(source, "auto", 36, false),
-            ((1990, 1152), [1918.0, 1080.0])
-        );
-        assert_eq!(
-            output_geometry((1280, 720), "source", 36, true),
-            ((1352, 826), [1280.0, 720.0])
-        );
     }
 
     #[test]
@@ -1107,5 +1201,249 @@ mod tests {
         assert_eq!(out[0], 100);
         assert_eq!(out[2], 100);
         assert_eq!(out[3], 255);
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(stem: &str) -> Result<Scratch> {
+        let dir = std::env::temp_dir().join(format!(
+            "reaper-render-{stem}-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Scratch(dir))
+    }
+
+    /// A recording whose red channel is its x position, green its y, blue a constant 40,
+    /// so a pixel of any export says which part of the recording it shows.
+    fn synthetic_recording(dir: &Path, w: u32, h: u32, seconds: f64) -> Result<PathBuf> {
+        let path = dir.join("source.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("color=c=black:s={w}x{h}:r=30:d={seconds}"))
+            .args([
+                "-vf",
+                "geq=r='X*255/W':g='Y*255/H':b='40'",
+                "-c:v",
+                "libx264",
+                "-qp",
+                "0",
+                "-pix_fmt",
+                "yuv444p",
+            ])
+            .arg(&path)
+            .status()?;
+        ensure!(
+            status.success(),
+            "ffmpeg could not make the synthetic recording"
+        );
+        Ok(path)
+    }
+
+    fn project(source: &Path, aspect: &str, reframe: &str, format: &str) -> Result<VideoProject> {
+        let samples: Vec<serde_json::Value> = (0..=20)
+            .map(|i| {
+                let x = if i <= 10 {
+                    0.15 + 0.07 * f64::from(i)
+                } else {
+                    0.85
+                };
+                serde_json::json!({"t_ms": i * 100, "x": x, "y": 0.5, "clicked": false})
+            })
+            .collect();
+        let mut backdrop = serde_json::to_value(reaper_core::project::BackdropConfig::default())?;
+        backdrop["kind"] = "solid".into();
+        backdrop["color_a"] = "#101014".into();
+        Ok(serde_json::from_value(serde_json::json!({
+            "id": "parity", "title": "parity", "created_at": "2026-12-03T00:00:00Z",
+            "video_path": source.to_string_lossy(), "telemetry_path": null,
+            "width": 1920, "height": 1080, "fps": 30, "duration_ms": 2000,
+            "backdrop": backdrop,
+            "frame": {"padding": 0.0, "radius": 0.0, "shadow": 0.0, "inset": 0.0,
+                      "aspect": aspect, "browser_bar": false, "reframe": reframe},
+            "trim": {"start_ms": 0, "end_ms": 2000, "cuts": [], "speed": 1.0},
+            "zooms": [], "smooth_cursor": false, "click_ripples": false,
+            "show_keystrokes": false, "cursor_scale": 1.0, "cursor_baked_in": true,
+            "format": format, "watermark": true,
+            "telemetry": {"version": 1, "width": 1920, "height": 1080, "fps": 30,
+                          "duration_ms": 2000, "samples": samples, "keystrokes": []}
+        }))?)
+    }
+
+    fn probe_size(path: &Path) -> Result<(u32, u32)> {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0:s=x",
+            ])
+            .arg(path)
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (w, h) = text.trim().split_once('x').context("ffprobe size")?;
+        Ok((w.parse()?, h.parse()?))
+    }
+
+    fn frame_at(path: &Path, t: f64, (w, h): (u32, u32)) -> Result<Vec<u8>> {
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "pipe:1",
+            ])
+            .output()?;
+        ensure!(
+            out.stdout.len() == (w * h * 3) as usize,
+            "decoded frame has the wrong size"
+        );
+        Ok(out.stdout)
+    }
+
+    fn px(frame: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * w + x) * 3) as usize;
+        [frame[i], frame[i + 1], frame[i + 2]]
+    }
+
+    fn export_both(
+        proj: &VideoProject,
+        dir: &Path,
+        canvas_height: Option<u32>,
+    ) -> Result<(PathBuf, PathBuf)> {
+        let gpu = dir.join(format!("gpu-{}.mp4", proj.frame.aspect.replace(':', "x")));
+        let ff = dir.join(format!("ff-{}.mp4", proj.frame.aspect.replace(':', "x")));
+        render_video_gpu(
+            proj,
+            &gpu,
+            "share",
+            30,
+            RenderOptions {
+                canvas_height,
+                ..RenderOptions::default()
+            },
+        )?;
+        let opts = reaper_core::ExportOptions {
+            preset: reaper_core::ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height,
+            video_bitrate: None,
+            watermark: None,
+        };
+        let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        reaper_core::export::render_with_ffmpeg(proj, &opts, &ff, &never)
+            .map_err(anyhow::Error::msg)?;
+        Ok((gpu, ff))
+    }
+
+    #[test]
+    fn every_format_exports_at_its_exact_size_on_both_paths() -> Result<()> {
+        let dir = scratch("sizes")?;
+        let source = synthetic_recording(&dir.0, 1920, 1080, 0.5)?;
+        for (aspect, reframe, format, canvas, size) in [
+            ("16:9", "fit", "youtube-1440", Some(1440), (2560, 1440)),
+            ("4:5", "fit", "linkedin-portrait", None, (1080, 1350)),
+            ("1:1", "fit", "feed", None, (1080, 1080)),
+            ("9:16", "follow", "tiktok", None, (1080, 1920)),
+        ] {
+            let mut proj = project(&source, aspect, reframe, format)?;
+            proj.trim.end_ms = 500;
+            let (gpu, ff) = export_both(&proj, &dir.0, canvas)?;
+            assert_eq!(probe_size(&gpu)?, size, "GPU {aspect}");
+            assert_eq!(probe_size(&ff)?, size, "ffmpeg {aspect}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vertical_reframe_and_mark_match_between_gpu_and_ffmpeg_exports() -> Result<()> {
+        let dir = scratch("parity")?;
+        let source = synthetic_recording(&dir.0, 1920, 1080, 2.0)?;
+        let proj = project(&source, "9:16", "follow", "reels")?;
+        let (gpu, ff) = export_both(&proj, &dir.0, None)?;
+        let size = (1080, 1920);
+        let layout = format::base_layout(&LayoutInput::of(&proj));
+        let samples = CursorTrack::new(
+            proj.telemetry
+                .as_ref()
+                .map(|t| {
+                    t.samples
+                        .iter()
+                        .map(|s| SceneCursorSample {
+                            t_ms: s.t_ms,
+                            x: s.x,
+                            y: s.y,
+                            clicked: false,
+                            shape: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
+        let track = ReframeTrack::build(0, 2000, &[], samples.samples(), layout.view);
+        let mark = format::mark_rect(1080.0, 1920.0, layout.safe, &proj.webcam);
+        for t in [0.0, 0.6, 1.2, 1.8] {
+            let a = frame_at(&gpu, t, size)?;
+            let b = frame_at(&ff, t, size)?;
+            let (cx, _) = track.at(t * 1000.0 + 1000.0 / 60.0);
+            for x in [40, 540, 1040] {
+                let expected =
+                    (cx - layout.view.0 / 2.0 + layout.view.0 * f64::from(x) / 1080.0) * 255.0;
+                let ga = f64::from(px(&a, 1080, x, 960)[0]);
+                let fb = f64::from(px(&b, 1080, x, 960)[0]);
+                assert!(
+                    (ga - expected).abs() < 6.0,
+                    "GPU column {x} at {t}s shows {ga}, expected {expected:.1}"
+                );
+                assert!(
+                    (ga - fb).abs() < 6.0,
+                    "GPU {ga} and ffmpeg {fb} differ at column {x}, {t}s"
+                );
+            }
+            for frame in [&a, &b] {
+                let mut ink = 0;
+                let mut stray = 0;
+                for y in (0..1920).step_by(2) {
+                    for x in (0..1080).step_by(2) {
+                        let p = px(frame, 1080, x, y);
+                        let white = p.iter().all(|&c| c > 200);
+                        let inside = f64::from(x) >= mark.x
+                            && f64::from(x) < mark.right()
+                            && f64::from(y) >= mark.y
+                            && f64::from(y) < mark.bottom();
+                        if white && inside {
+                            ink += 1;
+                        } else if white {
+                            stray += 1;
+                        }
+                    }
+                }
+                assert!(
+                    ink > 150,
+                    "the mark's ink is in its corner ({ink} pixels at {t}s)"
+                );
+                assert_eq!(stray, 0, "no white pixels outside the mark at {t}s");
+            }
+        }
+        Ok(())
     }
 }

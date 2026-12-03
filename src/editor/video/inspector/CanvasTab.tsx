@@ -5,16 +5,21 @@ import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fi
 import { Hint } from "../../../components/hint";
 import { fileName } from "../../../lib/files";
 import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../../lib/presets";
+import { safeInsets } from "../../../lib/format";
 import { formatDuration, formatTimecode, outputDurationMs } from "../../../lib/spring";
-import type { SpeedRamp } from "../../../lib/types";
+import type { Reframe, SpeedRamp } from "../../../lib/types";
 import {
   BYTES_PER_MB,
   estimateShareBytes,
+  FORMAT_GROUPS,
+  FORMAT_PRESETS,
+  type FormatId,
   FRAME_ASPECTS,
-  SOCIAL_PRESETS,
-  type SocialPresetId,
+  durationNote,
+  isOverDuration,
   SPEEDS,
 } from "../constants";
+import { exportSizeLabel, followCrops, REFRAME_OPTIONS } from "../formatInfo";
 import { resetTrim } from "../projectEdits";
 import { isTrimDirty, rulerLabel, silenceSummary } from "../timeline";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
@@ -201,30 +206,64 @@ function socialFitNote(durationMs: number, maxBytes: number, height: number, fps
     : `About ${mb} MB at full quality. Export lowers the bitrate to aim for 10 MB; trim it under a minute to keep it sharp.`;
 }
 
-function SocialGroup({ project, social, onSocialPreset }: InspectorContext) {
+function FormatGroup({ project, format, onFormat, safeArea, onSafeArea, edits }: InspectorContext) {
   const out = outputDurationMs(project.trim);
+  const note = durationNote(format, out);
+  const over = isOverDuration(format, out);
+  const crops = followCrops(project);
   return (
-    <InspectorGroup title="Share to" aside={social ? <InspNum>{social.label}</InspNum> : undefined}>
-      <SegmentedControl<SocialPresetId>
-        label="Social preset"
-        variant="pill"
-        size="xs"
-        value={social?.id ?? null}
-        onChange={(id) => {
-          const next = SOCIAL_PRESETS.find((s) => s.id === id);
-          if (next) onSocialPreset(next);
-        }}
-        options={SOCIAL_PRESETS.map((s) => ({ value: s.id, label: s.label, hint: s.hint }))}
-      />
-      {social?.maxBytes ? (
+    <InspectorGroup
+      title="Format"
+      aside={format ? <InspNum>{exportSizeLabel(project, "share", format)}</InspNum> : undefined}
+    >
+      {FORMAT_GROUPS.map((g) => (
+        <div key={g.value} className="ve-stack">
+          <span className="insp-meta">{g.label}</span>
+          <SegmentedControl<FormatId>
+            label={`${g.label} formats`}
+            variant="pill"
+            size="xs"
+            value={format?.group === g.value ? format.id : null}
+            onChange={(id) => {
+              const next = FORMAT_PRESETS.find((f) => f.id === id);
+              if (next) onFormat(next);
+            }}
+            options={FORMAT_PRESETS.filter((f) => f.group === g.value).map((f) => ({
+              value: f.id,
+              label: f.label,
+              hint: f.hint,
+            }))}
+          />
+        </div>
+      ))}
+      {crops && (
+        <SegmentedControl<Reframe>
+          label="Framing"
+          full
+          size="sm"
+          value={project.frame.reframe ?? "fit"}
+          onChange={(reframe) => edits.updateFrame({ reframe })}
+          options={REFRAME_OPTIONS}
+        />
+      )}
+      {hasSafeArea(project) && (
+        <SwitchRow label="Show safe area" checked={safeArea} onChange={onSafeArea} />
+      )}
+      {format?.maxBytes ? (
         <p className="insp-note tnum">
-          {socialFitNote(out, social.maxBytes, social.maxHeight, social.fps ?? project.fps)}
+          {socialFitNote(out, format.maxBytes, format.height, format.fps)}
         </p>
+      ) : note ? (
+        <p className={over ? "insp-warn tnum" : "insp-note tnum"}>{note}</p>
       ) : (
-        <p className="insp-note">Sets the canvas and the export size in one click.</p>
+        <p className="insp-note">Sets the canvas, framing, camera and export size in one click.</p>
       )}
     </InspectorGroup>
   );
+}
+
+function hasSafeArea(project: InspectorContext["project"]): boolean {
+  return safeInsets(project.format) !== null && project.frame.aspect === "9:16";
 }
 
 export function DetectPausesButton({
@@ -432,7 +471,7 @@ export function CanvasTab(ctx: InspectorContext) {
   return (
     <>
       <ClipGroup {...ctx} />
-      <SocialGroup {...ctx} />
+      <FormatGroup {...ctx} />
       <BackdropGroup {...ctx} />
       <FrameGroup {...ctx} />
       <TrimGroup {...ctx} />
