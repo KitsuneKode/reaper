@@ -1,4 +1,4 @@
-import { Captions, Mic, Music, RotateCcw, Scissors, Sparkles, Video, ZoomIn } from "lucide-react";
+import { Captions, Focus, Mic, Music, RotateCcw, Scissors, Video, ZoomIn } from "lucide-react";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -505,7 +505,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
             aria-label={`Restore pause ${formatTimecode(c0)} to ${formatTimecode(c1)}`}
             onClick={() => onRestoreCut(idx)}
           >
-            <RotateCcw strokeWidth={2} />
+            <RotateCcw strokeWidth={1.75} />
           </button>
         </Hint>
       ))}
@@ -561,7 +561,7 @@ export const AudioTrackRow = memo(function AudioTrackRow({
       >
         <span className="ve-pill-head">
           <span className="ve-pill-icon">
-            <Mic strokeWidth={2.25} aria-hidden="true" />
+            <Mic strokeWidth={1.75} aria-hidden="true" />
           </span>
           <span className="truncate">{label}</span>
         </span>
@@ -595,7 +595,7 @@ export const AudioTrackRow = memo(function AudioTrackRow({
                 onCutQuiet(q0, q1);
               }}
             >
-              <Scissors strokeWidth={2.25} aria-hidden="true" />
+              <Scissors strokeWidth={1.75} aria-hidden="true" />
             </button>
           </Hint>
         </span>
@@ -647,7 +647,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
     [zooms, pxPerMs, tlZoom],
   );
   const single = (z: ZoomKeyframe) => {
-    const Icon = z.auto ? Sparkles : ZoomIn;
+    const Icon = z.auto ? Focus : ZoomIn;
     return (
       <RangeBlock
         key={z.id}
@@ -664,7 +664,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
         onActivate={() => onSelect(z)}
         onCommit={(s, e) => onUpdateRange(z.id, s, e)}
       >
-        <Icon strokeWidth={2.25} aria-hidden="true" />
+        <Icon strokeWidth={1.75} aria-hidden="true" />
         <span className="tnum">{z.scale.toFixed(1)}×</span>
       </RangeBlock>
     );
@@ -696,7 +696,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
             data-ducked={ducked ? "true" : "false"}
             style={{ left: geo.trimStartPx, width: geo.trimWidthPx }}
           >
-            <Music strokeWidth={2.5} aria-hidden="true" />
+            <Music strokeWidth={1.75} aria-hidden="true" />
           </span>
         </Hint>
       )}
@@ -819,7 +819,7 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
             }}
             onCommit={(s, e) => onUpdateWebcamRange(kf.id, s, e)}
           >
-            <Video strokeWidth={2} className="size-3 shrink-0" aria-hidden="true" />
+            <Video strokeWidth={1.75} className="size-3 shrink-0" aria-hidden="true" />
             <span className="truncate">{CAM_MODE_LABEL[kf.mode]}</span>
           </RangeBlock>
         </Hint>
@@ -877,7 +877,7 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
             onActivate={() => onSeek(c.start_ms)}
             onCommit={(s, e) => onUpdateCaptionRange(c.id, s, e)}
           >
-            <Captions strokeWidth={2} className="size-3 shrink-0" aria-hidden="true" />
+            <Captions strokeWidth={1.75} className="size-3 shrink-0" aria-hidden="true" />
             <span className="truncate">{c.text || "Caption"}</span>
           </RangeBlock>
         </Hint>
@@ -1013,7 +1013,7 @@ function TakePill({
           onTrim={onTrim}
         />
       )}
-      <Mic strokeWidth={2.25} aria-hidden="true" />
+      <Mic strokeWidth={1.75} aria-hidden="true" />
       <span className="truncate">
         {name} · {takeLabel(takeLength(draft ?? clip))}
       </span>
@@ -1087,7 +1087,7 @@ export function VoiceOverTrackRow({
             width: pctOf(Math.max(1, liveSpan.srcEnd - liveSpan.srcStart), geo.totalDur),
           }}
         >
-          <Mic strokeWidth={2.25} />
+          <Mic strokeWidth={1.75} />
           <LiveWaveform
             active
             analyser={analyser}

@@ -7,7 +7,7 @@ import {
   Monitor,
   Pause,
   Play,
-  Scan,
+  SquareDashed,
   Video,
   VideoOff,
   Webcam,
@@ -41,11 +41,11 @@ interface FloatingPillProps {
 interface RadioOption<T extends string> {
   id: T;
   label: string;
-  Icon: typeof Scan;
+  Icon: typeof SquareDashed;
 }
 
 const SOURCES: RadioOption<CaptureSource>[] = [
-  { id: "region", label: "Region", Icon: Scan },
+  { id: "region", label: "Region", Icon: SquareDashed },
   { id: "window", label: "Window", Icon: AppWindow },
   { id: "screen", label: "Screen", Icon: Monitor },
 ];
@@ -151,7 +151,7 @@ function PillToggle({
 function PrimaryGlyph({ recording, mode }: { recording: boolean; mode: CaptureMode }) {
   if (recording) return <span className="stop-glyph" aria-hidden="true" />;
   if (mode === "video") return <span className="rec-dot" aria-hidden="true" />;
-  return <Camera className="jiggle-icon size-3.5" strokeWidth={2} aria-hidden="true" />;
+  return <Camera className="jiggle-icon size-3.5" strokeWidth={1.75} aria-hidden="true" />;
 }
 
 function PauseButton({ paused, onClick }: { paused: boolean; onClick: () => void }) {

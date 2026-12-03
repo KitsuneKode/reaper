@@ -172,7 +172,7 @@ export function ShotHeader({
           primary
           label="Copy"
           hint="Copy to clipboard"
-          icon={<Copy data-icon="inline-start" className="jiggle-icon" strokeWidth={2} />}
+          icon={<Copy data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />}
           unavailable={unavailable}
           onClick={() => void output.exportImage(true)}
         />

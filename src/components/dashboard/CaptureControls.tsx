@@ -36,7 +36,7 @@ function PrimaryGlyph({ busy, record }: { busy: boolean; record: boolean }) {
   return record ? (
     <span className="rec-dot" aria-hidden="true" />
   ) : (
-    <Camera data-icon="inline-start" strokeWidth={1.9} />
+    <Camera data-icon="inline-start" strokeWidth={1.75} />
   );
 }
 
@@ -75,7 +75,7 @@ function IdleControls(props: CaptureControlsProps) {
               />
             }
           >
-            <ChevronDown strokeWidth={2} />
+            <ChevronDown strokeWidth={1.75} />
           </PopoverTrigger>
           <PopoverContent align="end" sideOffset={8} className="w-76">
             <CaptureMenu {...props} />

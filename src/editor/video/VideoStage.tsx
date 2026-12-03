@@ -74,9 +74,9 @@ export function VideoStage({
       {shuttleDir !== 0 && (
         <div className="osd osd-shuttle" role="status">
           {shuttleDir < 0 ? (
-            <Rewind className="size-3.5" strokeWidth={2} aria-hidden="true" />
+            <Rewind className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           ) : (
-            <FastForward className="size-3.5" strokeWidth={2} aria-hidden="true" />
+            <FastForward className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           )}
           <span className="sr-only">{shuttleDir < 0 ? "Reverse" : "Forward"}</span>
           <span>{shuttleRate}×</span>
@@ -89,7 +89,7 @@ export function VideoStage({
       )}
       {aim && (
         <div className="osd" style={{ top: "auto", bottom: 14, transform: "translateX(-50%)" }}>
-          <Crosshair className="h-3.5 w-3.5" strokeWidth={2} />
+          <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} />
           Click where the zoom should land
         </div>
       )}

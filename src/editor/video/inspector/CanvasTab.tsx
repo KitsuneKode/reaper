@@ -348,11 +348,11 @@ function TrimGroup({ project, edits, tasks, player }: InspectorContext) {
       />
       <div className="flex gap-1.5">
         <Button variant="secondary" size="sm" className="flex-1" onClick={() => addRamp(2)}>
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           2× span
         </Button>
         <Button variant="secondary" size="sm" className="flex-1" onClick={() => addRamp(4)}>
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           4× span
         </Button>
       </div>

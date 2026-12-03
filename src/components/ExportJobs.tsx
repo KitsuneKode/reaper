@@ -56,7 +56,7 @@ function JobActions({ job }: { job: ExportJob }) {
         onClick={() => cancel(job)}
         aria-label={`Cancel the export of ${quoted(job)}`}
       >
-        <X data-icon="inline-start" strokeWidth={2} />
+        <X data-icon="inline-start" strokeWidth={1.75} />
         Cancel
       </Button>
     );

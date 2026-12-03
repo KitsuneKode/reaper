@@ -178,7 +178,7 @@ export function ExportControls({
         {exporting ? (
           <Spinner data-icon="inline-start" />
         ) : (
-          <Upload data-icon="inline-start" strokeWidth={2} />
+          <Upload data-icon="inline-start" strokeWidth={1.75} />
         )}
         <span className="tnum">{buttonLabel(job)}</span>
       </Button>
@@ -192,7 +192,7 @@ export function ExportControls({
             />
           }
         >
-          <ChevronDown strokeWidth={2} />
+          <ChevronDown strokeWidth={1.75} />
         </PopoverTrigger>
         <PopoverContent align="end" sideOffset={8} className="w-72">
           <ExportMenu
@@ -227,7 +227,7 @@ export function ExportControls({
             disabled={Boolean(job.cancelling)}
             onClick={handleCancel}
           >
-            <X strokeWidth={2} />
+            <X strokeWidth={1.75} />
           </Button>
         </Hint>
       )}

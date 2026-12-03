@@ -56,7 +56,7 @@ function MicPicker({ mics }: { mics: MicDevices }) {
             <Button variant="ghost" size="icon-xs" aria-label="Choose the voice-over microphone" />
           }
         >
-          <ChevronDown strokeWidth={2} />
+          <ChevronDown strokeWidth={1.75} />
         </DropdownMenuTrigger>
       </Hint>
       <DropdownMenuContent align="start" className="min-w-56">

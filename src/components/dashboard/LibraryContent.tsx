@@ -44,6 +44,7 @@ function EmptyLibrary(props: LibraryContentProps) {
   if (!props.capabilities.bridge_connected) {
     return (
       <LibraryEmpty
+        plate
         title={video ? "No recordings here yet" : "No screenshots here yet"}
         body={
           video
@@ -56,6 +57,7 @@ function EmptyLibrary(props: LibraryContentProps) {
   }
   return (
     <LibraryEmpty
+      plate
       title={video ? "No recordings yet" : "No screenshots yet"}
       body={
         video

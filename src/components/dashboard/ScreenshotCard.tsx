@@ -112,7 +112,7 @@ function ShotFlash({ busy, copied }: { busy: ShotBusy; copied: boolean }) {
           exit={{ opacity: 0, transition: { duration: 0.16 } }}
           transition={SPRING_SNAPPY}
         >
-          {busy ? <Spinner /> : <Copy strokeWidth={2} />}
+          {busy ? <Spinner /> : <Copy strokeWidth={1.75} />}
           {FLASH_LABEL[state]}
         </m.span>
       )}
@@ -136,7 +136,7 @@ export function ScreenshotCard({
   const title = project.title || "Untitled";
 
   return (
-    <li className="shot-card">
+    <li className="shot-card select-none">
       <Hint label="Open screenshot">
         <button
           type="button"

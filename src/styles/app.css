@@ -4,6 +4,7 @@
 
 @import "./tokens.css";
 @import "../../tokens/key-utilities.css";
+@import "../../tokens/plate-utility.css";
 
 @utility no-scrollbar {
   scrollbar-width: none;
@@ -72,6 +73,11 @@
   ::after {
     box-sizing: border-box;
     border-color: var(--border);
+  }
+
+  /* One stroke for every Lucide icon, so an icon without the prop doesn't draw at 2. */
+  svg.lucide:not([stroke-width="0"]) {
+    stroke-width: 1.75;
   }
 
   h1,
@@ -3347,7 +3353,7 @@
     left: -0.75px;
     width: 1.5px;
     border-radius: 1px;
-    background: var(--ink-1);
+    background: var(--primary);
   }
 
   .ve-playhead::after {
@@ -3358,7 +3364,7 @@
     width: 10px;
     height: 12px;
     border-radius: 3px 3px 5px 5px;
-    background: var(--ink-1);
+    background: var(--primary);
     box-shadow: 0 0 0 2px var(--card);
   }
 
