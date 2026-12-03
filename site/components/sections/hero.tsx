@@ -12,7 +12,7 @@ export function Hero() {
           </h1>
           <p className="enter enter-delay-1 measure text-lg/7 text-pretty text-ink-2 md:text-xl/8">
             Reaper records your screen, camera and voice, zooms in where you click and exports on
-            your GPU. It runs on Hyprland and keeps every take on your disk.
+            your GPU. Every take stays on your disk.
           </p>
           <div className="enter enter-delay-2 flex flex-wrap items-center gap-3">
             <ButtonLink href="#install" size="lg">
@@ -23,7 +23,7 @@ export function Hero() {
             </ButtonLink>
           </div>
           <p className="enter enter-delay-3 text-sm text-ink-3">
-            Open source under the {SITE.licence} licence. Version{" "}
+            Open source under the {SITE.licence} licence, made for Hyprland. Version{" "}
             <span className="font-mono tabular">{SITE.version}</span>.
           </p>
         </div>
