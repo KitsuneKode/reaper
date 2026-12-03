@@ -51,6 +51,12 @@ export function App() {
   const [tour, setTour] = useState<TourName | null>(null);
   const showShortcuts = useCallback(() => setShortcutsOpen(true), []);
   const closeTour = useCallback(() => setTour(null), []);
+  const openId = library.activeProject?.id ?? null;
+  const [tourScreen, setTourScreen] = useState(openId);
+  if (tourScreen !== openId) {
+    setTourScreen(openId);
+    setTour(null);
+  }
   const tourContext: TourName = library.activeProject?.kind === "video" ? "editor" : "library";
   const replayTour = useCallback(() => setTour(tourContext), [tourContext]);
   const inScreenshot = library.activeProject?.kind === "screenshot";
@@ -138,7 +144,7 @@ export function App() {
           onShowTour={replayTour}
         />
         <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
-        {tour && <Tour name={tour} scope={library.activeProject?.id ?? null} onClose={closeTour} />}
+        {tour && <Tour name={tour} onClose={closeTour} />}
         <Toaster theme={appearance.theme} position="top-center" offset={64} />
         <ExportJobToasts openProjectId={library.activeProject?.id ?? null} />
         {Agentation && (
