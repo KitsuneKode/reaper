@@ -86,6 +86,7 @@ async function createWindow(projectId) {
     minHeight: 620,
     show: false,
     title: "Reaper Studio",
+    icon: path.join(__dirname, "icon.png"),
     backgroundColor: "#0e1014",
     autoHideMenuBar: true,
     webPreferences: {

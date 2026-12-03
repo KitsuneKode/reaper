@@ -84,6 +84,7 @@ const child = spawn(findBridgeBin(), [], {
   env: {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     HOME: homeDir,
+    TMPDIR: work,
     XDG_RUNTIME_DIR: runDir,
     XDG_DATA_HOME: dataDir,
     XDG_STATE_HOME: stateDir,
@@ -101,12 +102,24 @@ try {
   const health = await fetch(`${baseUrl}/api/health`);
   assert.equal(health.status, 200, "GET /api/health must return 200");
 
-  // 2. HEAD / and HEAD /favicon.svg return 200 with Content-Length & nosniff
-  for (const asset of ["/", "/favicon.svg"]) {
+  // 2. Studio HTML and favicons are served with the expected MIME types and bytes
+  const staticAssets = {
+    "index.html": "text/html; charset=utf-8",
+    "favicon.svg": "image/svg+xml",
+    "favicon.ico": "image/vnd.microsoft.icon",
+  };
+  for (const [name, mime] of Object.entries(staticAssets)) {
+    const asset = name === "index.html" ? "/" : `/${name}`;
+    const expected = fs.readFileSync(path.join(ROOT, "dist", name));
     const head = await fetch(`${baseUrl}${asset}`, { method: "HEAD" });
     assert.equal(head.status, 200, `HEAD ${asset} must return 200`);
-    assert.ok(Number(head.headers.get("content-length")) > 0, `HEAD ${asset} needs Content-Length`);
+    assert.equal(Number(head.headers.get("content-length")), expected.length);
+    assert.equal(head.headers.get("content-type"), mime);
     assert.equal(head.headers.get("x-content-type-options"), "nosniff");
+    const get = await fetch(`${baseUrl}${asset}`);
+    assert.equal(get.status, 200, `GET ${asset} must return 200`);
+    assert.equal(get.headers.get("content-type"), mime);
+    assert.deepEqual(Buffer.from(await get.arrayBuffer()), expected);
   }
 
   // 3. Unauthenticated API access is rejected with 401

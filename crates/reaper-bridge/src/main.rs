@@ -1474,6 +1474,8 @@ fn serve_static(req: Request, path: &str, origin: Option<&str>, head_only: bool)
         (dist.join("index.html"), "text/html; charset=utf-8")
     } else if path == "/favicon.svg" {
         (dist.join("favicon.svg"), "image/svg+xml")
+    } else if path == "/favicon.ico" {
+        (dist.join("favicon.ico"), "image/vnd.microsoft.icon")
     } else if let Some(asset_name) = path.strip_prefix("/assets/") {
         let Ok(clean) = sanitize_filename(asset_name) else {
             let _ = req.respond(json_response(
