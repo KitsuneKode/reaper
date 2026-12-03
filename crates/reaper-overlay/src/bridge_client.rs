@@ -27,6 +27,8 @@ pub struct BridgeStatus {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub active_project_id: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

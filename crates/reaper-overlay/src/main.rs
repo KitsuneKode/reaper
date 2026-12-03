@@ -367,29 +367,37 @@ fn kuwai_hosts_recording() -> bool {
     let Ok(host) = fs::read_to_string(runtime_dir().join("host-ui")) else {
         return false;
     };
-    let mut fields = host.lines().next().unwrap_or_default().split_whitespace();
+    let mut lines = host.lines();
+    let mut fields = lines.next().unwrap_or_default().split_whitespace();
     if fields.next() != Some("kuwai") {
         return false;
     }
-    if host
-        .lines()
-        .nth(1)
-        .is_some_and(|line| line.trim() == "controls 0")
-    {
+    let Some(pid) = fields.next().and_then(|pid| pid.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    host_controls_available(lines, &stat)
+}
+
+fn host_controls_available<'a>(mut lines: impl Iterator<Item = &'a str>, stat: &str) -> bool {
+    let Some((_, fields)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let mut fields = fields.split_whitespace();
+    if !matches!(fields.next(), Some(state) if state != "Z" && state != "X") {
         return false;
     }
-    fields
-        .next()
-        .and_then(|pid| pid.parse::<u32>().ok())
-        .is_some_and(|pid| {
-            fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| {
-                    stat.rsplit_once(") ")
-                        .map(|(_, fields)| fields.starts_with("Z "))
-                })
-                == Some(false)
-        })
+    let start_ticks = fields.nth(18);
+    lines.all(|line| {
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("controls") => words.next() == Some("1"),
+            Some("started") => matches!(words.next(), Some(ticks) if Some(ticks) == start_ticks),
+            _ => true,
+        }
+    })
 }
 
 fn pointer_gdk_monitor() -> Option<gdk::Monitor> {
@@ -756,7 +764,11 @@ fn send_ipc_command(cmd: &str) -> Result<String, String> {
 
 fn format_timer(ms: u64) -> String {
     let secs = ms / 1000;
-    format!("{:02}:{:02}", secs / 60, secs % 60)
+    if secs < 3600 {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    }
 }
 
 /// What every surface shares: one bridge, one set of preferences, one glass theme.
@@ -1072,6 +1084,31 @@ fn spawn_reaped(mut cmd: Command) {
             let _ = child.wait();
         });
     }
+}
+
+fn show_recording_problem(app: &Application, action: &str, reason: &str) {
+    eprintln!("reaper-overlay: couldn't {action}: {reason}");
+    let reason = reason.to_ascii_lowercase();
+    let detail = if reason.contains("export") {
+        "Finish the active export first."
+    } else if reason.contains("disk space") {
+        "Free more disk space and try again."
+    } else if reason.contains("no longer connected") {
+        "Choose a connected display."
+    } else if reason.contains("no longer available") || reason.contains("target window") {
+        "Choose a window that is still open."
+    } else if reason.contains("already") {
+        "A recording is already in progress."
+    } else if reason.contains("no active recording") {
+        "The recording has already ended."
+    } else if reason.contains("every display") {
+        "Check the recorded displays and try again."
+    } else if reason.contains("audio") || reason.contains("microphone") {
+        "Check the selected audio devices."
+    } else {
+        "Check the recording setup and try again."
+    };
+    show_shot_status(app, &format!("Couldn’t {action}. {detail}"));
 }
 
 fn show_shot_status(app: &Application, message: &str) {
@@ -2563,7 +2600,7 @@ fn build_ui(
     let live_dot = GtkBox::new(Orientation::Horizontal, 0);
     live_dot.add_css_class("pill-live-dot");
     live_dot.set_valign(Align::Center);
-    let timer_lbl = Label::new(Some("00:00"));
+    let timer_lbl = Label::new(Some("0:00"));
     timer_lbl.add_css_class("pill-timer");
     let mic_level = Rc::new(Cell::new(0.0_f64));
     let vu_meter = DrawingArea::new();
@@ -2770,7 +2807,7 @@ fn build_ui(
                 stop_lbl.set_text(match (st.saving, st.stop) {
                     (true, _) | (_, StopState::Pending) => "Saving…",
                     (_, StopState::Ready) => "Stop",
-                    (_, StopState::Failed) => "Retry Stop",
+                    (_, StopState::Failed) => "Retry stop",
                 });
                 if st.paused {
                     live_dot.add_css_class("is-paused");
@@ -3460,8 +3497,12 @@ fn build_ui(
                     } else {
                         plan_parking(&win_c, area)
                     };
-                    let hide = plan == park::Park::Hide;
+                    let mut hide = plan == park::Park::Hide;
                     let mut saved = apply_parking(&win_c, &pos_c, &plan);
+                    if saved.is_none() && plan != park::Park::Stay {
+                        hide = true;
+                        saved = apply_parking(&win_c, &pos_c, &park::Park::Hide);
+                    }
                     if let Some(s) = saved.as_mut() {
                         s.hidden = hide;
                     }
@@ -3541,7 +3582,12 @@ fn build_ui(
                             }
                             Err(e) => {
                                 eprintln!("reaper-overlay: capture error: {e}");
-                                show_shot_status(&app_done, &e);
+                                show_recording_problem(&app_done, "start recording", &e);
+                                if runtime_dir().join("recording.active").exists() {
+                                    win_done.set_visible(false);
+                                    ref_done();
+                                    return glib::ControlFlow::Break;
+                                }
                                 if let Some(saved) = parked_done.borrow_mut().take() {
                                     unpark(&win_done, &pos_done, saved);
                                 }
@@ -3610,7 +3656,7 @@ fn build_ui(
                         launch_with_region(Some(rect), true);
                     } else {
                         if let Err(error) = result {
-                            show_shot_status(&app, &error);
+                            show_recording_problem(&app, "start region recording", &error);
                         }
                         pending.set(false);
                         state.borrow_mut().starting = false;
@@ -3639,6 +3685,11 @@ fn build_ui(
             if state.borrow().pause_pending {
                 return;
             }
+            let action = if state.borrow().paused {
+                "resume recording"
+            } else {
+                "pause recording"
+            };
             state.borrow_mut().pause_pending = true;
             refresh();
             let mut bridge = client.borrow().clone();
@@ -3655,7 +3706,7 @@ fn build_ui(
                 state.borrow_mut().pause_pending = false;
                 match result {
                     Ok(status) => state.borrow_mut().sync_recording_status(status),
-                    Err(error) => show_shot_status(&app, &error),
+                    Err(error) => show_recording_problem(&app, action, &error),
                 }
                 refresh();
             });
@@ -3720,7 +3771,7 @@ fn build_ui(
                     }
                     Err(e) => {
                         eprintln!("reaper-overlay: stop failed: {e}");
-                        show_shot_status(&app, &e);
+                        show_recording_problem(&app, "stop recording", &e);
                         let still_recording = {
                             let mut s = st_done.borrow_mut();
                             s.stop = if s.recording {
@@ -4006,6 +4057,7 @@ fn build_ui(
         let parked_c = Rc::clone(&parked);
         let pins_c = Rc::clone(&record_pins);
         let tick = Cell::new(0u32);
+        let last_notice = Rc::new(RefCell::new(None));
         let prepare = Rc::clone(&prepare_executable);
         glib::timeout_add_local(Duration::from_millis(500), move || {
             let (is_rec, lost, stop, last_vis) = {
@@ -4041,11 +4093,31 @@ fn build_ui(
                     let pins = Rc::clone(&pins_c);
                     let prefs = Rc::clone(&prefs_c);
                     let pending = Rc::clone(&pending);
+                    let last_notice = Rc::clone(&last_notice);
+                    let app = app_c.clone();
                     glib::spawn_future_local(async move {
                         let result = gio::spawn_blocking(move || bridge.status())
                             .await
                             .unwrap_or_else(|_| Err("status worker stopped".into()));
                         inflight.set(false);
+                        let notice = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|status| {
+                                let mut last = last_notice.borrow_mut();
+                                let changed = *last != status.notice;
+                                *last = status.notice.clone();
+                                changed.then_some(status.notice.as_deref()).flatten()
+                            })
+                            .and_then(|notice| match notice {
+                                "disk_space" => {
+                                    Some("Recording stopped because disk space ran low.")
+                                }
+                                "sleep" => Some("Recording paused before sleep."),
+                                "recorder_exited" => Some("The recording ended unexpectedly."),
+                                "save_failed" => Some("Couldn’t save the recording."),
+                                _ => None,
+                            });
                         {
                             let mut s = st.borrow_mut();
                             s.poll_result(result);
@@ -4061,6 +4133,9 @@ fn build_ui(
                             && !prefs.borrow().hide_during_recording
                         {
                             update_host_controls(&win, &pos, &parked);
+                        }
+                        if let Some(message) = notice {
+                            show_shot_status(&app, message);
                         }
                         refresh();
                     });
