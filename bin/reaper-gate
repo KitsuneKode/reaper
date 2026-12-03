@@ -37,6 +37,9 @@ bun test
 step "Frontend production build"
 bun run build
 
+step "Screenshot preview == saved PNG (headless Chrome)"
+bun run scripts/shot-parity.ts
+
 step "React Doctor (100/100 gate)"
 doctor_out=$(bunx react-doctor . --no-dead-code --offline </dev/null)
 printf '%s\n' "$doctor_out"
