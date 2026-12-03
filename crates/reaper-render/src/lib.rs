@@ -277,7 +277,8 @@ pub fn webcam_layout_in(
     };
 
     let lerp = |a: f32, b: f32| a + (b - a) * w;
-    let margin = (width.min(height) * 0.035).clamp(12.0, 36.0);
+    let unit = width.min(height) / 1080.0;
+    let margin = (width.min(height) * 0.035).clamp(12.0 * unit, 36.0 * unit);
     match mode {
         "fullscreen" => {
             let target = [
@@ -293,7 +294,7 @@ pub fn webcam_layout_in(
                     lerp(base_rect[2], target[2]),
                     lerp(base_rect[3], target[3]),
                 ],
-                radius: lerp(base_radius, 20.0),
+                radius: lerp(base_radius, 20.0 * unit),
                 opacity: 1.0,
             }
         }
@@ -312,7 +313,7 @@ pub fn webcam_layout_in(
                     lerp(base_rect[2], target[2]),
                     lerp(base_rect[3], target[3]),
                 ],
-                radius: lerp(base_radius, 18.0),
+                radius: lerp(base_radius, 18.0 * unit),
                 opacity: 1.0,
             }
         }
@@ -1215,7 +1216,7 @@ impl GpuCompositor {
                 layout.opacity,
                 cfg.bg_blur.clamp(0.0, 1.0) as f32,
                 params.dip_black.clamp(0.0, 1.0),
-                0.0,
+                self.out_width.min(self.out_height) as f32 / 1080.0,
             ]
         } else {
             [0.0, 0.0, params.dip_black.clamp(0.0, 1.0), 0.0]

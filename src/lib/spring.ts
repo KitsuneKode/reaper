@@ -661,14 +661,15 @@ export function webcamLayoutAt(
     return { x: base.x, y: base.y, w: base.w, h: base.h, radius: baseRadius, opacity: 1 };
   }
   const lerp = (a: number, b: number) => a + (b - a) * bestW;
-  const margin = Math.max(12, Math.min(36, Math.min(outW, outH) * 0.035));
+  const unit = Math.min(outW, outH) / 1080;
+  const margin = Math.max(12 * unit, Math.min(36 * unit, Math.min(outW, outH) * 0.035));
   if (bestMode === "fullscreen") {
     return {
       x: lerp(base.x, margin),
       y: lerp(base.y, margin),
       w: lerp(base.w, Math.max(2, outW - margin * 2)),
       h: lerp(base.h, Math.max(2, outH - margin * 2)),
-      radius: lerp(baseRadius, 20),
+      radius: lerp(baseRadius, 20 * unit),
       opacity: 1,
     };
   }
@@ -679,7 +680,7 @@ export function webcamLayoutAt(
       y: lerp(base.y, margin),
       w: lerp(base.w, panelW),
       h: lerp(base.h, Math.max(2, outH - margin * 2)),
-      radius: lerp(baseRadius, 18),
+      radius: lerp(baseRadius, 18 * unit),
       opacity: 1,
     };
   }

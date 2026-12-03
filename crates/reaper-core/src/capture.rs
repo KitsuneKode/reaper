@@ -2949,6 +2949,7 @@ fn spawn_post_capture_jobs(
         let _job = job;
         let proxy = generate_preview_proxy(&video_path, &project_id);
         patch_project_derivatives(&project_id, proxy.as_ref(), None, None, &on_change);
+        generate_monitor_proxies(&project_id, &on_change);
         join_pending_camera(&project_id, &on_change);
         build_and_store_preview(&project_id, &on_change);
     });
@@ -3191,108 +3192,128 @@ pub(crate) fn low_priority_ffmpeg() -> Command {
 }
 
 fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf> {
-    let proxy_path = media_dir().join(format!("{project_id}.proxy.mp4"));
-    let nvenc_ok = low_priority_ffmpeg()
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(video_path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            "scale=-2:min(ih\\,1080),format=yuv420p",
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p1",
-            "-cq",
-            "23",
-            "-g",
-            "30",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-        ])
-        .arg(&proxy_path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if nvenc_ok && proxy_path.exists() {
-        return Some(proxy_path);
+    let out = media_dir().join(format!("{project_id}.proxy.mp4"));
+    encode_scrub_proxy(video_path, &out, true).then_some(out)
+}
+
+/// Encodes `src` as a scrubbing proxy at `out`: H.264 4:2:0, no B-frames, a keyframe
+/// every half second, at most 720 lines, moov first. NVENC, then VA-API, then x264.
+fn encode_scrub_proxy(src: &Path, out: &Path, with_audio: bool) -> bool {
+    let tmp = out.with_extension(format!("{}.part.mp4", uuid::Uuid::new_v4().simple()));
+    let gop = (probe_frame_rate(src).unwrap_or(30.0) / 2.0)
+        .round()
+        .max(1.0)
+        .to_string();
+    let common = |cmd: &mut Command, vf: &str| {
+        cmd.arg("-i").arg(src).args(["-map", "0:v:0"]);
+        if with_audio {
+            cmd.args(["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"]);
+        } else {
+            cmd.arg("-an");
+        }
+        cmd.args(["-vf", vf, "-bf", "0", "-g", &gop, "-keyint_min", &gop])
+            .args(["-movflags", "+faststart"]);
+    };
+    let mut attempts: Vec<Command> = Vec::new();
+    {
+        let mut cmd = low_priority_ffmpeg();
+        cmd.args(["-y", "-loglevel", "error"]);
+        common(&mut cmd, "scale=-2:min(ih\\,720),format=yuv420p");
+        cmd.args(["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "23"]);
+        attempts.push(cmd);
     }
     if let Some((dev, driver)) = find_vaapi_render_node() {
         let mut cmd = low_priority_ffmpeg();
         if let Some(drv) = driver {
             cmd.env("LIBVA_DRIVER_NAME", drv);
         }
-        let vaapi_ok = cmd
-            .args(["-y", "-loglevel", "error", "-vaapi_device"])
-            .arg(&dev)
-            .args(["-i"])
-            .arg(video_path)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-vf",
-                "scale=-2:min(ih\\,1080),format=nv12,hwupload",
-                "-c:v",
-                "h264_vaapi",
-                "-qp",
-                "23",
-                "-g",
-                "30",
-                "-movflags",
-                "+faststart",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-            ])
-            .arg(&proxy_path)
+        cmd.args(["-y", "-loglevel", "error", "-vaapi_device"])
+            .arg(&dev);
+        common(&mut cmd, "scale=-2:min(ih\\,720),format=nv12,hwupload");
+        cmd.args(["-c:v", "h264_vaapi", "-qp", "23"]);
+        attempts.push(cmd);
+    }
+    {
+        let mut cmd = low_priority_ffmpeg();
+        cmd.args(["-y", "-loglevel", "error"]);
+        common(&mut cmd, "scale=-2:min(ih\\,720),format=yuv420p");
+        cmd.args([
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        ]);
+        attempts.push(cmd);
+    }
+    for mut cmd in attempts {
+        let ok = cmd
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        if vaapi_ok && proxy_path.exists() {
-            return Some(proxy_path);
+        if ok && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0) && fs::rename(&tmp, out).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    false
+}
+
+fn probe_frame_rate(path: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate",
+        ])
+        .args(["-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (n, d) = text.trim().split_once('/')?;
+    let fps = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+/// A proxy for every monitor track that has none, so switching monitors in the studio
+/// never decodes a full-resolution 4:4:4 recording.
+fn generate_monitor_proxies(project_id: &str, on_change: &Option<CatalogCallback>) {
+    let Ok(ReaperProject::Video(vp)) = crate::project::load_project(&projects_dir(), project_id)
+    else {
+        return;
+    };
+    let mut made: Vec<(String, String)> = Vec::new();
+    for (i, track) in vp.monitor_tracks.iter().enumerate() {
+        if track.proxy_path.is_some() {
+            continue;
+        }
+        let proxy = if track.video_path == vp.video_path {
+            vp.proxy_path.clone()
+        } else {
+            let out = media_dir().join(format!("{project_id}.mon-{i}.proxy.mp4"));
+            encode_scrub_proxy(Path::new(&track.video_path), &out, false)
+                .then(|| out.to_string_lossy().into_owned())
+        };
+        if let Some(proxy) = proxy {
+            made.push((track.name.clone(), proxy));
         }
     }
-    let sw_ok = low_priority_ffmpeg()
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(video_path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            "scale=-2:min(ih\\,1080),format=yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            "-g",
-            "30",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-        ])
-        .arg(&proxy_path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if sw_ok && proxy_path.exists() {
-        Some(proxy_path)
-    } else {
-        None
+    if made.is_empty() {
+        return;
     }
+    patch_video_project(project_id, on_change, |vp| {
+        for track in &mut vp.monitor_tracks {
+            if track.proxy_path.is_none() {
+                if let Some((_, p)) = made.iter().find(|(n, _)| *n == track.name) {
+                    track.proxy_path = Some(p.clone());
+                }
+            }
+        }
+    });
 }
 
 pub fn parse_slurp_rect(raw: &str) -> Option<Rect> {
@@ -3790,6 +3811,66 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.base);
         }
+    }
+
+    #[test]
+    fn scrub_proxies_are_420_without_b_frames_with_half_second_keyframes() {
+        let t = Take::new();
+        let src = t.mdir.join("mon.mp4");
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=3",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv444p",
+                "-g",
+                "300",
+            ])
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok);
+        let out = t.mdir.join("mon.proxy.mp4");
+        assert!(encode_scrub_proxy(&src, &out, false));
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .args([
+                "stream=height,pix_fmt,has_b_frames:packet=pts_time,flags",
+                "-of",
+                "json",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let stream = &v["streams"][0];
+        assert_eq!(stream["pix_fmt"], "yuv420p");
+        assert_eq!(stream["height"], 720);
+        assert_eq!(stream["has_b_frames"], 0);
+        let mut keys: Vec<f64> = v["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["flags"].as_str().is_some_and(|f| f.starts_with('K')))
+            .filter_map(|p| p["pts_time"].as_str()?.parse().ok())
+            .collect();
+        keys.sort_by(f64::total_cmp);
+        assert!(keys.len() >= 6, "keyframes at {keys:?}");
+        assert!(
+            keys.windows(2).all(|w| w[1] - w[0] <= 0.51),
+            "keyframes at {keys:?}"
+        );
     }
 
     #[test]

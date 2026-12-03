@@ -453,8 +453,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let half_size = u.webcam_rect.zw * 0.5;
         let rel = px - (u.webcam_rect.xy + half_size);
         let radius_wc = min(u.webcam_crop.w, min(half_size.x, half_size.y));
-        let shadow_dist = sd_rounded_box(rel - vec2<f32>(0.0, 8.0), half_size, radius_wc);
-        color *= 1.0 - u.scene_alpha * wc_opacity * u.webcam_crop.z * (1.0 - smoothstep(-24.0, 24.0, shadow_dist));
+        // The shadow and rim are drawn at 1080p sizes and scale with the output (webcam_fx.w).
+        let wc_unit = max(u.webcam_fx.w, 0.25);
+        let shadow_dist = sd_rounded_box(rel - vec2<f32>(0.0, 8.0 * wc_unit), half_size, radius_wc);
+        color *= 1.0 - u.scene_alpha * wc_opacity * u.webcam_crop.z * (1.0 - smoothstep(-24.0 * wc_unit, 24.0 * wc_unit, shadow_dist));
         let dist = sd_rounded_box(rel, half_size, radius_wc);
         let coverage = clamp(0.5 - dist, 0.0, 1.0);
         if (coverage > 0.0) {
@@ -492,7 +494,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let face_alpha = coverage * u.scene_alpha * wc_opacity;
             color = mix(color, vec3<f32>(21.0, 21.0, 23.0) / 255.0, face_alpha);
             color = mix(color, camera.rgb, camera.a * face_alpha);
-            let rim = coverage - clamp(0.5 - (dist + 1.5), 0.0, 1.0);
+            let rim = coverage - clamp(0.5 - (dist + max(1.5 * wc_unit, 1.0)), 0.0, 1.0);
             color = mix(color, vec3<f32>(1.0), rim * 0.22 * u.webcam_flags.z * u.scene_alpha * wc_opacity);
         }
     }
@@ -505,14 +507,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
             // The pill texture stores premultiplied RGBA so filtered edges stay clean.
             let pill = textureSampleLevel(hud_tex, frame_samp, uv, 0.0);
-            color = color * (1.0 - pill.a * u.hud_alpha) + pill.rgb * u.hud_alpha;
+            let hud_a = u.hud_alpha * u.scene_alpha;
+            color = color * (1.0 - pill.a * hud_a) + pill.rgb * hud_a;
         }
     }
     if (u.caption_alpha > 0.0) {
         let uv = (px - u.caption_rect.xy) / max(u.caption_rect.zw, vec2<f32>(1e-4));
         if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
             let cap = textureSampleLevel(caption_tex, frame_samp, uv, 0.0);
-            color = color * (1.0 - cap.a * u.caption_alpha) + cap.rgb * u.caption_alpha;
+            let cap_a = u.caption_alpha * u.scene_alpha;
+            color = color * (1.0 - cap.a * cap_a) + cap.rgb * cap_a;
         }
     }
     if (u.wm_params.x > 0.5) {
