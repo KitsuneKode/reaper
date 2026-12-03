@@ -551,6 +551,17 @@ fn monitor_file_stem(name: &str, used: &mut HashSet<String>) -> String {
     stem
 }
 
+/// A step after which what is on disk must recover whole. Under test, `REAPER_KILL_AT`
+/// naming it ends the process there with SIGKILL, as a crash or power cut would.
+#[inline]
+fn commit_point(_step: &str) {
+    #[cfg(test)]
+    if std::env::var("REAPER_KILL_AT").is_ok_and(|at| at == _step) {
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    }
+}
+
 fn now_realtime_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1720,6 +1731,7 @@ fn recover_take(
         retire();
         return None;
     };
+    commit_point("recovery-primary-salvaged");
     let first_frame = parse_first_frame_ts(&ts_path);
     let anchor = first_frame
         .map(|(_, real)| real)
@@ -1729,6 +1741,7 @@ fn recover_take(
         .clone()
         .filter(|_| anchor > 0)
         .and_then(|journal| crate::camera_rec::assemble_camera(journal, anchor, true));
+    commit_point("recovery-camera-assembled");
     let mut monitor_tracks = Vec::new();
     for m in &meta.extra_monitors {
         let p = Path::new(&m.track.video_path);
@@ -1744,6 +1757,7 @@ fn recover_take(
             None => quarantine_file(p),
         }
     }
+    commit_point("recovery-monitors-salvaged");
     if !monitor_tracks.is_empty() {
         if let Some(primary) = &meta.primary_track {
             monitor_tracks.insert(
@@ -1826,9 +1840,11 @@ fn recover_take(
     };
     match crate::project::create_project(pdir, &ReaperProject::Video(proj.clone())) {
         Ok(true) => {
+            commit_point("recovery-project-created");
             for leftover in camera.iter().flat_map(|c| &c.leftovers) {
                 let _ = fs::remove_file(leftover);
             }
+            commit_point("recovery-leftovers-removed");
             retire();
             if spawn_jobs {
                 spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
@@ -2682,6 +2698,7 @@ impl RecorderController {
     ) -> Result<VideoProject, String> {
         let elapsed_ms = rec.current_elapsed_ms();
         rec.stop_children(interrupted);
+        commit_point("recorders-stopped");
         let first_frame_ts = parse_first_frame_ts(&first_frame_path(&rec.video_path));
         let mut saved_extra_tracks = Vec::new();
         for em in std::mem::take(&mut rec.extra_monitors) {
@@ -2807,6 +2824,7 @@ impl RecorderController {
         };
         let telemetry_written = serde_json::to_string_pretty(&sidecar)
             .is_ok_and(|json| write_file_durable(&rec.telemetry_path, json.as_bytes()).is_ok());
+        commit_point("telemetry-written");
         let zooms = if rec.auto_zoom {
             generate_auto_zooms(&samples, duration_ms, 1.65)
         } else {
@@ -2817,6 +2835,7 @@ impl RecorderController {
             .camera
             .take()
             .and_then(|camera| camera.finish(anchor_realtime_us));
+        commit_point("camera-joined");
         let saved_webcam = camera_take
             .as_ref()
             .map(|t| t.path.to_string_lossy().into_owned());
@@ -2925,10 +2944,13 @@ impl RecorderController {
         };
         save_project(&projects_dir(), &ReaperProject::Video(proj.clone()))
             .map_err(|e| e.to_string())?;
+        commit_point("project-saved");
         for leftover in camera_take.iter().flat_map(|t| &t.leftovers) {
             let _ = fs::remove_file(leftover);
         }
+        commit_point("camera-leftovers-removed");
         let _ = fs::remove_file(&rec.sidecar_path);
+        commit_point("journal-retired");
         let _ = fs::remove_file(first_frame_path(&rec.video_path));
         if !interrupted {
             let safe_title: String = proj
@@ -2942,6 +2964,7 @@ impl RecorderController {
             );
             let _ = write_file_durable(&recording_saved_marker_path(), saved_line.as_bytes());
         }
+        commit_point("saved-marker");
 
         // Kick off non-blocking background proxy + peaks + poster generation
         spawn_post_capture_jobs(
@@ -4094,6 +4117,324 @@ mod tests {
         assert!(now_mono_us() > 0);
         let before = now_mono_us();
         assert!(now_mono_us() >= before);
+    }
+
+    const STOP_STEPS: &[&str] = &[
+        "before-stop",
+        "recorders-stopped",
+        "telemetry-written",
+        "camera-joined",
+        "project-saved",
+        "camera-leftovers-removed",
+        "journal-retired",
+        "saved-marker",
+        "returned",
+    ];
+
+    const RECOVERY_STEPS: &[Option<&str>] = &[
+        None,
+        Some("recovery-primary-salvaged"),
+        Some("recovery-camera-assembled"),
+        Some("recovery-monitors-salvaged"),
+        Some("recovery-project-created"),
+        Some("recovery-leftovers-removed"),
+    ];
+
+    const KILL_ID: &str = "vid-killtest";
+
+    /// Runs inside a child of the kill test (`REAPER_KILL_ROLE`): records a take with an
+    /// extra monitor and a camera into `REAPER_DATA_DIR` and stops it, or recovers that
+    /// folder, until `REAPER_KILL_AT` kills it.
+    #[test]
+    fn kill_harness_child() {
+        match std::env::var("REAPER_KILL_ROLE").as_deref() {
+            Ok("take") => kill_harness_take(),
+            Ok("recover") => {
+                recover_orphaned_recordings_in(
+                    &media_dir(),
+                    &projects_dir(),
+                    &recording_marker_path(),
+                    false,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn kill_harness_take() {
+        let mdir = media_dir();
+        let run = reaper_runtime_dir();
+        let stamp = |video: &Path| {
+            fs::write(
+                first_frame_path(video),
+                format!("{} {}\n", now_mono_us(), now_realtime_us()),
+            )
+            .unwrap();
+        };
+        let video = mdir.join(format!("{KILL_ID}.mp4"));
+        let monitor = mdir.join(format!("{KILL_ID}.mon-HDMI-A-1.mp4"));
+        let camera = crate::camera_rec::CameraRecorder::start(
+            crate::camera_rec::CameraInput::Clock,
+            mdir.join(format!("{KILL_ID}.cam.mp4")),
+        )
+        .expect("camera starts");
+        let started_realtime_us = now_realtime_us();
+        stamp(&video);
+        stamp(&monitor);
+        make_video(&video, 3.0, true);
+        make_video(&monitor, 3.0, true);
+        thread::sleep(Duration::from_millis(2500));
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 90,
+        };
+        let sample = |ms: u64, x: f64| TimedCursorSample {
+            realtime_us: started_realtime_us + ms * 1000,
+            mono_us: 0,
+            paused_offset_ms: 0,
+            x,
+            y: 0.5,
+            clicked: false,
+            button: None,
+            monitor: None,
+            shape: None,
+        };
+        let ctrl = RecorderController::new();
+        *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            created_at: now_iso(),
+            project_id: KILL_ID.into(),
+            video_path: video.clone(),
+            telemetry_path: mdir.join(format!("{KILL_ID}.kcap.json")),
+            log_path: mdir.join(format!("{KILL_ID}.gsr.log")),
+            marker_path: recording_marker_path(),
+            sidecar_path: mdir.join(format!("{KILL_ID}.active.json")),
+            ipc_socket: run.join(format!("gsr-{KILL_ID}.sock")),
+            child: Command::new("sleep").arg("30").spawn().unwrap(),
+            extra_monitors: vec![ExtraMonitorRecorder {
+                name: "HDMI-A-1".into(),
+                rect,
+                width: 160,
+                height: 90,
+                video_path: monitor,
+                ipc_socket: run.join(format!("gsr-{KILL_ID}-mon.sock")),
+                log_path: mdir.join(format!("{KILL_ID}.mon-HDMI-A-1.gsr.log")),
+                child: Command::new("sleep").arg("30").spawn().unwrap(),
+                lost_at_ms: None,
+            }],
+            primary_monitor_name: Some("DP-1".into()),
+            primary_monitor_rect: rect,
+            camera: Some(camera),
+            started_at: Instant::now(),
+            started_realtime_us,
+            paused_at: None,
+            paused_total_ms: Arc::new(AtomicU64::new(0)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            source: CaptureSource::Screen,
+            fps: 30,
+            preset: "share".into(),
+            width: 160,
+            height: 90,
+            logical_bounds: rect,
+            auto_zoom: true,
+            webcam_enabled: true,
+            cursor_baked_in: false,
+            audio_tracks: Vec::new(),
+            stop_telemetry: Arc::new(AtomicBool::new(false)),
+            samples: Arc::new(Mutex::new(vec![sample(400, 0.2), sample(1600, 0.8)])),
+            keystrokes: Arc::default(),
+            monitor_switches: Arc::default(),
+            ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(true),
+            mic_device: None,
+        });
+        if let Some(rec) = lock_unpoison(&ctrl.active).as_ref() {
+            rec.write_journal();
+        }
+        commit_point("before-stop");
+        let saved = ctrl.stop_recording();
+        assert!(saved.is_ok(), "the take saves: {saved:?}");
+        commit_point("returned");
+    }
+
+    fn kill_harness_run(root: &Path, role: &str, step: Option<&str>) -> std::process::ExitStatus {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "capture::tests::kill_harness_child",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env("REAPER_KILL_ROLE", role)
+        .env("REAPER_DATA_DIR", root.join("data"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env_remove("REAPER_KILL_AT")
+        .stdout(Stdio::null())
+        .stderr(File::create(root.join(format!("{role}.log"))).unwrap());
+        if let Some(step) = step {
+            cmd.env("REAPER_KILL_AT", step);
+        }
+        cmd.status().unwrap()
+    }
+
+    /// Copies a killed take's data and runtime folders, pointing its journals at the copy.
+    fn kill_harness_copy(root: &Path, copy: &Path) {
+        fs::create_dir_all(copy).unwrap();
+        let (from, to) = (root.join("data"), copy.join("data"));
+        let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+        for dir in ["data", "run"] {
+            let copied = Command::new("cp")
+                .arg("-a")
+                .arg(root.join(dir))
+                .arg(copy.join(dir))
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(copied, "copy {dir}");
+        }
+        for (rel, bytes) in kill_harness_snapshot(&copy.join("data")) {
+            if rel.ends_with(".json") {
+                let text = String::from_utf8_lossy(&bytes).replace(&*from, &to);
+                fs::write(copy.join("data").join(rel), text).unwrap();
+            }
+        }
+    }
+
+    fn kill_harness_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    files.insert(rel, fs::read(&path).unwrap_or_default());
+                }
+            }
+        }
+        files
+    }
+
+    /// Kills a take at every step of its stop where something becomes durable, then kills
+    /// its first recovery at every step of that, and requires two more restarts to leave
+    /// byte-identical data with the take saved once, whole, and nothing quarantined.
+    #[test]
+    fn a_take_killed_at_any_commit_point_recovers_the_same_project_twice() {
+        use std::os::unix::process::ExitStatusExt;
+        let base =
+            std::env::temp_dir().join(format!("reaper-kill-{}", uuid::Uuid::new_v4().simple()));
+        let workers: Vec<_> = STOP_STEPS
+            .iter()
+            .map(|&step| {
+                let root = base.join(step);
+                thread::spawn(move || -> Vec<String> {
+                    let mut failures = Vec::new();
+                    fs::create_dir_all(root.join("data")).unwrap();
+                    fs::create_dir_all(root.join("run")).unwrap();
+                    let status = kill_harness_run(&root, "take", Some(step));
+                    if status.signal() != Some(9) {
+                        let log = fs::read_to_string(root.join("take.log")).unwrap_or_default();
+                        return vec![format!("{step}: the take was not killed ({status}): {log}")];
+                    }
+                    for recovery_step in RECOVERY_STEPS {
+                        let label = format!("{step} / {}", recovery_step.unwrap_or("recovered"));
+                        let copy = root.join(recovery_step.unwrap_or("whole"));
+                        kill_harness_copy(&root, &copy);
+                        let status = kill_harness_run(&copy, "recover", *recovery_step);
+                        let unsaved = STOP_STEPS.iter().position(|s| *s == step)
+                            < STOP_STEPS.iter().position(|s| *s == "project-saved");
+                        let expected = if unsaved && recovery_step.is_some() {
+                            status.signal() == Some(9)
+                        } else {
+                            status.success()
+                        };
+                        if !expected {
+                            failures.push(format!("{label}: recovery ended with {status}"));
+                            continue;
+                        }
+                        let (mdir, pdir) = (copy.join("data/media"), copy.join("data/projects"));
+                        let marker = copy.join("run/reaper/recording.active");
+                        recover_orphaned_recordings_in(&mdir, &pdir, &marker, false, true);
+                        let first = kill_harness_snapshot(&copy.join("data"));
+                        recover_orphaned_recordings_in(&mdir, &pdir, &marker, false, true);
+                        let second = kill_harness_snapshot(&copy.join("data"));
+                        if first != second {
+                            let changed: Vec<_> = first
+                                .keys()
+                                .chain(second.keys())
+                                .filter(|k| first.get(*k) != second.get(*k))
+                                .collect();
+                            failures.push(format!("{label}: restarts differ in {changed:?}"));
+                        }
+                        let journals: Vec<_> = first
+                            .keys()
+                            .filter(|k| k.ends_with(".active.json"))
+                            .collect();
+                        if !journals.is_empty() {
+                            failures.push(format!("{label}: journals left {journals:?}"));
+                        }
+                        let quarantined: Vec<_> =
+                            first.keys().filter(|k| k.contains("quarantine/")).collect();
+                        if !quarantined.is_empty() {
+                            failures.push(format!("{label}: quarantined {quarantined:?}"));
+                        }
+                        let project = match crate::project::load_project(&pdir, KILL_ID) {
+                            Ok(ReaperProject::Video(project)) => project,
+                            other => {
+                                failures.push(format!("{label}: no project ({other:?})"));
+                                continue;
+                            }
+                        };
+                        let saved = first
+                            .keys()
+                            .filter(|k| k.starts_with("projects/") && k.ends_with(".reaper.json"))
+                            .filter(|k| !k.contains("revisions/"))
+                            .count();
+                        if saved != 1 {
+                            failures.push(format!("{label}: {saved} projects"));
+                        }
+                        let tracks: Vec<_> = project
+                            .monitor_tracks
+                            .iter()
+                            .map(|t| t.name.as_str())
+                            .collect();
+                        if tracks != ["DP-1", "HDMI-A-1"] {
+                            failures.push(format!("{label}: monitor tracks {tracks:?}"));
+                        }
+                        let media: Vec<&str> = std::iter::once(project.video_path.as_str())
+                            .chain(project.monitor_tracks.iter().map(|t| t.video_path.as_str()))
+                            .chain(project.webcam_path.as_deref())
+                            .chain(project.camera_parts.iter().map(String::as_str))
+                            .collect();
+                        for path in media {
+                            if !path.starts_with(&*copy.to_string_lossy())
+                                || probe_video_metadata(Path::new(path)).is_none()
+                            {
+                                failures.push(format!("{label}: {path} does not play"));
+                            }
+                        }
+                        if project.webcam_path.is_none() && project.camera_parts.is_empty() {
+                            failures.push(format!("{label}: the camera was lost"));
+                        }
+                    }
+                    failures
+                })
+            })
+            .collect();
+        let failures: Vec<String> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&base);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
