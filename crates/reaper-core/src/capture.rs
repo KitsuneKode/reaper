@@ -242,6 +242,7 @@ fn journal_recorder_alive(pid: u32, identity: Option<&ProcessIdentity>) -> bool 
 #[derive(Debug, Clone)]
 struct TimedCursorSample {
     realtime_us: u64,
+    mono_us: u64,
     paused_offset_ms: u64,
     x: f64,
     y: f64,
@@ -298,6 +299,7 @@ pub fn infer_cursor_shape(window_class: &str, clicked: bool) -> &'static str {
 #[derive(Debug, Clone)]
 struct TimedKeystroke {
     realtime_us: u64,
+    mono_us: u64,
     paused_offset_ms: u64,
     label: String,
 }
@@ -305,6 +307,7 @@ struct TimedKeystroke {
 #[derive(Debug, Clone)]
 struct TimedMonitorSwitch {
     realtime_us: u64,
+    mono_us: u64,
     paused_offset_ms: u64,
     from_monitor: String,
     to_monitor: String,
@@ -437,6 +440,32 @@ fn write_recording_marker(
     let marker_content =
         format!("{project_id}\t{started_epoch}\t{sanitized_target}\t{pid}\t{paused_flag}\n");
     let _ = write_file_durable(marker_path, marker_content.as_bytes());
+}
+
+/// `CLOCK_MONOTONIC`, the clock of gpu-screen-recorder's first-frame stamp: unlike the
+/// wall clock it never steps, so events keep their place in the video across NTP or a
+/// clock change.
+fn now_mono_us() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000
+        + u64::try_from(ts.tv_nsec).unwrap_or(0) / 1000
+}
+
+/// Where a take's clock starts: the primary's first frame on the monotonic clock when
+/// gsr stamped it, else the wall-clock start.
+#[derive(Clone, Copy)]
+struct TakeAnchor {
+    realtime_us: u64,
+    mono_us: Option<u64>,
+}
+
+impl TakeAnchor {
+    fn since_ms(self, realtime_us: u64, mono_us: u64) -> u64 {
+        match self.mono_us {
+            Some(first) if mono_us > 0 => mono_us.saturating_sub(first) / 1000,
+            _ => realtime_us.saturating_sub(self.realtime_us) / 1000,
+        }
+    }
 }
 
 fn now_realtime_us() -> u64 {
@@ -1208,6 +1237,7 @@ fn spawn_hypr_event_listener(
                                             if let Ok(mut list) = monitor_switches.lock() {
                                                 list.push(TimedMonitorSwitch {
                                                     realtime_us: now_realtime_us(),
+                                                    mono_us: now_mono_us(),
                                                     paused_offset_ms: paused_total_ms
                                                         .load(Ordering::Relaxed),
                                                     from_monitor: prev,
@@ -1289,6 +1319,7 @@ fn spawn_hypr_event_listener(
                                 if let Ok(mut list) = samples.lock() {
                                     list.push(TimedCursorSample {
                                         realtime_us: now_realtime_us(),
+                                        mono_us: now_mono_us(),
                                         paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
                                         x: nx,
                                         y: ny,
@@ -1305,6 +1336,7 @@ fn spawn_hypr_event_listener(
                                 if let Ok(mut list) = keystrokes.lock() {
                                     list.push(TimedKeystroke {
                                         realtime_us: now_realtime_us(),
+                                        mono_us: now_mono_us(),
                                         paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
                                         label: clean.to_string(),
                                     });
@@ -2388,6 +2420,7 @@ impl RecorderController {
                                 if let Ok(mut list) = samples_c.lock() {
                                     list.push(TimedCursorSample {
                                         realtime_us: now_realtime_us(),
+                                        mono_us: now_mono_us(),
                                         paused_offset_ms: paused_tot_c.load(Ordering::Relaxed),
                                         x: nx,
                                         y: ny,
@@ -2541,6 +2574,7 @@ impl RecorderController {
         if let Ok(mut list) = rec.samples.lock() {
             list.push(TimedCursorSample {
                 realtime_us: now_realtime_us(),
+                mono_us: now_mono_us(),
                 paused_offset_ms: rec.paused_total_ms.load(Ordering::Relaxed),
                 x: nx,
                 y: ny,
@@ -2634,6 +2668,10 @@ impl RecorderController {
             .map(|(_, real)| real)
             .unwrap_or(rec.started_realtime_us);
         let first_frame_mono_us = first_frame_ts.map(|(mono, _)| mono);
+        let anchor = TakeAnchor {
+            realtime_us: anchor_realtime_us,
+            mono_us: first_frame_mono_us,
+        };
 
         let (probed_w, probed_h, probed_ms) =
             metadata.unwrap_or((rec.width, rec.height, elapsed_ms.max(500)));
@@ -2643,7 +2681,7 @@ impl RecorderController {
         let mut samples: Vec<CursorSample> = raw_samples
             .into_iter()
             .map(|s| {
-                let rel_ms = s.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                let rel_ms = anchor.since_ms(s.realtime_us, s.mono_us);
                 CursorSample {
                     t_ms: rel_ms.saturating_sub(s.paused_offset_ms).min(duration_ms),
                     x: s.x,
@@ -2672,7 +2710,7 @@ impl RecorderController {
         let mut keystrokes: Vec<KeystrokeEvent> = raw_keys
             .into_iter()
             .map(|k| {
-                let rel_ms = k.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                let rel_ms = anchor.since_ms(k.realtime_us, k.mono_us);
                 KeystrokeEvent {
                     t_ms: rel_ms.saturating_sub(k.paused_offset_ms).min(duration_ms),
                     label: k.label,
@@ -2733,7 +2771,7 @@ impl RecorderController {
         let mut monitor_switches: Vec<MonitorSwitch> = raw_switches
             .into_iter()
             .map(|sw| {
-                let rel_ms = sw.realtime_us.saturating_sub(anchor_realtime_us) / 1000;
+                let rel_ms = anchor.since_ms(sw.realtime_us, sw.mono_us);
                 MonitorSwitch {
                     t_ms: rel_ms.saturating_sub(sw.paused_offset_ms).min(duration_ms),
                     from_monitor: sw.from_monitor,
@@ -3883,6 +3921,28 @@ mod tests {
         drop(lock_unpoison(&ctrl.active).take());
         let _ = fs::remove_dir_all(&base);
         Ok(())
+    }
+
+    #[test]
+    fn events_keep_their_place_when_the_wall_clock_steps() {
+        let anchor = TakeAnchor {
+            realtime_us: 1_764_770_000_000_000,
+            mono_us: Some(50_000_000),
+        };
+        let stepped_back = 1_764_770_000_000_000 - 30_000_000;
+        assert_eq!(anchor.since_ms(stepped_back, 52_500_000), 2_500);
+        assert_eq!(
+            anchor.since_ms(stepped_back + 90_000_000, 54_000_000),
+            4_000
+        );
+        let wall_only = TakeAnchor {
+            mono_us: None,
+            ..anchor
+        };
+        assert_eq!(wall_only.since_ms(1_764_770_001_200_000, 52_500_000), 1_200);
+        assert!(now_mono_us() > 0);
+        let before = now_mono_us();
+        assert!(now_mono_us() >= before);
     }
 
     #[test]
