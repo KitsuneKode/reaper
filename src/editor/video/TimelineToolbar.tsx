@@ -1,4 +1,13 @@
-import { Mic, Scissors, Square, Trash2, Wand2, ZoomIn, ZoomOut } from "lucide-react";
+import { ChevronDown, Mic, Scissors, Square, Trash2, Wand2, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import type { MicDevices } from "./useMicDevices";
 import { Separator } from "@/components/ui/separator";
 import type { CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
@@ -19,6 +28,34 @@ interface TimelineToolbarProps {
   tlZoom: number;
   onZoom: (z: number) => void;
   voice: VoiceOver;
+  mics: MicDevices;
+}
+
+function MicPicker({ mics }: { mics: MicDevices }) {
+  return (
+    <DropdownMenu onOpenChange={(open) => open && void mics.refresh()}>
+      <Hint label="Voice-over microphone">
+        <DropdownMenuTrigger
+          render={
+            <Button variant="ghost" size="icon-xs" aria-label="Choose the voice-over microphone" />
+          }
+        >
+          <ChevronDown strokeWidth={2} />
+        </DropdownMenuTrigger>
+      </Hint>
+      <DropdownMenuContent align="start" className="min-w-56">
+        <DropdownMenuLabel>Voice-over microphone</DropdownMenuLabel>
+        <DropdownMenuRadioGroup value={mics.chosen} onValueChange={(v) => mics.choose(String(v))}>
+          <DropdownMenuRadioItem value="">System default</DropdownMenuRadioItem>
+          {mics.devices.map((d) => (
+            <DropdownMenuRadioItem key={d.id} value={d.id}>
+              <span className="truncate">{d.label}</span>
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 }
 
 const METER_BARS = [
@@ -29,7 +66,7 @@ const METER_BARS = [
   { id: "r2", w: 0.35 },
 ];
 
-function VoiceOverButton({ voice }: { voice: VoiceOver }) {
+function VoiceOverButton({ voice, mics }: { voice: VoiceOver; mics: MicDevices }) {
   const { phase, level, elapsed } = voice;
   if (phase.kind === "count") {
     return (
@@ -63,17 +100,20 @@ function VoiceOverButton({ voice }: { voice: VoiceOver }) {
     );
   }
   return (
-    <Hint label="Record a voice-over from the playhead (Esc cancels)">
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label="Record a voice-over from the playhead"
-        disabled={phase.kind === "saving"}
-        onClick={voice.toggle}
-      >
-        {phase.kind === "saving" ? <Spinner /> : <Mic strokeWidth={1.75} />}
-      </Button>
-    </Hint>
+    <span className="ve-vo-split">
+      <Hint label="Record a voice-over from the playhead (Esc cancels)">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Record a voice-over from the playhead"
+          disabled={phase.kind === "saving"}
+          onClick={voice.toggle}
+        >
+          {phase.kind === "saving" ? <Spinner /> : <Mic strokeWidth={1.75} />}
+        </Button>
+      </Hint>
+      {phase.kind === "idle" && <MicPicker mics={mics} />}
+    </span>
   );
 }
 
@@ -138,6 +178,7 @@ export function TimelineToolbar({
   tlZoom,
   onZoom,
   voice,
+  mics,
 }: TimelineToolbarProps) {
   return (
     <div className="ve-tl-toolbar">
@@ -173,7 +214,7 @@ export function TimelineToolbar({
             <ZoomIn strokeWidth={1.75} />
           </Button>
         </Hint>
-        <VoiceOverButton voice={voice} />
+        <VoiceOverButton voice={voice} mics={mics} />
         <Separator orientation="vertical" className="ve-sep" />
         <Hint label="Find long pauses in the audio">
           <Button

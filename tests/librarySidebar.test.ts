@@ -27,3 +27,15 @@ describe("recent captures in the sidebar", () => {
     expect(recentProjects([])).toEqual([]);
   });
 });
+
+describe("recent captures with bad clocks", () => {
+  test("unparseable dates sink, future dates count as now", () => {
+    const now = Date.parse("2026-12-02T12:00:00Z");
+    const list = [
+      video("broken", "not a date"),
+      video("future", "2026-12-02T12:05:00Z"),
+      video("earlier", "2026-12-02T11:00:00Z"),
+    ];
+    expect(recentProjects(list, 5, now).map((p) => p.id)).toEqual(["future", "earlier", "broken"]);
+  });
+});

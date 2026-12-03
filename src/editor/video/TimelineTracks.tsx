@@ -17,7 +17,8 @@ import type {
   VoiceOverClip,
   ZoomKeyframe,
 } from "../../lib/types";
-import { takeLabel } from "./voiceover";
+import { LiveWaveform } from "@/components/ui/live-waveform";
+import { takeLabel, takeLanes } from "./voiceover";
 import { WAVE_H } from "./constants";
 import {
   buildRuler,
@@ -26,6 +27,7 @@ import {
   filmTileWidth,
   pctOf,
   rulerLabel,
+  type ZoomBounds,
   type ZoomDragMode,
 } from "./timeline";
 
@@ -342,6 +344,7 @@ function ZoomPill({
   zoom,
   active,
   totalDur,
+  bounds,
   msPerPx,
   onSelect,
   onChange,
@@ -349,6 +352,7 @@ function ZoomPill({
   zoom: ZoomKeyframe;
   active: boolean;
   totalDur: number;
+  bounds: ZoomBounds;
   msPerPx: number;
   onSelect: (z: ZoomKeyframe) => void;
   onChange: (id: string, patch: Partial<ZoomKeyframe>) => void;
@@ -371,7 +375,7 @@ function ZoomPill({
     const dx = e.clientX - d.originX;
     if (!d.moved && Math.abs(dx) < DRAG_SLOP_PX) return;
     d.moved = true;
-    setDraft(dragZoomRange(zoom, d.mode, dx * d.msPerPx, totalDur));
+    setDraft(dragZoomRange(zoom, d.mode, dx * d.msPerPx, bounds));
   };
 
   const end = (e: PointerEvent<HTMLElement>) => {
@@ -383,7 +387,7 @@ function ZoomPill({
       onSelect(zoom);
       return;
     }
-    const next = dragZoomRange(zoom, d.mode, (e.clientX - d.originX) * d.msPerPx, totalDur);
+    const next = dragZoomRange(zoom, d.mode, (e.clientX - d.originX) * d.msPerPx, bounds);
     setDraft(null);
     onChange(zoom.id, { ...next, auto: false });
   };
@@ -399,7 +403,7 @@ function ZoomPill({
     e.stopPropagation();
     const step = (e.shiftKey ? 1000 : 100) * (e.key === "ArrowLeft" ? -1 : 1);
     const mode: ZoomDragMode = e.altKey ? "end" : "move";
-    onChange(zoom.id, { ...dragZoomRange(zoom, mode, step, totalDur), auto: false });
+    onChange(zoom.id, { ...dragZoomRange(zoom, mode, step, bounds), auto: false });
   };
 
   return (
@@ -454,6 +458,7 @@ function ZoomPill({
 export const ZoomTrackRow = memo(function ZoomTrackRow({
   zooms,
   geo,
+  bounds,
   musicName,
   ducked,
   selectedId,
@@ -463,6 +468,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
 }: {
   zooms: ZoomKeyframe[];
   geo: TrackGeometry;
+  bounds: ZoomBounds;
   musicName: string;
   ducked: boolean;
   selectedId: string | null;
@@ -501,6 +507,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
           zoom={z}
           active={z.id === selectedId}
           totalDur={geo.totalDur}
+          bounds={bounds}
           msPerPx={msPerPx}
           onSelect={onSelect}
           onChange={onChange}
@@ -514,19 +521,28 @@ export function VoiceOverTrackRow({
   clips,
   geo,
   live,
+  deviceId,
   onRemove,
 }: {
   clips: VoiceOverClip[];
   geo: TrackGeometry;
   live: { startMs: number; lengthMs: number } | null;
+  deviceId: string | null;
   onRemove: (id: string) => void;
 }) {
+  const lanes = useMemo(() => takeLanes(clips), [clips]);
   return (
-    <div className="ve-track ve-track-vo" role="group" aria-label="Voice-over track">
+    <div
+      className="ve-track ve-track-vo"
+      role="group"
+      aria-label="Voice-over track"
+      data-lanes={[...lanes.values()].includes(1) ? "2" : "1"}
+    >
       {clips.map((c) => (
         <div
           key={c.id}
           className="ve-vo-pill"
+          data-lane={lanes.get(c.id) ?? 0}
           style={{
             left: pctOf(c.start_ms, geo.totalDur),
             width: pctOf(Math.max(1, c.duration_ms), geo.totalDur),
@@ -556,6 +572,18 @@ export function VoiceOverTrackRow({
           }}
         >
           <Mic strokeWidth={2.25} />
+          <LiveWaveform
+            active
+            mode="scrolling"
+            className="ve-vo-wave"
+            deviceId={deviceId ?? undefined}
+            height={16}
+            barWidth={2}
+            barGap={1}
+            barRadius={1}
+            fadeEdges={false}
+            historySize={120}
+          />
         </div>
       )}
     </div>

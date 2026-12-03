@@ -1,4 +1,5 @@
-import { memo, useEffect, useRef } from "react";
+import { FileX } from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
 import { renderShotComposite } from "../editor/annotations";
 import { drawVideoComposite, onBackdropImageReady, outputGeometry } from "../editor/composite";
 import { mediaUrl } from "../lib/bridge";
@@ -6,6 +7,25 @@ import { backdropCss } from "../lib/presets";
 import type { ReaperProject } from "../lib/types";
 
 const THUMB_W = 560;
+const NEAR_VIEWPORT = "400px";
+
+function useNearViewport<T extends Element>() {
+  const ref = useRef<T>(null);
+  const [near, setNear] = useState(() => typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || near) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setNear(true);
+      },
+      { rootMargin: NEAR_VIEWPORT },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [near]);
+  return { ref, near };
+}
 const POSTER_MS = 6400;
 
 function CanvasThumb({ project, scrub }: { project: ReaperProject; scrub: number | null }) {
@@ -43,6 +63,8 @@ export const ProjectThumb = memo(function ProjectThumb({
   const videoRef = useRef<HTMLVideoElement>(null);
   const sample = project.kind === "video" ? project.demo_mode : !project.image_path;
   const durationMs = project.kind === "video" ? project.duration_ms : 0;
+  const [missing, setMissing] = useState<string | null>(null);
+  const view = useNearViewport<HTMLDivElement>();
 
   useEffect(() => {
     const v = videoRef.current;
@@ -63,35 +85,46 @@ export const ProjectThumb = memo(function ProjectThumb({
       ? mediaUrl(project.proxy_path || project.video_path)
       : mediaUrl(project.image_path);
   const padPct = Math.min(14, (project.frame.padding / Math.max(1, project.width)) * 100 * 1.2);
+  if (!src || missing === src) {
+    return (
+      <div className="thumb-missing" style={{ background: backdropCss(project.backdrop) }}>
+        <FileX strokeWidth={1.75} aria-hidden="true" />
+        <span>File missing</span>
+      </div>
+    );
+  }
+  const load = view.near || scrub !== null;
   return (
     <div
+      ref={view.ref}
       className="absolute inset-0 flex items-center justify-center"
       style={{ background: backdropCss(project.backdrop), padding: `${Math.max(5, padPct)}%` }}
     >
-      {src &&
-        (project.kind === "video" ? (
-          <video
-            ref={videoRef}
-            src={`${src}#t=0.5`}
-            width={project.width}
-            height={project.height}
-            muted
-            preload={scrub === null ? "metadata" : "auto"}
-            playsInline
-            className="thumb-media"
-          />
-        ) : (
-          <img
-            src={src}
-            alt=""
-            width={project.width}
-            height={project.height}
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            className="thumb-media"
-          />
-        ))}
+      {!load ? null : project.kind === "video" ? (
+        <video
+          ref={videoRef}
+          src={`${src}#t=0.5`}
+          width={project.width}
+          height={project.height}
+          muted
+          preload={scrub === null ? "metadata" : "auto"}
+          playsInline
+          className="thumb-media"
+          onError={() => setMissing(src)}
+        />
+      ) : (
+        <img
+          src={src}
+          alt=""
+          width={project.width}
+          height={project.height}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          className="thumb-media"
+          onError={() => setMissing(src)}
+        />
+      )}
     </div>
   );
 });

@@ -55,9 +55,17 @@ export function replayLabel(seconds: number): string {
 
 const RECENT_LIMIT = 5;
 
-export function recentProjects(projects: ReaperProject[], limit = RECENT_LIMIT): ReaperProject[] {
+export function recentProjects(
+  projects: ReaperProject[],
+  limit = RECENT_LIMIT,
+  now = Date.now(),
+): ReaperProject[] {
+  const when = (p: ReaperProject) => {
+    const t = Date.parse(p.created_at);
+    return Number.isFinite(t) ? Math.min(t, now) : Number.NEGATIVE_INFINITY;
+  };
   return projects
     .filter((p) => !isSampleProject(p))
-    .toSorted((a, b) => b.created_at.localeCompare(a.created_at))
+    .toSorted((a, b) => when(b) - when(a))
     .slice(0, limit);
 }

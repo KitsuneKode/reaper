@@ -5,11 +5,11 @@ import type { VoiceOverClip } from "../../lib/types";
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
 import {
-  addTake,
   COUNT_IN,
   levelFromSamples,
   MIN_TAKE_MS,
   removeTake,
+  withTake,
   voiceOverCursor,
 } from "./voiceover";
 
@@ -37,7 +37,15 @@ function stopTracks(s: Pick<Session, "stream" | "ctx">) {
   void s.ctx.close();
 }
 
-export function useVoiceOver({ player, edits }: { player: VideoPlayer; edits: VideoEdits }) {
+export function useVoiceOver({
+  player,
+  edits,
+  deviceId,
+}: {
+  player: VideoPlayer;
+  edits: VideoEdits;
+  deviceId: string | null;
+}) {
   const [phase, setPhase] = useState<VoiceOverPhase>({ kind: "idle" });
   const [level, setLevel] = useState(0);
   const [elapsed, setElapsed] = useState(0);
@@ -76,14 +84,20 @@ export function useVoiceOver({ player, edits }: { player: VideoPlayer; edits: Vi
       try {
         const path = await uploadVoiceOver(projectRef.current.id, take);
         const mix = projectRef.current.audio_mix;
-        edits.updateAudioMix({
-          voiceovers: addTake(mix?.voiceovers, {
-            id: `vo-${Date.now().toString(36)}`,
-            path,
-            start_ms: s.startMs,
-            duration_ms: Math.round(takeMs * Math.max(0.25, projectRef.current.trim.speed)),
-          }),
+        const next = withTake(mix?.voiceovers, {
+          id: `vo-${Date.now().toString(36)}`,
+          path,
+          start_ms: s.startMs,
+          duration_ms: Math.round(takeMs * Math.max(0.25, projectRef.current.trim.speed)),
         });
+        edits.updateAudioMix({ voiceovers: next.clips });
+        if (next.replaced > 0) {
+          toast(
+            next.replaced === 1
+              ? "Replaced the earlier take here"
+              : `Replaced ${next.replaced} earlier takes here`,
+          );
+        }
       } catch (err) {
         toast.error("Couldn't save the voice-over", {
           description: err instanceof Error ? err.message : undefined,
@@ -100,7 +114,12 @@ export function useVoiceOver({ player, edits }: { player: VideoPlayer; edits: Vi
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: false,
+          autoGainControl: false,
+          ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
+        },
       });
     } catch {
       toast.error("Reaper can't hear your microphone", {
@@ -141,12 +160,19 @@ export function useVoiceOver({ player, edits }: { player: VideoPlayer; edits: Vi
       raf: requestAnimationFrame(meter),
       timer: window.setInterval(() => setElapsed(performance.now() - startedAt), 100),
     };
+    const lost = () => {
+      if (session.current?.recorder !== recorder) return;
+      toast("Your microphone went away", { description: "Reaper kept the take up to that point." });
+      void finish(true);
+    };
+    stream.getAudioTracks()[0]?.addEventListener("ended", lost, { once: true });
+    recorder.addEventListener("error", lost, { once: true });
     recorder.start();
     silenceVideo(true);
     if (!player.playingRef.current) player.togglePlay();
     setElapsed(0);
     moveTo({ kind: "recording", startMs });
-  }, [moveTo, phaseKind, player, silenceVideo]);
+  }, [deviceId, finish, moveTo, phaseKind, player, silenceVideo]);
 
   const toggle = useCallback(() => {
     const k = phaseRef.current.kind;
