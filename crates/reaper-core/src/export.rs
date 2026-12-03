@@ -600,7 +600,12 @@ pub fn prepare_export_assets(
             .map_err(|e| format!("failed to write watermark: {e}"))?;
         Some((
             png,
-            format::watermark_rect(f64::from(out_w), f64::from(out_h), layout.safe),
+            format::mark_rect(
+                f64::from(out_w),
+                f64::from(out_h),
+                layout.safe,
+                &project.webcam,
+            ),
         ))
     } else {
         None
