@@ -200,10 +200,20 @@ thread_local! {
     static HYPR_REDUCE_MOTION: Cell<bool> = const { Cell::new(false) };
 }
 
+fn animations_disabled(option: &serde_json::Value) -> bool {
+    option
+        .get("bool")
+        .and_then(serde_json::Value::as_bool)
+        .map_or_else(
+            || option.get("int").and_then(serde_json::Value::as_i64) == Some(0),
+            |enabled| !enabled,
+        )
+}
+
 pub fn read_motion_setting() {
     let disabled = crate::hypr::option_json("animations:enabled")
-        .and_then(|value| value.get("int").and_then(serde_json::Value::as_i64))
-        == Some(0);
+        .as_ref()
+        .is_some_and(animations_disabled);
     HYPR_REDUCE_MOTION.set(disabled);
 }
 
@@ -843,6 +853,15 @@ mod tests {
             .data()
             .map(|d| d[y * stride + x * 4 + 3])
             .unwrap_or(255)
+    }
+
+    #[test]
+    fn reduced_motion_accepts_hyprlands_boolean_and_legacy_integer_options() {
+        use serde_json::json;
+        assert!(animations_disabled(&json!({"bool": false})));
+        assert!(!animations_disabled(&json!({"bool": true})));
+        assert!(animations_disabled(&json!({"int": 0})));
+        assert!(!animations_disabled(&json!({})));
     }
 
     #[test]
