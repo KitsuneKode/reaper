@@ -4,6 +4,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useFitBox } from "../../hooks/useFitBox";
 import type { ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
+import { SafeAreaOverlay } from "./SafeAreaOverlay";
 import { aimViewportStyle } from "./timeline";
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
@@ -14,6 +15,8 @@ interface VideoStageProps {
   edits: VideoEdits;
   geo: OutputGeometry;
   aimZoom: ZoomKeyframe | null;
+  format?: string | null;
+  safeArea?: boolean;
 }
 
 function stageInset(el: HTMLElement, width: number): number {
@@ -21,7 +24,14 @@ function stageInset(el: HTMLElement, width: number): number {
   return width < 520 ? 20 : 48;
 }
 
-export function VideoStage({ player, edits, geo, aimZoom }: VideoStageProps) {
+export function VideoStage({
+  player,
+  edits,
+  geo,
+  aimZoom,
+  format,
+  safeArea = false,
+}: VideoStageProps) {
   const { stageRef, canvasRef, playheadRef, renderAt } = player;
   const box = useFitBox(stageRef, geo.outW, geo.outH, stageInset);
   const pointer = useStagePointer(player, edits);
@@ -54,6 +64,7 @@ export function VideoStage({ player, edits, geo, aimZoom }: VideoStageProps) {
           onDoubleClick={player.toggleFullscreen}
         />
         {aim && <div className="ve-aim" style={aim} />}
+        <SafeAreaOverlay geo={geo} format={format} visible={safeArea && geo.safeActive} />
       </div>
       {shuttleDir !== 0 && (
         <div className="osd osd-shuttle" role="status">

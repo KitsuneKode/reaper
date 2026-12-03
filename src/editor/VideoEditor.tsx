@@ -1,11 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
 import { useEditorNote } from "../hooks/useEditorNote";
-import type { ExportPreset, VideoProject } from "../lib/types";
+import { isBool, readJsonPref, writeJsonPref } from "../lib/prefs";
+import { DEFAULT_WEBCAM, type ExportPreset, type VideoProject } from "../lib/types";
 import {
-  activeSocialPreset,
+  activeFormat,
   DEFAULT_EXPORT_PRESET,
-  type SocialPreset,
-  type SocialPresetId,
+  type FormatPreset,
+  frameFor,
 } from "./video/constants";
 import { initialPlayheadFrom } from "./video/projectEdits";
 import { useInspectorLayout } from "./video/useInspectorLayout";
@@ -33,6 +34,8 @@ interface VideoEditorProps {
   onExported?: (path: string) => void;
   canReveal?: boolean;
 }
+
+const SAFE_AREA_PREF_KEY = "reaper:stage:safe-area";
 
 function readStoredPlayhead(key: string): string | null {
   try {
@@ -70,8 +73,14 @@ export function VideoEditor({
   });
   const showNote = useEditorNote(canReveal);
   const [exportPreset, setExportPreset] = useState<ExportPreset>(DEFAULT_EXPORT_PRESET);
-  const [socialId, setSocialId] = useState<SocialPresetId | null>(null);
-  const social = activeSocialPreset(socialId, project.frame.aspect, exportPreset);
+  const format = activeFormat(project.format, project.frame.aspect);
+  const [safeArea, setSafeAreaState] = useState(() =>
+    readJsonPref(SAFE_AREA_PREF_KEY, isBool, true),
+  );
+  const onSafeArea = useCallback((visible: boolean) => {
+    setSafeAreaState(visible);
+    writeJsonPref(SAFE_AREA_PREF_KEY, visible);
+  }, []);
   const history = useVideoHistory(player.projectRef, onChange, player.flashOsd);
   const edits = useVideoEdits({
     player,
@@ -87,7 +96,7 @@ export function VideoEditor({
   });
   const assets = useVideoAssets(project, sources.videoSrc);
   const { projectRef, playheadRef, renderAt } = player;
-  const { updateWebcam, updateFrame } = edits;
+  const { updateWebcam } = edits;
   const onCameraConnected = useCallback(() => {
     if (!projectRef.current.webcam?.enabled) updateWebcam({ enabled: true });
   }, [projectRef, updateWebcam]);
@@ -102,13 +111,19 @@ export function VideoEditor({
     onDisconnected: onCameraDisconnected,
     onError: onCameraError,
   });
-  const onSocialPreset = useCallback(
-    (next: SocialPreset) => {
-      setSocialId(next.id);
-      setExportPreset(next.preset);
-      updateFrame({ aspect: next.aspect });
+  const { updateProject } = history;
+  const onFormat = useCallback(
+    (next: FormatPreset) => {
+      const current = projectRef.current;
+      const webcam = current.webcam ?? DEFAULT_WEBCAM;
+      setExportPreset((p) => (p === "gif" ? "share" : p));
+      updateProject({
+        format: next.id,
+        frame: frameFor(next, current.frame),
+        webcam: { ...webcam, ...next.webcam },
+      });
     },
-    [updateFrame],
+    [projectRef, updateProject],
   );
   const { frames, peaks } = assets;
   const inspectorContext = useMemo(
@@ -121,10 +136,25 @@ export function VideoEditor({
       camera,
       tasks,
       frames,
-      social,
-      onSocialPreset,
+      format,
+      onFormat,
+      safeArea,
+      onSafeArea,
     }),
-    [project, view, edits, selection, player, camera, tasks, frames, social, onSocialPreset],
+    [
+      project,
+      view,
+      edits,
+      selection,
+      player,
+      camera,
+      tasks,
+      frames,
+      format,
+      onFormat,
+      safeArea,
+      onSafeArea,
+    ],
   );
 
   useVideoKeyboard({
@@ -166,7 +196,7 @@ export function VideoEditor({
         history={history}
         canReveal={canReveal}
         exportPreset={exportPreset}
-        social={social}
+        format={format}
         onExportPresetChange={setExportPreset}
         inspectorOpen={layout.open}
         onToggleInspector={() => layout.setOpen((o) => !o)}
@@ -182,6 +212,8 @@ export function VideoEditor({
             edits={edits}
             geo={view.geo}
             aimZoom={selection.aimActive ? selection.selectedZoom : null}
+            format={project.format}
+            safeArea={safeArea}
           />
           <VideoTransport
             player={player}

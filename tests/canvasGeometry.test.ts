@@ -42,7 +42,7 @@ describe("resolveCanvasSize", () => {
 describe("outputGeometry", () => {
   test("auto keeps the source frame and wraps it in padding", () => {
     const g = outputGeometry({ width: 1920, height: 1080, frame: frame({ padding: 64 }) });
-    expect(g).toEqual({
+    expect(g).toMatchObject({
       outW: 2048,
       outH: 1208,
       pad: 64,
@@ -51,6 +51,9 @@ describe("outputGeometry", () => {
       frameW: 1920,
       frameH: 1080,
       barH: 0,
+      view: [1, 1],
+      camera: null,
+      safeActive: false,
     });
   });
 
