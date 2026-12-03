@@ -5,6 +5,8 @@
  *
  * To adopt the final palette from brand/BRAND.md, change the values below and
  * nothing else. Stops are Ruri (lapis) and Sumi (ink) from docs/DESIGN-BRIEF.md §3.
+ * The sand stops are the studio backdrop the format shots were taken on, so a tile
+ * with no backdrop of its own can sit on the same ground.
  */
 :root {
   --brand-plate-a: #2e417c;
@@ -13,6 +15,9 @@
   --brand-plate-glow: #577dc6;
   --brand-plate-ground: var(--stage);
   --brand-plate-glow-strength: 34%;
+  --brand-sand-a: #e8dcc7;
+  --brand-sand-b: #d0ba96;
+  --brand-sand-c: #b4936e;
 }
 
 @media (prefers-color-scheme: light) {

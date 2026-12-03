@@ -55,26 +55,29 @@ export function ZoomDemo() {
   }, [inView, play]);
 
   return (
-    <div ref={scope} className="flex flex-col gap-3">
-      <div className="shot-frame relative">
-        <div data-stage="" style={{ transformOrigin: `${TARGET.x} ${TARGET.y}` }}>
-          <Shot
-            name="stage"
-            widths={[800, 1400]}
-            width={1748}
-            height={984}
-            sizes="(min-width: 64rem) 720px, calc(100vw - 2rem)"
-            alt="A recording in Reaper's preview: a code editor on a sand backdrop, the cursor over line 14"
-          />
-        </div>
-        <span
-          data-ring=""
-          aria-hidden="true"
-          className="pointer-events-none absolute size-10 -translate-1/2 rounded-full border-2 border-ve-zoom opacity-0"
-          style={{ left: TARGET.x, top: TARGET.y }}
+    <div ref={scope} className="shot-frame relative">
+      <div data-stage="" style={{ transformOrigin: `${TARGET.x} ${TARGET.y}` }}>
+        <Shot
+          name="stage"
+          widths={[800, 1400]}
+          width={1748}
+          height={984}
+          sizes="(min-width: 64rem) 720px, calc(100vw - 2rem)"
+          alt="A recording in Reaper's preview: a code editor on a sand backdrop, the cursor over line 14"
         />
       </div>
-      <Button variant="line" size="sm" onClick={() => void play()} className="self-start">
+      <span
+        data-ring=""
+        aria-hidden="true"
+        className="pointer-events-none absolute size-10 -translate-1/2 rounded-full border-2 border-ve-zoom opacity-0"
+        style={{ left: TARGET.x, top: TARGET.y }}
+      />
+      <Button
+        variant="line"
+        size="sm"
+        onClick={() => void play()}
+        className="absolute bottom-3 left-3"
+      >
         <RotateCcwIcon aria-hidden="true" />
         Replay the zoom
       </Button>
