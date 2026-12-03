@@ -42,7 +42,7 @@ the other's real fixes were ported into it and the rest deleted.
 | Vertical reframing | `frame.reframe: "follow"` (one `ReframeTrack` for preview, GPU and fallback, dead zone, spring, golden fixture) | nothing (the batch's crop had no dead zone or spring and no fallback) | `frame.fit`, `FRAME_FITS`, the Framing "Fill" control, `cover_fill` uniform, `screen_cover_factor` in the shader. Projects saved with `fit: "fill"` open as `reframe: "follow"` (`FrameStyleWire` in Rust, `migrateFrameFit` in `presets.ts`). |
 | Aspect presets | `format.rs` / `format.ts` base canvases + `export_layout`, format presets (YouTube 1440p/4K via `canvas_height`) | 21:9 (2560×1080) and 4:3 (1440×1080) aspects; a fixed aspect with no format now exports at the recording's own resolution class (1440p take → 1440p canvas, up to 4K, capped by `max_height`): `export_out_height` / `exportOutHeight`, used by both exporters and the size label | the batch's `resolve_canvas_dims` scaling and its second `output_geometry` (the redesign had already moved both exporters to `format::export_layout`) |
 | Captions | main's caption styles + the redesign's safe-area/mark placement in all three renderers | two-line wrap and the `bold` preset (preview, GPU), canvas-relative font size `30 × max(min(out)/1080, frame h/1080)` in preview, GPU **and** the libass fallback (fallback box height and `bold` outline too) | nothing |
-| Webcam sync | `feat/engine`'s `CameraSync` clock map (see step 2 below) | the batch's "never SIGSTOP the camera" | `webcam_offset_ms` (see step 2) |
+| Webcam sync | `feat/engine`'s `CameraSync` clock map: `camera_rec.rs` ends an ffmpeg segment on pause and starts one on resume (never SIGSTOP), each segment's first frame from ffmpeg's wall-clock `start:`; `reaper_scene::{camera_time_ms, camera_runs, FramePlan}` used by the GPU export, the fallback and (`src/lib/cameraSync.ts`) the preview | the batch's VA-API webcam encode (non-NVIDIA render node + `LIBVA_DRIVER_NAME`, chosen once per take, libx264 if it fails within 80 ms); the batch's "keep `camera_sync` from the stored project when a client save omits it" (bridge) | `webcam_offset_ms` (spawn-time offset that ignored pauses) and its decoder/preview paths. It is still read: loading folds it into a one-segment `camera_sync` (`VideoProject::fold_legacy_camera_offset`, via `ReaperProjectWire`) and it is never written. |
 | Peaks streaming | the batch's 64 KB streaming `generate_audio_peaks` | — | — (HANDOFF §5.4 builds on it) |
 
 Kept from the batch without change in design: pill drag/multi-monitor, slurp in the overlay
@@ -58,6 +58,21 @@ fallback refuses projects with monitor switches up front (it cannot render them)
 batch's refusal of every fixed aspect was dropped because the fallback renders formats.
 Shader: the batch's "bicubic unless 1:1" sampling was kept, rewritten against the reframe
 view rect.
+
+Coordinator review fixes folded into the merge: Electron's VA-API decode switches
+(`VaapiVideoDecodeLinuxGL`, `ignore-gpu-blocklist`) are opt-in with `REAPER_VAAPI_DECODE=1`
+(hybrid laptops with `LIBVA_DRIVER_NAME=nvidia`); the Hyprland template's per-click
+`bindn … reaper click` lines are commented out (opt-in: each click forks the CLI);
+`reaper studio --dev` exports `REAPER_ALLOW_DEV_ORIGIN=1` before starting a bridge (a
+running service needs it in its own environment); MCP decodes chunked bodies as bytes
+(a chunk boundary inside a UTF-8 character panicked); `render-frame` writes the still to a
+swept private temp file (`reaper-frame-*`) instead of the media folder and says
+`composited: false` (it is the raw source; a composited still needs the shared render
+plan, §5.3); demo scripts delete the `<id>-demo-*.kcap.json` they replace; deleting a
+project also removes its voice-over takes, backdrop image and in-folder music unless
+another project uses them (`video_media_paths`). The libass fallback lets two-line
+captions grow away from their anchor (bottom captions grow up), so `lift_clear_of` still
+holds with the one-line box it computes.
 
 The main checkout `~/Projects/reaper` belongs to another agent (it may have uncommitted overlay files). Never edit it; never merge into it yourself unless your task says so.
 

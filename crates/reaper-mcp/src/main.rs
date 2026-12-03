@@ -309,13 +309,15 @@ fn bridge_request(
     if stream.write_all(req.as_bytes()).is_err() {
         return BridgeCall::Unavailable;
     }
-    let mut raw = String::new();
-    if stream.read_to_string(&mut raw).is_err() {
+    let mut raw = Vec::new();
+    if stream.read_to_end(&mut raw).is_err() {
         return BridgeCall::Err("bridge response timed out or failed".into());
     }
-    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return BridgeCall::Err("malformed bridge HTTP response".into());
     };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let resp_body = &raw[split + 4..];
     let status = head
         .lines()
         .next()
@@ -327,9 +329,9 @@ fn bridge_request(
             && l.to_ascii_lowercase().contains("chunked")
     });
     let decoded_body = if is_chunked {
-        decode_chunked_body(resp_body)
+        String::from_utf8_lossy(&decode_chunked_body(resp_body)).into_owned()
     } else {
-        resp_body.to_string()
+        String::from_utf8_lossy(resp_body).into_owned()
     };
     let parsed: Value = serde_json::from_str(decoded_body.trim())
         .unwrap_or_else(|_| json!({"raw": decoded_body.trim()}));
@@ -344,18 +346,24 @@ fn bridge_request(
     }
 }
 
-fn decode_chunked_body(raw: &str) -> String {
-    let mut out = String::new();
+/// Joins an HTTP/1.1 chunked body. Works on bytes: a chunk boundary can fall inside a
+/// multi-byte UTF-8 character.
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut rest = raw;
-    while let Some((len_hex, after)) = rest.split_once("\r\n") {
-        let Ok(len) = usize::from_str_radix(len_hex.trim(), 16) else {
+    while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+        let Some(len) = std::str::from_utf8(&rest[..eol])
+            .ok()
+            .and_then(|h| usize::from_str_radix(h.trim(), 16).ok())
+        else {
             break;
         };
+        let after = &rest[eol + 2..];
         if len == 0 || after.len() < len {
             break;
         }
-        out.push_str(&after[..len]);
-        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
+        out.extend_from_slice(&after[..len]);
+        rest = after[len..].strip_prefix(b"\r\n").unwrap_or(&after[len..]);
     }
     out
 }
@@ -857,32 +865,14 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             ) {
                 BridgeCall::Ok(v) => PathBuf::from(v["frame_path"].as_str().unwrap_or_default()),
                 BridgeCall::Err(e) => return Err(e),
-                BridgeCall::Unavailable => {
-                    let out = media_dir().join(format!("{safe_id}.frame-{t_ms}.png"));
-                    let ok = Command::new("ffmpeg")
-                        .args([
-                            "-y",
-                            "-loglevel",
-                            "error",
-                            "-ss",
-                            &format!("{:.3}", t_ms as f64 / 1000.0),
-                            "-i",
-                        ])
-                        .arg(&vp.video_path)
-                        .args(["-frames:v", "1"])
-                        .arg(&out)
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if !ok || !out.exists() {
-                        return Err("failed to extract frame".into());
-                    }
-                    out
-                }
+                BridgeCall::Unavailable => reaper_core::export::extract_source_frame(&vp, t_ms)?,
             };
             let (findings, scan_error, safe) = scan_image_fail_closed("tesseract", &frame_path);
             Ok(json!({
                 "frame_path": frame_path.to_string_lossy(),
                 "t_ms": t_ms,
+                "composited": false,
+                "note": "the recording's own frame, before framing, zooms, camera and captions",
                 "secret_warnings": findings,
                 "scan_error": scan_error,
                 "safe_for_cloud_vision": safe,
@@ -1008,16 +998,23 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             };
             let json_str = serde_json::to_string_pretty(&sidecar).map_err(|e| e.to_string())?;
             write_file_durable(&tel_path, json_str.as_bytes()).map_err(|e| e.to_string())?;
+            let previous_telemetry = vp.telemetry_path.clone();
             vp.telemetry_path = Some(tel_path.to_string_lossy().into_owned());
             vp.zooms = generate_auto_zooms(&samples, vp.duration_ms, zoom_scale);
             if !keystrokes.is_empty() {
                 vp.show_keystrokes = true;
             }
             let zoom_count = vp.zooms.len();
+            let project_id = vp.id.clone();
             if let Err(err) = save_video_edit(&pdir, vp) {
                 let _ = fs::remove_file(&tel_path);
                 return Err(err);
             }
+            reaper_core::project::remove_replaced_demo_telemetry(
+                &project_id,
+                previous_telemetry.as_deref(),
+                &tel_path,
+            );
             Ok(json!({
                 "ok": true,
                 "telemetry_path": tel_path,
