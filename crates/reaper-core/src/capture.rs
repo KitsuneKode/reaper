@@ -167,9 +167,20 @@ pub struct RecordingStatus {
     pub active_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_connector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<RecordingNotice>,
     pub source: Option<CaptureSource>,
     pub fps: u32,
     pub preset: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingNotice {
+    DiskSpace,
+    RecorderExited,
+    Sleep,
+    SaveFailed,
 }
 
 /// The take journal: written before any recorder starts and rewritten whenever a track
@@ -981,6 +992,7 @@ pub struct RecorderController {
     starting: AtomicBool,
     stopping: AtomicBool,
     active: Mutex<Option<ActiveRecording>>,
+    notice: Mutex<Option<RecordingNotice>>,
     replay: Mutex<Option<ActiveReplay>>,
     on_catalog_change: Mutex<Option<CatalogCallback>>,
 }
@@ -1982,6 +1994,7 @@ impl RecorderController {
             starting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             active: Mutex::new(None),
+            notice: Mutex::new(None),
             replay: Mutex::new(None),
             on_catalog_change: Mutex::new(None),
         }
@@ -2077,6 +2090,11 @@ impl RecorderController {
                 && !self.stopping.load(Ordering::SeqCst)
                 && active.as_mut().is_some_and(ActiveRecording::supervise);
             if (exited || disk_full) && !self.stopping.swap(true, Ordering::SeqCst) {
+                *lock_unpoison(&self.notice) = Some(if disk_full {
+                    RecordingNotice::DiskSpace
+                } else {
+                    RecordingNotice::RecorderExited
+                });
                 active.take().map(|rec| (rec, exited))
             } else {
                 None
@@ -2084,7 +2102,10 @@ impl RecorderController {
         };
         if let Some((rec, interrupted)) = crashed {
             let _stop_guard = ResetFlag(&self.stopping);
-            let _ = self.finish_recording(rec, interrupted);
+            if let Err(error) = self.finish_recording(rec, interrupted) {
+                eprintln!("reaper: automatic recording stop failed: {error}");
+                *lock_unpoison(&self.notice) = Some(RecordingNotice::SaveFailed);
+            }
         }
 
         let guard = lock_unpoison(&self.active);
@@ -2097,6 +2118,7 @@ impl RecorderController {
         let replay_active = rguard.is_some();
         let starting_now = self.starting.load(Ordering::SeqCst);
         let stopping_now = self.stopping.load(Ordering::SeqCst);
+        let notice = *lock_unpoison(&self.notice);
         match guard.as_ref() {
             Some(rec) => {
                 let live = rec.sources_live();
@@ -2119,6 +2141,7 @@ impl RecorderController {
                         let marker = lock_unpoison(&rec.marker);
                         (!marker.connector.is_empty()).then(|| marker.connector.clone())
                     },
+                    notice,
                     source: Some(rec.source),
                     fps: rec.fps,
                     preset: rec.preset.clone(),
@@ -2138,6 +2161,7 @@ impl RecorderController {
                 elapsed_ms: 0,
                 active_project_id: None,
                 recorded_connector: None,
+                notice,
                 source: None,
                 fps: 60,
                 preset: "share".into(),
@@ -2154,7 +2178,7 @@ impl RecorderController {
             Some(rec) => rec.paused_at.is_none(),
         };
         if running {
-            if let Err(e) = self.toggle_pause() {
+            if let Err(e) = self.set_paused(Some(true)) {
                 eprintln!("reaper: could not pause the take before sleep: {e}");
             }
         }
@@ -2162,6 +2186,9 @@ impl RecorderController {
         let Some(rec) = guard.as_ref() else {
             return false;
         };
+        if running && rec.paused_at.is_some() {
+            *lock_unpoison(&self.notice) = Some(RecordingNotice::Sleep);
+        }
         rec.write_journal();
         let mut files = vec![rec.video_path.clone()];
         files.extend(rec.extra_monitors.iter().map(|em| em.video_path.clone()));
@@ -2286,6 +2313,7 @@ impl RecorderController {
             }
         }
         let reset = ResetFlag(&self.starting);
+        *lock_unpoison(&self.notice) = None;
 
         opts.fps = normalize_fps(opts.fps);
         let inv = list_audio_inventory();
@@ -3221,6 +3249,7 @@ impl RecorderController {
             .and_then(|ack| ack.effective_realtime_us);
         rec.pause_acknowledgements.extend(acknowledgements);
         if let Some(p_at) = rec.paused_at.take() {
+            *lock_unpoison(&self.notice) = None;
             let delta = p_at.elapsed().as_millis() as u64;
             let total = rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed) + delta;
             rec.paused_flag.store(false, Ordering::Relaxed);
