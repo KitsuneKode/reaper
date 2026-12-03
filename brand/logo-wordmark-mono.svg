@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="317" height="64" viewBox="0 0 317 64" role="img" aria-labelledby="title">
+  <title id="title">Reaper</title>
+  <g transform="translate(4 4)" fill="#0a0b0d" fill-rule="evenodd">
+    <path transform="translate(0 0)" d="M0 56V0h25c11 0 18 7 18 17 0 8-4 14-11 17l14 22H33L20 36h-9v20Zm11-30h13c5 0 8-3 8-8s-3-8-8-8H11Z"/>
+    <path transform="translate(54 0)" d="M0 0h37v10H11v12h23v10H11v14h28v10H0Z"/>
+    <path transform="translate(100 0)" d="M0 56 21 0h12l21 56H42l-4-12H16l-4 12Zm19-22h16L27 12Z"/>
+    <path transform="translate(162 0)" d="M0 56V0h25c11 0 19 8 19 18s-8 18-19 18H11v20Zm11-30h13c5 0 9-3 9-8s-4-8-9-8H11Z"/>
+    <path transform="translate(215 0)" d="M0 0h37v10H11v12h23v10H11v14h28v10H0Z"/>
+    <path transform="translate(263 0)" d="M0 56V0h25c11 0 18 7 18 17 0 8-4 14-11 17l14 22H33L20 36h-9v20Zm11-30h13c5 0 8-3 8-8s-3-8-8-8H11Z"/>
+  </g>
+</svg>
