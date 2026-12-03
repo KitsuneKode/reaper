@@ -480,9 +480,10 @@ const staticLayers = new WeakMap<HTMLCanvasElement, StaticLayer>();
 
 export function staticLayerKey(
   project: Pick<VideoProject, "width" | "height" | "frame" | "backdrop"> &
-    Partial<Pick<VideoProject, "webcam">>,
+    Partial<Pick<VideoProject, "webcam" | "format">>,
   pixelW: number,
   pixelH: number,
+  geo: OutputGeometry = outputGeometry(project),
 ): string {
   const { backdrop: b, frame: f } = project;
   return [
@@ -490,6 +491,14 @@ export function staticLayerKey(
     pixelH,
     project.width,
     project.height,
+    project.format ?? "",
+    geo.outW,
+    geo.outH,
+    geo.frameX,
+    geo.frameY,
+    geo.frameW,
+    geo.frameH,
+    geo.barH,
     b.kind,
     b.color_a,
     b.color_b,
@@ -562,7 +571,7 @@ function blitStaticLayer(
   k: number,
   radius: number,
 ): boolean {
-  const key = staticLayerKey(project, canvas.width, canvas.height);
+  const key = staticLayerKey(project, canvas.width, canvas.height, geo);
   let layer = staticLayers.get(canvas);
   if (layer?.key !== key) {
     const surface = layer?.surface ?? createSurface(canvas.width, canvas.height);
@@ -585,6 +594,66 @@ function blitStaticLayer(
   ctx.drawImage(layer.surface, 0, 0);
   ctx.restore();
   return true;
+}
+
+let webcamEdgeSurface: Surface | null = null;
+
+const EDGE_STOPS = 8;
+const EDGE_REACH = 1.5;
+
+function smoothstep(lo: number, hi: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - lo) / (hi - lo)));
+  return t * t * (3 - 2 * t);
+}
+
+function blurWebcamEdge(
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  box: { x: number; y: number; w: number; h: number },
+  corner: number,
+  k: number,
+  amount: number,
+) {
+  const sx = Math.max(0, Math.floor(box.x * k));
+  const sy = Math.max(0, Math.floor(box.y * k));
+  const sw = Math.min(canvas.width - sx, Math.ceil(box.w * k));
+  const sh = Math.min(canvas.height - sy, Math.ceil(box.h * k));
+  if (sw < 2 || sh < 2) return;
+  webcamEdgeSurface ??= createSurface(sw, sh);
+  const surface = webcamEdgeSurface;
+  const sctx = surface ? surfaceContext(surface) : null;
+  if (!surface || !sctx || !("filter" in sctx)) return;
+  if (surface.width !== sw || surface.height !== sh) {
+    surface.width = sw;
+    surface.height = sh;
+  }
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.globalCompositeOperation = "copy";
+  sctx.filter = `blur(${Math.max(0.5, amount * 0.018 * sw).toFixed(2)}px)`;
+  sctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  sctx.filter = "none";
+  sctx.globalCompositeOperation = "destination-in";
+  const rx = sw / 2;
+  const ry = sh / 2 / 0.85;
+  sctx.translate(rx, sh / 2);
+  sctx.scale(1, ry / rx);
+  const mask = sctx.createRadialGradient(0, 0, 0, 0, 0, rx * EDGE_REACH);
+  for (let i = 0; i <= EDGE_STOPS; i++) {
+    const r = (i / EDGE_STOPS) * EDGE_REACH;
+    mask.addColorStop(i / EDGE_STOPS, `rgba(0,0,0,${smoothstep(0.55, 1.05, r) * amount})`);
+  }
+  sctx.fillStyle = mask;
+  sctx.fillRect(-rx * EDGE_REACH, -rx * EDGE_REACH, rx * 2 * EDGE_REACH, rx * 2 * EDGE_REACH);
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.globalCompositeOperation = "source-over";
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(box.x, box.y, box.w, box.h, corner);
+  ctx.clip();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(surface, sx, sy);
+  ctx.restore();
 }
 
 export interface CompositeOptions {
@@ -837,6 +906,9 @@ export function drawVideoComposite(
         drawCameraPlaceholder(ctx, wl.x, wl.y, Math.max(wl.w, wl.h));
       }
       ctx.restore();
+
+      const bgBlur = Math.max(0, Math.min(1, wc.bg_blur ?? 0));
+      if (bgBlur > 0.01) blurWebcamEdge(canvas, ctx, wl, corner, k, bgBlur);
 
       if (wc.border) {
         ctx.save();
