@@ -45,6 +45,12 @@ describe("video patches", () => {
     expect(sameEdit.preview_audio_path).toBe("/m/mix.wav");
     const recut = applyVideoPatch(base, { trim: { ...base.trim, cuts: [[1000, 2000]] } });
     expect(recut.preview_audio_path).toBeNull();
+    const faster = applyVideoPatch(base, { trim: { ...base.trim, speed: 2 } });
+    expect(faster.preview_audio_path).toBeNull();
+    const ramped = applyVideoPatch(base, {
+      trim: { ...base.trim, speed_ramps: [{ id: "r", start_ms: 0, end_ms: 900, speed: 2 }] },
+    });
+    expect(ramped.preview_audio_path).toBeNull();
     const titled = applyVideoPatch(base, { title: "New" });
     expect(titled.preview_audio_path).toBe("/m/mix.wav");
     expect(titled.title).toBe("New");

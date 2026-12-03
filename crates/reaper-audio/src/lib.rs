@@ -69,6 +69,8 @@ pub struct VoiceOverClip {
     pub out_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub active: bool,
 }
@@ -1000,6 +1002,7 @@ mod tests {
             in_ms: None,
             out_ms: None,
             group: None,
+            take: None,
             active: true,
         }
     }

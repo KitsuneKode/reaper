@@ -1,4 +1,4 @@
-import { editSegments } from "../../lib/spring";
+import { timedSegments } from "../../lib/spring";
 import type { VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
 
@@ -11,7 +11,7 @@ const MIN_CUT_MS = 200;
 type Cut = [number, number];
 
 function sameSegments(a: VideoTrimRange, b: VideoTrimRange): boolean {
-  return JSON.stringify(editSegments(a)) === JSON.stringify(editSegments(b));
+  return JSON.stringify(timedSegments(a)) === JSON.stringify(timedSegments(b));
 }
 
 export function applyVideoPatch(cur: VideoProject, patch: Partial<VideoProject>): VideoProject {
