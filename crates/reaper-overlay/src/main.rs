@@ -3757,7 +3757,8 @@ fn build_ui(
             if state.borrow().pause_pending {
                 return;
             }
-            let action = if state.borrow().paused {
+            let pause = !state.borrow().paused;
+            let action = if !pause {
                 "resume recording"
             } else {
                 "pause recording"
@@ -3771,7 +3772,7 @@ fn build_ui(
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || {
                     bridge.refresh_token();
-                    bridge.toggle_pause()
+                    bridge.set_paused(pause)
                 })
                 .await
                 .unwrap_or_else(|_| Err("Pause request ended".into()));
