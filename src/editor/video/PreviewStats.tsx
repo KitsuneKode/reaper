@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { cameraTimeMs } from "../../lib/cameraSync";
 import { sourceToOutputMs } from "../../lib/spring";
 import type { VideoPlayer } from "./useVideoPlayer";
@@ -56,13 +56,13 @@ function ms(v: number | null, signed = false): string {
  * What the preview is doing, sampled twice a second while open: frames drawn, frames the
  * decoder dropped, how long seeks take, and how far audio and camera sit from the screen.
  */
-export function PreviewStats({ player }: { player: VideoPlayer }) {
-  const [s, setS] = useState<Sample>(EMPTY);
-  const { videoRef, mixAudioRef, webcamVideoRef, canvasRef, drawCountRef, projectRef } = player;
-
+/** How long the last seeks on `video` took, newest last. */
+function useSeekTimes(video: HTMLVideoElement | null) {
+  const seeksRef = useRef<number[]>([]);
   useEffect(() => {
-    const seeks: number[] = [];
-    let bound: HTMLVideoElement | null = null;
+    const seeks = seeksRef.current;
+    seeks.length = 0;
+    if (!video) return;
     let seekStart = 0;
     const onSeeking = () => {
       seekStart = performance.now();
@@ -73,32 +73,44 @@ export function PreviewStats({ player }: { player: VideoPlayer }) {
       if (seeks.length > SEEK_WINDOW) seeks.shift();
       seekStart = 0;
     };
-    const bind = (v: HTMLVideoElement | null) => {
-      if (v === bound) return;
-      bound?.removeEventListener("seeking", onSeeking);
-      bound?.removeEventListener("seeked", onSeeked);
-      v?.addEventListener("seeking", onSeeking);
-      v?.addEventListener("seeked", onSeeked);
-      bound = v;
+    video.addEventListener("seeking", onSeeking);
+    video.addEventListener("seeked", onSeeked);
+    return () => {
+      video.removeEventListener("seeking", onSeeking);
+      video.removeEventListener("seeked", onSeeked);
     };
-    const quality = () => videoRef.current?.getVideoPlaybackQuality?.() ?? null;
-    const q0 = quality();
-    let base = { dropped: q0?.droppedVideoFrames ?? 0, decoded: q0?.totalVideoFrames ?? 0 };
+  }, [video]);
+  return seeksRef;
+}
+
+/**
+ * What the preview is doing, sampled twice a second while open: frames drawn, frames the
+ * decoder dropped, how long seeks take, and how far audio and camera sit from the screen.
+ */
+export function PreviewStats({ player }: { player: VideoPlayer }) {
+  const [s, setS] = useState<Sample>(EMPTY);
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null);
+  const seeksRef = useSeekTimes(video);
+  const { videoRef, mixAudioRef, webcamVideoRef, canvasRef, drawCountRef, projectRef } = player;
+
+  useEffect(() => {
+    let watched: HTMLVideoElement | null = null;
+    let base = { dropped: 0, decoded: 0 };
     let lastCount = drawCountRef.current;
     let lastAt = performance.now();
     const tick = () => {
       const v = videoRef.current;
-      if (v !== bound) {
-        const q = v?.getVideoPlaybackQuality?.();
+      const q = v?.getVideoPlaybackQuality?.() ?? null;
+      if (v !== watched) {
+        watched = v;
         base = { dropped: q?.droppedVideoFrames ?? 0, decoded: q?.totalVideoFrames ?? 0 };
+        setVideo(v);
       }
-      bind(v);
       const now = performance.now();
       const count = drawCountRef.current;
       const fps = ((count - lastCount) * 1000) / Math.max(1, now - lastAt);
       lastCount = count;
       lastAt = now;
-      const q = quality();
       const p = projectRef.current;
       const screenMs = v && v.readyState >= 1 ? v.currentTime * 1000 : null;
       const mix = mixAudioRef.current;
@@ -112,6 +124,7 @@ export function PreviewStats({ player }: { player: VideoPlayer }) {
           ? cam.currentTime * 1000 - cameraTimeMs(p.camera_sync, screenMs).cameraMs
           : null;
       const c = canvasRef.current;
+      const seeks = seeksRef.current;
       setS({
         fps,
         dropped: q ? q.droppedVideoFrames - base.dropped : null,
@@ -126,11 +139,8 @@ export function PreviewStats({ player }: { player: VideoPlayer }) {
     };
     tick();
     const timer = window.setInterval(tick, SAMPLE_MS);
-    return () => {
-      window.clearInterval(timer);
-      bind(null);
-    };
-  }, [videoRef, mixAudioRef, webcamVideoRef, canvasRef, drawCountRef, projectRef]);
+    return () => window.clearInterval(timer);
+  }, [videoRef, mixAudioRef, webcamVideoRef, canvasRef, drawCountRef, projectRef, seeksRef]);
 
   const rows: [string, string][] = [
     ["Preview", `${Math.round(s.fps)} fps`],

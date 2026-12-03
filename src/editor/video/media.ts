@@ -102,16 +102,22 @@ const SPRITE_COLS = 10;
 const SPRITE_MAX_TILES = 300;
 const SPRITE_MIN_INTERVAL_MS = 500;
 
-export interface FilmSprite {
-  /** What CSS paints the tiles from. */
-  url: string;
+/** A decoded sprite and the bytes CSS paints it from; the caller makes (and frees) the URL. */
+export interface FilmSpriteSource {
   /** What the hover card draws a tile from. */
   image: CanvasImageSource;
+  blob: Blob | null;
+  dataUrl: string | null;
   cols: number;
   count: number;
   tileW: number;
   tileH: number;
   intervalMs: number;
+}
+
+export interface FilmSprite extends FilmSpriteSource {
+  /** What CSS paints the tiles from. */
+  url: string;
 }
 
 export function spriteGrid(
@@ -168,7 +174,7 @@ export function spriteTileStyle(
   };
 }
 
-function demoSprite(width: number, height: number, durationMs: number): FilmSprite | null {
+function demoSprite(width: number, height: number, durationMs: number): FilmSpriteSource | null {
   const grid = spriteGrid(width, height, durationMs);
   const canvas = document.createElement("canvas");
   canvas.width = grid.cols * grid.tile_w;
@@ -185,15 +191,16 @@ function demoSprite(width: number, height: number, durationMs: number): FilmSpri
     const [x, y] = spriteTileRect({ cols: grid.cols, tileW: grid.tile_w, tileH: grid.tile_h }, i);
     ctx.drawImage(tile, x, y);
   }
-  let url: string;
+  let dataUrl: string;
   try {
-    url = canvas.toDataURL("image/jpeg", 0.8);
+    dataUrl = canvas.toDataURL("image/jpeg", 0.8);
   } catch {
     return null;
   }
   return {
-    url,
     image: canvas,
+    blob: null,
+    dataUrl,
     cols: grid.cols,
     count: grid.count,
     tileW: grid.tile_w,
@@ -202,42 +209,27 @@ function demoSprite(width: number, height: number, durationMs: number): FilmSpri
   };
 }
 
-async function decodeImage(url: string): Promise<HTMLImageElement | null> {
-  const img = new Image();
-  img.decoding = "async";
-  img.src = url;
-  try {
-    await img.decode();
-    return img;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * The take's filmstrip sprite, made once by the bridge (one ffmpeg pass), downloaded and
- * decoded once here; the timeline strip, the clip thumbnail and the hover card all read
- * tiles from the same blob URL. The caller revokes `url` when it lets the sprite go.
+ * The take's filmstrip sprite, made once by the bridge (one ffmpeg pass), downloaded once
+ * and decoded once here; the strip, the clip thumbnail and the hover card all read it.
  */
 export async function loadFilmstrip(
   project: Pick<VideoProject, "id" | "width" | "height" | "duration_ms" | "demo_mode">,
   signal: AbortSignal,
-): Promise<FilmSprite | null> {
+): Promise<FilmSpriteSource | null> {
   if (project.demo_mode) return demoSprite(project.width, project.height, project.duration_ms);
   const grid = await fetchProjectFilmstrip(project.id, signal);
   const remote = grid ? mediaUrl(grid.path) : null;
   if (!grid || !remote || signal.aborted) return null;
   const res = await window.fetch(remote, { signal }).catch(() => null);
   if (!res?.ok || signal.aborted) return null;
-  const url = URL.createObjectURL(await res.blob());
-  const image = await decodeImage(url);
-  if (!image || signal.aborted) {
-    URL.revokeObjectURL(url);
-    return null;
-  }
+  const blob = await res.blob();
+  const image = await createImageBitmap(blob).catch(() => null);
+  if (!image || signal.aborted) return null;
   return {
-    url,
     image,
+    blob,
+    dataUrl: null,
     cols: grid.cols,
     count: grid.count,
     tileW: grid.tile_w,

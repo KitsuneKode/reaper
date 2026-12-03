@@ -37,19 +37,22 @@ export function useVideoAssets(project: VideoProject, videoSrc: string | null) {
   useEffect(() => {
     const ac = new AbortController();
     const shape = { id, width, height, duration_ms: durationMs, demo_mode: demo };
+    const urls: string[] = [];
     void loadFilmstrip(shape, ac.signal).then((out) => {
-      if (out && ac.signal.aborted && out.url.startsWith("blob:")) URL.revokeObjectURL(out.url);
-      else if (out) setFilmstrip(out);
+      if (!out || ac.signal.aborted) return;
+      if (!out.blob) {
+        if (out.dataUrl) setFilmstrip({ ...out, url: out.dataUrl });
+        return;
+      }
+      const url = URL.createObjectURL(out.blob);
+      urls.push(url);
+      setFilmstrip({ ...out, url });
     });
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    };
   }, [id, demo, durationMs, width, height]);
-
-  useEffect(
-    () => () => {
-      if (filmstrip?.url.startsWith("blob:")) URL.revokeObjectURL(filmstrip.url);
-    },
-    [filmstrip],
-  );
 
   return { peaks, filmstrip };
 }
