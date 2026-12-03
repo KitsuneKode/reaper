@@ -142,7 +142,10 @@ export function renderMotion(t: DesignTokens): string {
   const durations = Object.entries(t.duration)
     .map(([k, v]) => `  ${k}: ${v / 1000},`)
     .join("\n");
-  return `${springs.join("\n")}\nexport const DURATION_S = {\n${durations}\n} as const;\n`;
+  const eases = Object.entries(t.ease)
+    .map(([k, e]) => `  ${/^[a-z]\w*$/.test(k) ? k : JSON.stringify(k)}: [${e.join(", ")}],`)
+    .join("\n");
+  return `${springs.join("\n")}\nexport const DURATION_S = {\n${durations}\n} as const;\n\nexport const EASE = {\n${eases}\n} as const;\n`;
 }
 
 type Rgba = [number, number, number, number];

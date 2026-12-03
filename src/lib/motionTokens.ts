@@ -25,3 +25,9 @@ export const DURATION_S = {
   slow: 0.28,
   press: 0.075,
 } as const;
+
+export const EASE = {
+  out: [0.23, 1, 0.32, 1],
+  "in-out": [0.77, 0, 0.175, 1],
+  key: [0.6, 0.6, 0, 1],
+} as const;
