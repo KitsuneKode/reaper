@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell } from "electron";
+import { app, BrowserWindow, ipcMain, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +16,11 @@ const TOKEN_FILE = path.join(RUNTIME_DIR, "bridge.token");
 
 // Prefer native Wayland via Ozone with automatic fallback to XWayland
 app.commandLine.appendSwitch("ozone-platform-hint", "auto");
-app.commandLine.appendSwitch("enable-features", "UseOzonePlatform,WaylandWindowDecorations");
+app.commandLine.appendSwitch(
+  "enable-features",
+  "UseOzonePlatform,WaylandWindowDecorations,VaapiVideoDecodeLinuxGL",
+);
+app.commandLine.appendSwitch("ignore-gpu-blocklist");
 if (typeof app.setDesktopName === "function") {
   app.setDesktopName(`${DESKTOP_NAME}.desktop`);
 }
@@ -103,6 +107,11 @@ async function createWindow(projectId) {
     }
   };
 
+  win.webContents.session.setPermissionRequestHandler((_webContents, permission, callback) => {
+    const allowed = permission === "media" || permission === "clipboard-sanitized-write";
+    callback(allowed);
+  });
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://") || url.startsWith("mailto:")) {
       if (!isBridgeUrl(url)) {
@@ -146,6 +155,47 @@ if (!gotLock) {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
+    }
+  });
+
+  ipcMain.handle("reaper:reauth", async (event) => {
+    const senderUrl = event.senderFrame?.url ?? "";
+    try {
+      if (new URL(senderUrl).origin !== BRIDGE_ORIGIN) return false;
+    } catch {
+      return false;
+    }
+    try {
+      const token = fs.readFileSync(TOKEN_FILE, "utf8").trim();
+      const res = await fetch(`${BRIDGE_ORIGIN}/api/auth/code`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Reaper-Token": token,
+        },
+        body: "{}",
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (!data?.code) return false;
+      const exchange = await fetch(`${BRIDGE_ORIGIN}/?code=${encodeURIComponent(data.code)}`, {
+        redirect: "manual",
+      });
+      const setCookie = exchange.headers.get("set-cookie");
+      if (!setCookie) return false;
+      const match = /reaper_session=([^;]+)/.exec(setCookie);
+      if (!match?.[1]) return false;
+      await event.sender.session.cookies.set({
+        url: BRIDGE_ORIGIN,
+        name: "reaper_session",
+        value: match[1],
+        httpOnly: true,
+        sameSite: "strict",
+        path: "/",
+      });
+      return true;
+    } catch {
+      return false;
     }
   });
 

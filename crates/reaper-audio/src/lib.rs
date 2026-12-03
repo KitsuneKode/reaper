@@ -195,8 +195,22 @@ pub fn mix_with_ducked_music(
     let mut duck_gain = 1.0f32;
 
     let frames = voice_and_sys.len() / CHANNELS;
+    let xfade_frames = ((SAMPLE_RATE as f64) * 0.050).round() as usize;
+    let xfade = xfade_frames.min(music_frames / 4);
+    let fade_out_frames = ((SAMPLE_RATE as f64) * 1.5).round() as usize;
+    let fade_out_start = frames.saturating_sub(fade_out_frames);
     for i in 0..frames {
-        let m_idx = (i % music_frames) * CHANNELS;
+        let pos = i % music_frames;
+        let m_idx = pos * CHANNELS;
+        let (mut ml, mut mr) = (music_loop[m_idx], music_loop[m_idx + 1]);
+        if xfade > 0 && i >= music_frames && pos < xfade {
+            let u = pos as f32 / xfade as f32;
+            let fade_in = (u * std::f32::consts::FRAC_PI_2).sin();
+            let fade_out = (u * std::f32::consts::FRAC_PI_2).cos();
+            let tail_idx = (music_frames - xfade + pos) * CHANNELS;
+            ml = ml * fade_in + music_loop[tail_idx] * fade_out;
+            mr = mr * fade_in + music_loop[tail_idx + 1] * fade_out;
+        }
         if auto_duck && i * CHANNELS + 1 < voice_detector.len() {
             let v = voice_detector[i * CHANNELS]
                 .abs()
@@ -206,9 +220,15 @@ pub fn mix_with_ducked_music(
             let c = if target < duck_gain { atk } else { rel };
             duck_gain = c * duck_gain + (1.0 - c) * target;
         }
-        let g = music_gain * duck_gain;
-        voice_and_sys[i * CHANNELS] += music_loop[m_idx] * g;
-        voice_and_sys[i * CHANNELS + 1] += music_loop[m_idx + 1] * g;
+        let end_fade = if fade_out_frames > 0 && i >= fade_out_start {
+            let rem = frames.saturating_sub(i) as f32 / fade_out_frames.min(frames).max(1) as f32;
+            rem.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let g = music_gain * duck_gain * end_fade;
+        voice_and_sys[i * CHANNELS] += ml * g;
+        voice_and_sys[i * CHANNELS + 1] += mr * g;
     }
 }
 
@@ -230,11 +250,29 @@ pub fn normalize_ebu_r128(interleaved: &mut [f32], target_lufs: f64) -> Result<f
             *s *= lin;
         }
     }
-    // Brickwall soft-ceiling at -1.0 dBTP (~0.89125)
+    // Smooth soft-knee brickwall ceiling at -1.0 dBTP (~0.89125) with 2 ms release
     let ceiling = 10.0f32.powf(-1.0 / 20.0);
-    for s in interleaved.iter_mut() {
-        if s.abs() > ceiling {
-            *s = s.signum() * ceiling;
+    let knee_start = ceiling * 0.85;
+    let knee_span = (ceiling - knee_start).max(1e-5);
+    let release = (-1.0f32 / (0.040 * SAMPLE_RATE as f32)).exp();
+    let mut env = 1.0f32;
+    for frame in interleaved.as_chunks_mut::<CHANNELS>().0 {
+        let peak = frame[0].abs().max(frame[1].abs());
+        let target_gain = if peak > ceiling { ceiling / peak } else { 1.0 };
+        env = if target_gain < env {
+            target_gain
+        } else {
+            release * env + (1.0 - release) * target_gain
+        };
+        for s in frame.iter_mut() {
+            let v = *s * env;
+            let a = v.abs();
+            *s = if a > knee_start {
+                let over = (a - knee_start) / knee_span;
+                v.signum() * (knee_start + knee_span * over.tanh()).min(ceiling)
+            } else {
+                v
+            };
         }
     }
     let mut after = EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I)
@@ -305,7 +343,18 @@ fn decode_audio_stream_f32(input_path: &Path, stream_index: usize) -> Result<Vec
         .args(["-loglevel", "error", "-i"])
         .arg(input_path)
         .args([
-            "-map", &map, "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
+            "-map",
+            &map,
+            "-vn",
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "pipe:1",
         ])
         .stdin(Stdio::null())
         .output()

@@ -7,7 +7,7 @@ struct Uniforms {
     cursor_fx: vec4<f32>,       // click_scale, opacity, ripple progress (-1 if none), cursor_shape (0..3)
     cursor_vel: vec4<f32>,      // cursor_vel_x_uv, cursor_vel_y_uv, high_bit_depth (0/1), backdrop_blur (0..1)
     backdrop_params: vec4<f32>, // kind (0 gradient, 1 solid, 2 transparent, 3 image), halftone, angle_rad, frame_index
-    shadow_params: vec4<f32>,   // alpha, sigma_px, offset_y_px, unused
+    shadow_params: vec4<f32>,   // alpha, sigma_px, offset_y_px, cover_fill (0 or 1)
     color_a: vec4<f32>,
     color_b: vec4<f32>,
     color_c: vec4<f32>,
@@ -155,24 +155,46 @@ struct Camera {
     focus: vec2<f32>,
 };
 
+fn screen_cover_factor() -> vec2<f32> {
+    if (u.shadow_params.w < 0.5) {
+        return vec2<f32>(1.0, 1.0);
+    }
+    let tex_dims = max(vec2<f32>(textureDimensions(frame_tex)), vec2<f32>(1.0));
+    let tex_aspect = tex_dims.x / tex_dims.y;
+    let box_aspect = u.frame_rect.z / max(u.frame_rect.w, 1.0);
+    var cover = vec2<f32>(1.0, 1.0);
+    if (tex_aspect > box_aspect) {
+        cover.x = box_aspect / tex_aspect;
+    } else {
+        cover.y = tex_aspect / box_aspect;
+    }
+    return cover;
+}
+
 // Camera at shutter offset f (-0.5..0.5 of a frame), with the same focus clamp as the preview.
 fn camera_at(f: f32) -> Camera {
     var cam: Camera;
     cam.scale = max(1.0, u.cam_params.x + u.vel_params.z * f);
-    let half_extent = vec2<f32>(0.5 / cam.scale);
+    let cover = screen_cover_factor();
+    let half_extent = (vec2<f32>(0.5) * cover) / cam.scale;
     let center = u.cam_params.yz + u.vel_params.xy * f;
     cam.focus = clamp(center, half_extent, vec2<f32>(1.0) - half_extent);
     return cam;
 }
 
 fn source_uv(local_uv: vec2<f32>, cam: Camera) -> vec2<f32> {
-    return clamp((local_uv - vec2<f32>(0.5)) / cam.scale + cam.focus, vec2<f32>(0.0), vec2<f32>(1.0));
+    let cover = screen_cover_factor();
+    return clamp((local_uv - vec2<f32>(0.5)) * cover / cam.scale + cam.focus, vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-// 9-tap bilinear-optimized Catmull-Rom bicubic filter for razor-sharp zoomed UI & code text.
+// 9-tap bilinear-optimized Catmull-Rom bicubic filter for razor-sharp zoomed/scaled UI & code text.
 fn sample_screen_bicubic(uv: vec2<f32>) -> vec3<f32> {
     let tex_size = vec2<f32>(textureDimensions(frame_tex));
-    if (tex_size.x <= 4.0 || tex_size.y <= 4.0 || u.cam_params.x <= 1.01) {
+    let unscaled = u.cam_params.x <= 1.01
+        && u.shadow_params.w < 0.5
+        && abs(u.frame_rect.z - tex_size.x) < 1.0
+        && abs(u.frame_rect.w - tex_size.y) < 1.0;
+    if (tex_size.x <= 4.0 || tex_size.y <= 4.0 || unscaled) {
         return textureSampleLevel(frame_tex, frame_samp, uv, 0.0).rgb;
     }
     let inv_size = vec2<f32>(1.0) / tex_size;
@@ -397,12 +419,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let local_uv = (eval_px - u.frame_rect.xy) / u.frame_rect.zw;
         var screen_col = sample_screen_zoomed(local_uv, eval_px);
 
-        // Cursor position and size in zoomed frame space; the preview draws both under the camera transform.
+        // Cursor position and size in zoomed/cover-cropped frame space.
         let cam = camera_at(0.0);
-        let cur_local = (u.cursor_params.xy - cam.focus) * cam.scale + vec2<f32>(0.5, 0.5);
+        let cover = screen_cover_factor();
+        let cur_local = (u.cursor_params.xy - cam.focus) * (vec2<f32>(cam.scale) / max(cover, vec2<f32>(1e-4))) + vec2<f32>(0.5, 0.5);
         let cur_px = u.frame_rect.xy + cur_local * u.frame_rect.zw;
-        let cur_vel_px = u.cursor_vel.xy * cam.scale * u.frame_rect.zw;
-        let unit = u.frame_rect.w / 1080.0 * cam.scale;
+        let cur_vel_px = u.cursor_vel.xy * (vec2<f32>(cam.scale) / max(cover, vec2<f32>(1e-4))) * u.frame_rect.zw;
+        let unit = min(u.frame_rect.z, u.frame_rect.w) / 1080.0 * cam.scale;
 
         // Expanding click ripple
         let rp = u.cursor_fx.z;

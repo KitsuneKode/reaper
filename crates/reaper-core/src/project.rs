@@ -63,6 +63,10 @@ impl Default for BackdropConfig {
     }
 }
 
+fn default_frame_fit() -> String {
+    "fit".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameStyle {
     pub padding: f64,
@@ -70,6 +74,8 @@ pub struct FrameStyle {
     pub shadow: f64,
     pub inset: f64,
     pub aspect: String,
+    #[serde(default = "default_frame_fit")]
+    pub fit: String,
     pub browser_bar: bool,
     #[serde(default)]
     pub tilt: f64,
@@ -83,6 +89,7 @@ impl Default for FrameStyle {
             shadow: 0.65,
             inset: 0.0,
             aspect: "auto".into(),
+            fit: default_frame_fit(),
             browser_bar: false,
             tilt: 0.0,
         }
@@ -231,6 +238,10 @@ pub struct MonitorTrack {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub logical_width: Option<u32>,
+    #[serde(default)]
+    pub logical_height: Option<u32>,
     pub video_path: String,
     #[serde(default)]
     pub proxy_path: Option<String>,
@@ -419,6 +430,8 @@ pub struct VideoProject {
     pub poster_path: Option<String>,
     #[serde(default)]
     pub webcam_path: Option<String>,
+    #[serde(default)]
+    pub webcam_offset_ms: Option<i64>,
     pub telemetry_path: Option<String>,
     #[serde(default)]
     pub cursor_baked_in: bool,
@@ -815,11 +828,29 @@ pub fn load_project(dir: &Path, id: &str) -> Result<ReaperProject, std::io::Erro
 
 pub fn resolve_canvas_dims(src_w: u32, src_h: u32, aspect: Option<&str>, pad: u32) -> (u32, u32) {
     let even = |v: u32| (v.max(2) / 2) * 2;
+    let short = src_w.min(src_h).clamp(1080, 2160);
     match aspect.unwrap_or("auto").trim() {
-        "16:9" => (1920, 1080),
-        "1:1" => (1080, 1080),
-        "4:5" => (1080, 1350),
-        "9:16" => (1080, 1920),
+        "16:9" => (
+            even((f64::from(short) * 16.0 / 9.0).round() as u32),
+            even(short),
+        ),
+        "21:9" => (
+            even((f64::from(short) * 21.0 / 9.0).round() as u32),
+            even(short),
+        ),
+        "4:3" => (
+            even((f64::from(short) * 4.0 / 3.0).round() as u32),
+            even(short),
+        ),
+        "1:1" => (even(short), even(short)),
+        "4:5" => (
+            even(short),
+            even((f64::from(short) * 5.0 / 4.0).round() as u32),
+        ),
+        "9:16" => (
+            even(short),
+            even((f64::from(short) * 16.0 / 9.0).round() as u32),
+        ),
         _ => (
             even(src_w.saturating_add(pad.saturating_mul(2))),
             even(src_h.saturating_add(pad.saturating_mul(2))),
@@ -827,7 +858,53 @@ pub fn resolve_canvas_dims(src_w: u32, src_h: u32, aspect: Option<&str>, pad: u3
     }
 }
 
-fn remove_owned_media_path(mdir: &Path, raw: &str) {
+fn collect_referenced_media(dir: &Path, skip_id: &str) -> std::collections::HashSet<PathBuf> {
+    let mut refs = std::collections::HashSet::new();
+    let mut insert = |raw: &str| {
+        if !raw.is_empty() {
+            if let Ok(canon) = Path::new(raw).canonicalize() {
+                refs.insert(canon);
+            }
+        }
+    };
+    for proj in list_projects_full(dir) {
+        if proj.id() == skip_id {
+            continue;
+        }
+        match proj {
+            ReaperProject::Video(v) => {
+                insert(&v.video_path);
+                for p in [
+                    v.proxy_path.as_deref(),
+                    v.peaks_path.as_deref(),
+                    v.poster_path.as_deref(),
+                    v.webcam_path.as_deref(),
+                    v.telemetry_path.as_deref(),
+                    v.preview_audio_path.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    insert(p);
+                }
+                for track in &v.monitor_tracks {
+                    insert(&track.video_path);
+                    if let Some(ref pp) = track.proxy_path {
+                        insert(pp);
+                    }
+                }
+            }
+            ReaperProject::Screenshot(s) => insert(&s.image_path),
+        }
+    }
+    refs
+}
+
+fn remove_owned_media_path_if_unused(
+    mdir: &Path,
+    raw: &str,
+    referenced: &std::collections::HashSet<PathBuf>,
+) {
     if raw.is_empty() {
         return;
     }
@@ -836,7 +913,7 @@ fn remove_owned_media_path(mdir: &Path, raw: &str) {
     };
     let candidate = Path::new(raw);
     if let Ok(canon) = candidate.canonicalize() {
-        if canon.starts_with(&canon_mdir) && canon.is_file() {
+        if canon.starts_with(&canon_mdir) && canon.is_file() && !referenced.contains(&canon) {
             let _ = fs::remove_file(canon);
         }
     }
@@ -872,12 +949,21 @@ pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
     }
     if let Some(proj) = existing {
         let mdir = media_dir();
+        let referenced = collect_referenced_media(dir, &safe);
+        remove_owned_media_path_if_unused(
+            &mdir,
+            &mdir
+                .join(format!("{safe}.contact-sheet.png"))
+                .to_string_lossy(),
+            &referenced,
+        );
         match proj {
             ReaperProject::Video(v) => {
-                remove_owned_media_path(&mdir, &v.video_path);
-                remove_owned_media_path(
+                remove_owned_media_path_if_unused(&mdir, &v.video_path, &referenced);
+                remove_owned_media_path_if_unused(
                     &mdir,
                     &mdir.join(format!("{safe}.peaks.json")).to_string_lossy(),
+                    &referenced,
                 );
                 for p in [
                     v.proxy_path.as_deref(),
@@ -890,17 +976,17 @@ pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
                 .into_iter()
                 .flatten()
                 {
-                    remove_owned_media_path(&mdir, p);
+                    remove_owned_media_path_if_unused(&mdir, p, &referenced);
                 }
                 for track in &v.monitor_tracks {
-                    remove_owned_media_path(&mdir, &track.video_path);
+                    remove_owned_media_path_if_unused(&mdir, &track.video_path, &referenced);
                     if let Some(ref pp) = track.proxy_path {
-                        remove_owned_media_path(&mdir, pp);
+                        remove_owned_media_path_if_unused(&mdir, pp, &referenced);
                     }
                 }
             }
             ReaperProject::Screenshot(s) => {
-                remove_owned_media_path(&mdir, &s.image_path);
+                remove_owned_media_path_if_unused(&mdir, &s.image_path, &referenced);
             }
         }
     }

@@ -56,7 +56,7 @@ export interface CaptionCue {
 }
 
 export type CaptionPosition = "bottom" | "center" | "top";
-export type CaptionPreset = "pill" | "karaoke" | "outline" | "minimal";
+export type CaptionPreset = "pill" | "karaoke" | "outline" | "minimal" | "bold";
 
 export interface CaptionStyle {
   position: CaptionPosition;
@@ -132,17 +132,20 @@ export interface CropFrame {
   y: number;
 }
 
+export type FrameFit = "fit" | "fill";
+
 export interface FrameStyle {
   padding: number;
   radius: number;
   shadow: number;
   inset: number;
   aspect: FrameAspect;
+  fit?: FrameFit;
   browser_bar: boolean;
   tilt?: number;
 }
 
-export type FrameAspect = "auto" | "16:9" | "1:1" | "4:5" | "9:16";
+export type FrameAspect = "auto" | "16:9" | "21:9" | "4:3" | "1:1" | "4:5" | "9:16";
 
 export interface WebcamConfig {
   enabled: boolean;
@@ -198,8 +201,11 @@ export interface MonitorTrack {
   y: number;
   width: number;
   height: number;
+  logical_width?: number;
+  logical_height?: number;
   video_path: string;
   proxy_path?: string | null;
+  first_frame_offset_ms?: number | null;
 }
 
 export interface MonitorSwitch {
@@ -295,6 +301,7 @@ export interface VideoProject {
   peaks_path?: string | null;
   poster_path?: string | null;
   webcam_path?: string | null;
+  webcam_offset_ms?: number | null;
   telemetry_path?: string | null;
   cursor_baked_in?: boolean;
   audio_tracks?: string[];
