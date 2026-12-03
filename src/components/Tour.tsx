@@ -7,6 +7,10 @@ const PAD = 6;
 const GAP = 12;
 const CARD_W = 300;
 
+/** A sheet, dialog or the command menu: any of these opening ends the tour. */
+const MODAL =
+  '[data-slot="dialog-content"], [data-slot="sheet-content"], [data-slot="alert-dialog-content"]';
+
 const focusOnMount = (el: HTMLButtonElement | null) => el?.focus({ preventScroll: true });
 
 function findTarget(step: TourStep): HTMLElement | null {
@@ -46,8 +50,22 @@ function place(target: HTMLElement | null, cardH: number): Placement {
   return { spot, card: { left, top } };
 }
 
-export function Tour({ name, onClose }: { name: TourName; onClose: () => void }) {
+/**
+ * A short walkthrough of `name`. It belongs to the screen it started on (`scope`, the open
+ * project): leaving that screen or opening a sheet or dialog ends it, and ? replays it.
+ */
+export function Tour({
+  name,
+  scope,
+  onClose,
+}: {
+  name: TourName;
+  scope: string | null;
+  onClose: () => void;
+}) {
   const [steps] = useState(() => visibleSteps(name));
+  const [startScope] = useState(scope);
+  const left = scope !== startScope;
   const [index, setIndex] = useState(0);
   const [layout, setLayout] = useState<Placement | null>(null);
   const cardRef = useRef<HTMLElement>(null);
@@ -80,6 +98,20 @@ export function Tour({ name, onClose }: { name: TourName; onClose: () => void })
   }, [step]);
 
   useEffect(() => {
+    if (left) finish();
+  }, [left, finish]);
+
+  useEffect(() => {
+    const check = () => {
+      if (document.querySelector(MODAL)) finish();
+    };
+    check();
+    const watch = new MutationObserver(check);
+    watch.observe(document.body, { childList: true, subtree: true });
+    return () => watch.disconnect();
+  }, [finish]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -99,7 +131,7 @@ export function Tour({ name, onClose }: { name: TourName; onClose: () => void })
     return () => window.removeEventListener("keydown", onKey, true);
   }, [finish, steps.length]);
 
-  if (!step) return null;
+  if (!step || left) return null;
   const last = index === steps.length - 1;
   return (
     <div className="tour" role="presentation" data-key-owner>

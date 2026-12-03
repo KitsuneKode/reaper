@@ -15,7 +15,7 @@ export const TOURS: Record<TourName, TourStep[]> = {
     {
       target: "library",
       title: "Your library",
-      body: "Recordings and screenshots live here, and your latest takes sit under Recent.",
+      body: "Your recordings and screenshots live here. Pick one to open it.",
     },
     {
       target: "record",
