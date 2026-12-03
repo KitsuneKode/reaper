@@ -49,9 +49,14 @@ interface VideoTimelineProps {
   onFlushSave?: FlushSave;
   /** Set to the voice-over's start/stop, for the V key. */
   voiceToggle?: RefObject<(() => void) | null>;
+  onUndo: () => void;
 }
 
 const NO_CHAPTERS: ChapterMarker[] = [];
+
+function formatSeconds(ms: number): string {
+  return `${(ms / 1000).toFixed(ms % 100 === 0 ? 1 : 2)} s`;
+}
 
 function audioLabelOf(project: VideoProject): string {
   return project.audio_tracks?.length ? project.audio_tracks.join(" + ") : "Voice · System audio";
@@ -69,6 +74,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   videoSrc,
   onFlushSave,
   voiceToggle,
+  onUndo,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
   const mics = useMicDevices();
@@ -235,6 +241,19 @@ export const VideoTimeline = memo(function VideoTimeline({
             onPointerCancel={scrub.onPointerUp}
             onPointerLeave={hover.hide}
           >
+            {edits.lastCut?.trim === project.trim && (
+              <div
+                className="ve-cut-notice"
+                role="status"
+                style={{ left: pctOf(edits.lastCut.atMs, totalDur) }}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <span className="tnum">Removed {formatSeconds(edits.lastCut.removedMs)}</span>
+                <button type="button" onClick={onUndo}>
+                  Undo
+                </button>
+              </div>
+            )}
             <TimelineRuler
               totalDur={totalDur}
               trackWidth={trackWidth}

@@ -5,7 +5,7 @@ import type { OutputGeometry } from "../composite";
 export const MIN_TRIM_MS = 400;
 const ZOOM_LENGTH_MS = 2400;
 const MIN_ZOOM_MS = 600;
-const PAUSE_CUT_MS = 600;
+export const PAUSE_CUT_MS = 600;
 const MIN_CUT_MS = 200;
 
 type Cut = [number, number];
