@@ -613,6 +613,38 @@
     background: var(--stage);
   }
 
+  .shot-missing {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 6px;
+    padding: 24px;
+    text-align: center;
+    background: color-mix(in oklab, var(--card) 88%, transparent);
+  }
+
+  .shot-missing svg {
+    color: var(--ink-3);
+  }
+
+  .shot-missing-title {
+    margin: 4px 0 0;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--ink-1);
+  }
+
+  .shot-missing-body {
+    max-width: 30ch;
+    margin: 0 0 6px;
+    font-size: var(--text-xs);
+    color: var(--ink-2);
+    text-wrap: pretty;
+  }
+
   .shot-preview {
     opacity: 0;
     transition: opacity var(--dur-fast) var(--ease-out);

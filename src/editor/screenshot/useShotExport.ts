@@ -6,18 +6,29 @@ import { fileName, isAbsolutePath } from "../../lib/files";
 import { ocrScreenshot, safeFileName } from "../../lib/shotActions";
 import type { ScreenshotProject } from "../../lib/types";
 import { encodeShotPng, prepareShot, type ShotSource } from "../shotRender";
+import type { ShotImageState } from "./useShotImage";
 
 export type ShotTask = "copy" | "save" | "ocr";
 
 interface ExportDeps {
   projectRef: RefObject<ScreenshotProject>;
   source: ShotSource | null;
+  imageState: ShotImageState;
   onChange: (next: ScreenshotProject) => void;
   onBack: () => void;
   notify: (note: EditorNote) => void;
 }
 
-export function useShotExport({ projectRef, source, onChange, onBack, notify }: ExportDeps) {
+export const MISSING_SHOT = "Original screenshot unavailable. Retry loading it, then copy or save.";
+
+export function useShotExport({
+  projectRef,
+  source,
+  imageState,
+  onChange,
+  onBack,
+  notify,
+}: ExportDeps) {
   const [busy, setBusy] = useState<ShotTask | null>(null);
   const busyRef = useRef(false);
   const flash = notify;
@@ -27,7 +38,11 @@ export function useShotExport({ projectRef, source, onChange, onBack, notify }: 
       if (busyRef.current) return;
       const p = projectRef.current;
       if (p.image_path && !source) {
-        flash({ text: "Image is still loading", error: true });
+        flash(
+          imageState === "failed"
+            ? { text: MISSING_SHOT, error: true }
+            : { text: "The screenshot is still loading. Try again in a moment." },
+        );
         return;
       }
       busyRef.current = true;
@@ -51,7 +66,7 @@ export function useShotExport({ projectRef, source, onChange, onBack, notify }: 
         setBusy(null);
       }
     },
-    [flash, source, onBack, onChange, projectRef],
+    [flash, source, imageState, onBack, onChange, projectRef],
   );
 
   const recognizeText = useCallback(async () => {
@@ -80,7 +95,7 @@ export function useShotExport({ projectRef, source, onChange, onBack, notify }: 
     }
   }, [flash, source, onChange, projectRef]);
 
-  return { busy, flash, exportImage, recognizeText };
+  return { busy, flash, exportImage, recognizeText, imageReady: imageState === "ready" };
 }
 
 export type ShotExport = ReturnType<typeof useShotExport>;

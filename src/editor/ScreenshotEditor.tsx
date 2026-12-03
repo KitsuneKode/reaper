@@ -69,12 +69,13 @@ export function ScreenshotEditor({
 
   const { W, H, pad, outW, outH } = shotGeometry(project);
   const dims: ShotDims = { W, H, pad, outW, outH, u: shotUnit(W, H) };
-  const loaded = useShotImage(mediaUrl(project.image_path));
-  const source = project.image_path ? loaded : demoArtwork(W, H);
+  const shot = useShotImage(mediaUrl(project.image_path));
+  const source = project.image_path ? shot.image : demoArtwork(W, H);
+  const imageState = project.image_path ? shot.state : "ready";
   const cells = useRedactionCells(source, W, H);
   const history = useShotHistory(projectRef, onChange);
   const notify = useEditorNote(canReveal);
-  const output = useShotExport({ projectRef, source, onChange, onBack, notify });
+  const output = useShotExport({ projectRef, source, imageState, onChange, onBack, notify });
   const drawing = useShotDrawing({
     tool,
     color,
@@ -147,6 +148,8 @@ export function ScreenshotEditor({
         <ShotCanvas
           project={project}
           source={source}
+          imageState={imageState}
+          onRetryImage={shot.retry}
           cells={cells}
           dims={dims}
           tool={tool}
