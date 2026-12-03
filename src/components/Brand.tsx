@@ -1,10 +1,8 @@
 const SQUIRCLE = "M16 0C28.6 0 32 3.4 32 16S28.6 32 16 32 0 28.6 0 16 3.4 0 16 0Z";
-const APERTURE = "M16 11.8L19.64 13.9L19.64 18.1L16 20.2L12.36 18.1L12.36 13.9Z";
-const BLADES =
-  "M16 11.8Q19.57 8.35 23.58 7.42M19.64 13.9Q24.41 15.27 27.22 18.28M19.64 18.1Q20.84 22.92 19.64 26.86M16 20.2Q12.43 23.65 8.42 24.58M12.36 18.1Q7.59 16.73 4.78 13.72M12.36 13.9Q11.16 9.08 12.36 5.14";
+const CRESCENT =
+  "M53 7C28 5 7 24 7 48c0 23 18 41 42 41 21 0 38-15 42-34l-20 5c-4 7-12 12-22 12-14 0-25-10-25-24 0-13 9-23 23-24Z";
 
 export function BrandMark({ size = 24, title }: { size?: number; title?: string }) {
-  const fine = size >= 22;
   return (
     <svg
       className="brand-mark"
@@ -16,10 +14,10 @@ export function BrandMark({ size = 24, title }: { size?: number; title?: string 
       aria-hidden={title ? undefined : true}
     >
       <path d={SQUIRCLE} fill="var(--mark-ink)" />
-      <circle cx="16" cy="16" r="10.6" fill="var(--mark-ground)" />
-      <path d={BLADES} fill="none" stroke="var(--mark-ink)" strokeWidth={fine ? 1.2 : 1.45} />
-      <path d={APERTURE} fill="var(--mark-ink)" />
-      <circle cx="16" cy="16" r={fine ? 2.15 : 2.5} fill="var(--mark-focal)" />
+      <g transform="translate(5.4 5.4) scale(0.22)">
+        <path d={CRESCENT} fill="var(--mark-ground)" />
+        <circle cx="65" cy="41" r="11" fill="var(--mark-focal)" />
+      </g>
     </svg>
   );
 }
