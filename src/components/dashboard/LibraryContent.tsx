@@ -1,4 +1,5 @@
-import type { ReactElement } from "react";
+import { type ReactElement, useCallback, useRef } from "react";
+import { rememberGridPlace, useGridWindow } from "@/hooks/useGridWindow";
 import { Button } from "@/components/ui/button";
 import { LIBRARY_FOLDERS } from "../../lib/files";
 import type { ScreenshotProject, VideoProject } from "../../lib/types";
@@ -61,16 +62,35 @@ function EmptyLibrary(props: LibraryContentProps) {
 
 function RecordingGrid(props: LibraryContentProps) {
   const canReveal = props.capabilities.bridge_connected;
+  const { recordings } = props;
+  const listRef = useRef<HTMLUListElement>(null);
+  const indexOf = useCallback(
+    (id: string) => recordings.findIndex((p) => p.id === id),
+    [recordings],
+  );
+  const slice = useGridWindow({
+    count: recordings.length,
+    memoryKey: "video",
+    listRef,
+    indexOf,
+  });
   return (
     <>
-      <SpaceHeading count={props.recordings.length} total={props.totals.video} noun="recording" />
-      <ul className="rec-grid">
-        {props.recordings.map((p) => (
+      <SpaceHeading count={recordings.length} total={props.totals.video} noun="recording" />
+      <ul
+        ref={listRef}
+        className="rec-grid"
+        style={{ paddingTop: slice.padTop, paddingBottom: slice.padBottom }}
+      >
+        {recordings.slice(slice.start, slice.end).map((p) => (
           <RecordingCard
             key={p.id}
             project={p}
             canReveal={canReveal}
-            onOpen={() => props.onOpenProject(p.id)}
+            onOpen={() => {
+              rememberGridPlace("video", listRef.current, p.id);
+              props.onOpenProject(p.id);
+            }}
             onExport={() => props.onExportProject(p.id)}
             onDelete={() => props.onDeleteProject(p.id)}
             onToast={props.onToast}
