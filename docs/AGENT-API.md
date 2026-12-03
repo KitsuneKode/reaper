@@ -80,6 +80,7 @@ All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/e
 | Method | Path                             | Purpose                                                                                                         |
 | ------ | -------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `GET`  | `/api/status`                    | Active recording state, elapsed ms, pause state, project id                                                     |
+| `GET`  | `/api/appearance`                | The desktop's light or dark mode (`{"mode": "dark" \| "light" \| null}`), for the studio's Auto theme         |
 | `GET`  | `/api/audio/level`               | Current mic/system volume, mute state, and live PipeWire VU (`?live=1` or while recording)                      |
 | `GET`  | `/api/events`                    | Server-Sent Events stream (`event: status`, `event: export`, `event: catalog`)                                  |
 | `GET`  | `/api/wallpaper`                 | Imports the active Hyprland wallpaper (`awww`/`swww`) into media (deduplicated)                                 |
@@ -87,16 +88,17 @@ All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/e
 | `POST` | `/api/screenshot/scroll-stitch`  | Stitches 2–32 confined PNG/JPEG/WebP scroll frames into a screenshot project                                    |
 | `POST` | `/api/clipboard/copy-file`       | Copies a confined file as `text/uri-list` (`file://...`) to Wayland clipboard                                   |
 | `GET`  | `/api/projects/:id/peaks`        | Returns 600-bucket normalized audio waveform peaks (generates on demand if missing)                             |
-| `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS                     |
+| `GET`  | `/api/projects/:id/filmstrip`    | Timeline filmstrip grid `{cols,rows,count,tile_w,tile_h,interval_ms,path}` for one JPEG sprite (tile k = frame at k × interval_ms); made on first ask in one ffmpeg pass, 503 while making |
+| `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS; `{"draft": true}` returns them unsaved |
 | `POST` | `/api/projects/:id/auto-zoom`    | Regenerates non-overlapping auto-zoom keyframes from recorded click telemetry                                   |
 | `POST` | `/api/projects/:id/render-frame` | Extracts a frame PNG at `t_ms` for visual inspection                                                            |
 | `POST` | `/api/projects/:id/demo-script`  | Writes scripted cursor/keystroke telemetry and regenerates auto-zooms                                           |
 | `GET`  | `/api/projects/:id/captions.srt` | Downloads EDL-synced SubRip (`.srt`) captions honoring trims, cuts, and speed ramps                             |
 | `GET`  | `/api/projects/:id/captions.vtt` | Downloads EDL-synced WebVTT (`.vtt`) captions                                                                   |
 | `POST` | `/api/export/video`              | Runs synchronous GPU/hardware export (`{ project_id, options, expected_revision }`, `409` if busy or recording) |
-| `POST` | `/api/export/video/start`        | Starts an asynchronous background export (`202 Accepted`, returns `{ job, active, project_id }`)                |
-| `GET`  | `/api/export/status`             | Returns active/last export job progress, outcome, error, and `output_path`                                      |
-| `POST` | `/api/export/cancel`             | Cancels the active export job (`{ cancelled, job }`)                                                            |
+| `POST` | `/api/export/video/start`        | Starts an asynchronous background export (`202 Accepted`, returns `{ job, active, project_id, revision, preset }`; takes `accept_fallback_gaps`)|
+| `GET`  | `/api/export/status`             | Returns the active or last job: `job`, `project_id`, `revision`, `preset`, `progress`, `outcome` (`done`, `failed`, `cancelled`, `needs_consent` with `fallback_gaps`), `error`, `output_path`, `size_bytes`|
+| `POST` | `/api/export/cancel`             | Cancels the active export; with `{ "job": n }` only if job `n` is still the one running (`{ cancelled, job }`)|
 
 ### Patchable Fields (`POST /api/projects/:id/patch`)
 

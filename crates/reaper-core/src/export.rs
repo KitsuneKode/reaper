@@ -1476,7 +1476,7 @@ where
     if !gaps.is_empty() && !accept_gaps {
         return Err(ExportFailure::NeedsConsent { gpu_error, gaps });
     }
-    render_with_ffmpeg(project, opts, &tmp_path, cancel)?;
+    render_with_ffmpeg_progress(project, opts, &tmp_path, cancel, &mut on_progress)?;
 
     let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
     Ok(ExportResult {
@@ -1838,8 +1838,47 @@ pub fn render_with_ffmpeg(
     tmp_path: &Path,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
+    render_with_ffmpeg_progress(project, opts, tmp_path, cancel, &mut |_| {})
+}
+
+/// The fallback's progress: ffmpeg's own frame count against the plan's frames.
+fn fallback_progress(
+    stage: &str,
+    frame: u64,
+    total: u64,
+    started: std::time::Instant,
+) -> ExportProgress {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let done = frame.min(total);
+    let percent = if total == 0 {
+        0.0
+    } else {
+        (done as f64 / total as f64 * 100.0).min(99.0)
+    };
+    let eta_ms = (done > 0 && total > done).then(|| elapsed_ms.saturating_mul(total - done) / done);
+    ExportProgress {
+        frame: done,
+        total_frames: total,
+        percent,
+        elapsed_ms,
+        eta_ms,
+        stage: stage.into(),
+        bytes: 0,
+    }
+}
+
+/// [`render_with_ffmpeg`], reporting the audio stage and then each frame ffmpeg writes.
+pub fn render_with_ffmpeg_progress(
+    project: &VideoProject,
+    opts: &ExportOptions,
+    tmp_path: &Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_progress: &mut dyn FnMut(ExportProgress),
+) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    let started = std::time::Instant::now();
     let assets = prepare_export_assets(project, opts)?;
+    let total = assets.plan.total_frames();
     let source = Path::new(&project.video_path);
     let owned_mix = crate::project::owned_voiceovers(&project.audio_mix);
     let mixed_audio = if opts.preset != ExportPreset::Gif
@@ -1857,6 +1896,7 @@ pub fn render_with_ffmpeg(
             return Err("all footage is cut; nothing left to export".into());
         }
         let mix = assets.dir.join("studio-audio.opus");
+        on_progress(fallback_progress("audio", 0, total, started));
         reaper_audio::render_studio_mix_cancellable(
             source,
             &edl,
@@ -1909,10 +1949,20 @@ pub fn render_with_ffmpeg(
     }
     let cursor = |out: &mut dyn std::io::Write| feed_cursor_layer(&assets, out);
     let feed: Option<Feed<'_>> = assets.plan.draws_cursor().then_some(&cursor);
+    let stage = if opts.preset == ExportPreset::Gif {
+        "gif"
+    } else {
+        "video"
+    };
+    on_progress(fallback_progress(stage, 0, total, started));
+    let mut frames = |frame: u64| on_progress(fallback_progress(stage, frame, total, started));
     let mut out = run_cancellable(
-        crate::capture::pdeathsig_command("ffmpeg").args(&args),
+        crate::capture::pdeathsig_command("ffmpeg")
+            .args(["-progress", "pipe:1", "-nostats"])
+            .args(&args),
         cancel,
         feed,
+        Some(&mut frames),
     )
     .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg failed"))?;
 
@@ -1928,9 +1978,12 @@ pub fn render_with_ffmpeg(
             true,
         )?;
         out = run_cancellable(
-            crate::capture::pdeathsig_command("ffmpeg").args(&sw_args),
+            crate::capture::pdeathsig_command("ffmpeg")
+                .args(["-progress", "pipe:1", "-nostats"])
+                .args(&sw_args),
             cancel,
             feed,
+            Some(&mut frames),
         )
         .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg fallback failed"))?;
     }
@@ -1945,6 +1998,10 @@ pub fn render_with_ffmpeg(
             .unwrap_or("ffmpeg export failed");
         return Err(tail.to_string());
     }
+    on_progress(ExportProgress {
+        stage: "finalizing".into(),
+        ..fallback_progress(stage, total, total, started)
+    });
 
     Ok(())
 }
@@ -1963,27 +2020,53 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Streams one frame-sized layer per output frame into a child's stdin.
 type Feed<'a> = &'a (dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Sync);
 
+/// The last `frame=` an ffmpeg `-progress` stream reported, or none yet.
+fn read_progress_frames(pipe: impl std::io::Read, latest: &std::sync::atomic::AtomicU64) {
+    use std::io::BufRead;
+    use std::sync::atomic::Ordering;
+    for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+        if let Some(n) = line
+            .strip_prefix("frame=")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            latest.store(n.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+}
+
 fn run_cancellable(
     cmd: &mut Command,
     cancel: &std::sync::atomic::AtomicBool,
     feed: Option<Feed<'_>>,
+    mut on_frames: Option<&mut dyn FnMut(u64)>,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     use std::process::Stdio;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     let mut child = cmd
         .stdin(if feed.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::null())
+        .stdout(if on_frames.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
     let stderr = child.stderr.take();
     let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let latest = AtomicU64::new(0);
+    let mut reported = 0u64;
     std::thread::scope(|scope| {
+        if let Some(pipe) = stdout {
+            let latest = &latest;
+            scope.spawn(move || read_progress_frames(pipe, latest));
+        }
         let reader = scope.spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut pipe) = stderr {
@@ -2011,7 +2094,16 @@ fn run_cancellable(
                     let _ = child.wait();
                     return Err(EXPORT_CANCELLED.into());
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Ok(None) => {
+                    let seen = latest.load(Ordering::Relaxed);
+                    if seen > reported {
+                        reported = seen;
+                        if let Some(report) = on_frames.as_mut() {
+                            report(seen.saturating_sub(1));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -2099,6 +2191,27 @@ mod tests {
     use super::*;
     use crate::project::{BackdropConfig, FrameStyle, SpeedRamp, VideoTrimRange, WebcamConfig};
     use crate::telemetry::{EasingStyle, ZoomKeyframe};
+
+    #[test]
+    fn the_fallback_reports_ffmpeg_frames_and_never_claims_done_early() {
+        let latest = std::sync::atomic::AtomicU64::new(0);
+        read_progress_frames(
+            "frame=0\nfps=0.0\nprogress=continue\nframe=119\nout_time_us=1983333\nprogress=continue\n"
+                .as_bytes(),
+            &latest,
+        );
+        assert_eq!(latest.load(std::sync::atomic::Ordering::Relaxed), 120);
+        let started = std::time::Instant::now();
+        let half = fallback_progress("video", 120, 240, started);
+        assert!((half.percent - 50.0).abs() < 1e-9);
+        assert_eq!(half.stage, "video");
+        let over = fallback_progress("video", 300, 240, started);
+        assert!(
+            over.percent <= 99.0,
+            "100 % waits for the file to be published"
+        );
+        assert_eq!(fallback_progress("audio", 0, 0, started).percent, 0.0);
+    }
 
     #[test]
     fn export_options_default_to_no_size_limit() -> serde_json::Result<()> {

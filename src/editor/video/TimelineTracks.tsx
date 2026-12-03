@@ -1,4 +1,4 @@
-import { Captions, Mic, Music, RotateCcw, Scissors, Sparkles, Video, ZoomIn } from "lucide-react";
+import { Captions, Focus, Mic, Music, RotateCcw, Scissors, Video, ZoomIn } from "lucide-react";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -6,6 +6,7 @@ import {
   memo,
   type PointerEvent,
   type ReactNode,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -21,6 +22,7 @@ import type {
   VideoTrimRange,
   VoiceOverClip,
   WebcamKeyframe,
+  WebcamLayoutMode,
   ZoomKeyframe,
 } from "../../lib/types";
 import { LiveWaveform } from "@/components/ui/live-waveform";
@@ -35,13 +37,15 @@ import {
   takesInGroup,
   trimTakeEdge,
 } from "./voiceover";
-import { WAVE_H } from "./constants";
+import { TL_ZOOM_MAX, VIDEO_TRACK_H, WAVE_H } from "./constants";
+import { type FilmSprite, spriteTileAt, spriteTileStyle } from "./media";
 import {
   type BlockDragMode,
   buildRuler,
   clampRangeDrag,
   filmTiles,
   filmTileWidth,
+  groupDenseRanges,
   MIN_ZOOM_MS,
   nudgeRange,
   pctOf,
@@ -304,12 +308,14 @@ export const TimelineRuler = memo(function TimelineRuler({
 
 function FilmStrip({
   tiles,
+  sprite,
   tileW,
   prefix,
   className,
   style,
 }: {
-  tiles: (string | null)[];
+  tiles: (number | null)[];
+  sprite: FilmSprite | null;
   tileW: number;
   prefix: string;
   className: string;
@@ -317,11 +323,14 @@ function FilmStrip({
 }) {
   return (
     <div className={className} style={style} aria-hidden="true">
-      {tiles.map((src, i) => (
+      {tiles.map((tile, i) => (
         <span
           key={`${prefix}-${Math.round((i / Math.max(1, tiles.length)) * 10000)}`}
           className="ve-film-tile"
-          style={{ width: tileW, backgroundImage: src ? `url(${src})` : undefined }}
+          style={{
+            width: tileW,
+            ...(sprite && tile !== null ? spriteTileStyle(sprite, tile, tileW, VIDEO_TRACK_H) : {}),
+          }}
         />
       ))}
     </div>
@@ -426,7 +435,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   height,
   trim,
   geo,
-  frames,
+  filmstrip,
   switches,
   handlers,
   dragConfig,
@@ -437,7 +446,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   height: number;
   trim: VideoTrimRange;
   geo: TrackGeometry;
-  frames: string[];
+  filmstrip: FilmSprite | null;
   switches: MonitorSwitch[];
   handlers: TrimHandlers;
   dragConfig: RangeDragConfig;
@@ -446,13 +455,29 @@ export const VideoTrackRow = memo(function VideoTrackRow({
 }) {
   const { totalDur, trackWidth, trimStartPx, trimWidthPx } = geo;
   const tileW = filmTileWidth(width, height);
-  const tiles = useMemo(() => filmTiles(trackWidth, tileW, frames), [trackWidth, tileW, frames]);
+  const tiles = useMemo(
+    () =>
+      filmTiles(
+        trackWidth,
+        tileW,
+        totalDur,
+        filmstrip ? (ms) => spriteTileAt(filmstrip, ms) : null,
+      ),
+    [trackWidth, tileW, totalDur, filmstrip],
+  );
   return (
     <div className="ve-track ve-track-video" role="group" aria-label="Video track">
-      <FilmStrip tiles={tiles} tileW={tileW} prefix="ghost" className="ve-film is-ghost" />
+      <FilmStrip
+        tiles={tiles}
+        sprite={filmstrip}
+        tileW={tileW}
+        prefix="ghost"
+        className="ve-film is-ghost"
+      />
       <div className="ve-clip" style={{ left: trimStartPx, width: trimWidthPx }}>
         <FilmStrip
           tiles={tiles}
+          sprite={filmstrip}
           tileW={tileW}
           prefix="clip"
           className="ve-film"
@@ -480,7 +505,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
             aria-label={`Restore pause ${formatTimecode(c0)} to ${formatTimecode(c1)}`}
             onClick={() => onRestoreCut(idx)}
           >
-            <RotateCcw strokeWidth={2} />
+            <RotateCcw strokeWidth={1.75} />
           </button>
         </Hint>
       ))}
@@ -536,7 +561,7 @@ export const AudioTrackRow = memo(function AudioTrackRow({
       >
         <span className="ve-pill-head">
           <span className="ve-pill-icon">
-            <Mic strokeWidth={2.25} aria-hidden="true" />
+            <Mic strokeWidth={1.75} aria-hidden="true" />
           </span>
           <span className="truncate">{label}</span>
         </span>
@@ -570,7 +595,7 @@ export const AudioTrackRow = memo(function AudioTrackRow({
                 onCutQuiet(q0, q1);
               }}
             >
-              <Scissors strokeWidth={2.25} aria-hidden="true" />
+              <Scissors strokeWidth={1.75} aria-hidden="true" />
             </button>
           </Hint>
         </span>
@@ -593,10 +618,12 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   ducked,
   selectedId,
   dragConfig,
+  tlZoom,
   onSelect,
   onClear,
   onUpdateRange,
   onAddAt,
+  onZoomToRanges,
 }: {
   zooms: ZoomKeyframe[];
   geo: TrackGeometry;
@@ -604,11 +631,44 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
   ducked: boolean;
   selectedId: string | null;
   dragConfig: RangeDragConfig;
+  tlZoom: number;
   onSelect: (z: ZoomKeyframe) => void;
   onClear: () => void;
   onUpdateRange: (id: string, startMs: number, endMs: number) => void;
   onAddAt: (ms: number) => void;
+  onZoomToRanges: (startMs: number, endMs: number, firstId: string) => void;
 }) {
+  const pxPerMs = geo.trackWidth / Math.max(1, geo.totalDur);
+  const groups = useMemo(
+    () =>
+      tlZoom < TL_ZOOM_MAX
+        ? groupDenseRanges(zooms, pxPerMs)
+        : zooms.map((z) => ({ items: [z], startMs: z.start_ms, endMs: z.end_ms })),
+    [zooms, pxPerMs, tlZoom],
+  );
+  const single = (z: ZoomKeyframe) => {
+    const Icon = z.auto ? Focus : ZoomIn;
+    return (
+      <RangeBlock
+        key={z.id}
+        data-range-id={z.id}
+        className="ve-zoom-pill"
+        startMs={z.start_ms}
+        endMs={z.end_ms}
+        minDur={MIN_ZOOM_MS}
+        totalDur={geo.totalDur}
+        trackWidth={geo.trackWidth}
+        dragConfig={dragConfig}
+        ariaPressed={z.id === selectedId}
+        ariaLabel={`${z.auto ? "Auto zoom" : "Zoom"} ${z.scale.toFixed(1)}× from ${formatTimecode(z.start_ms)} to ${formatTimecode(z.end_ms)}. Drag to move, drag an edge to resize, arrow keys nudge, Enter opens its settings.`}
+        onActivate={() => onSelect(z)}
+        onCommit={(s, e) => onUpdateRange(z.id, s, e)}
+      >
+        <Icon strokeWidth={1.75} aria-hidden="true" />
+        <span className="tnum">{z.scale.toFixed(1)}×</span>
+      </RangeBlock>
+    );
+  };
   return (
     <div
       className="ve-track ve-track-zoom"
@@ -636,35 +696,57 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
             data-ducked={ducked ? "true" : "false"}
             style={{ left: geo.trimStartPx, width: geo.trimWidthPx }}
           >
-            <Music strokeWidth={2.5} aria-hidden="true" />
+            <Music strokeWidth={1.75} aria-hidden="true" />
           </span>
         </Hint>
       )}
-      {zooms.map((z) => {
-        const Icon = z.auto ? Sparkles : ZoomIn;
-        return (
-          <RangeBlock
-            key={z.id}
-            className="ve-zoom-pill"
-            startMs={z.start_ms}
-            endMs={z.end_ms}
-            minDur={MIN_ZOOM_MS}
-            totalDur={geo.totalDur}
-            trackWidth={geo.trackWidth}
-            dragConfig={dragConfig}
-            ariaPressed={z.id === selectedId}
-            ariaLabel={`${z.auto ? "Auto zoom" : "Zoom"} ${z.scale.toFixed(1)}× from ${formatTimecode(z.start_ms)} to ${formatTimecode(z.end_ms)}. Drag to move, drag an edge to resize, arrow keys nudge, Enter opens its settings.`}
-            onActivate={() => onSelect(z)}
-            onCommit={(s, e) => onUpdateRange(z.id, s, e)}
-          >
-            <Icon strokeWidth={2.25} aria-hidden="true" />
-            <span className="tnum">{z.scale.toFixed(1)}×</span>
-          </RangeBlock>
-        );
+      {groups.flatMap((g) => {
+        const first = g.items[0];
+        if (!first) return [];
+        if (g.items.length === 1 || g.items.some((z) => z.id === selectedId)) {
+          return g.items.map(single);
+        }
+        const span = Math.max(1, g.endMs - g.startMs);
+        return [
+          <Hint key={`group-${first.id}`} label="Zoom to these ranges">
+            <button
+              type="button"
+              className="ve-zoom-group"
+              aria-label={`${g.items.length} zooms from ${formatTimecode(g.startMs)} to ${formatTimecode(g.endMs)}, too close to pick apart at this scale. Press Enter to zoom the timeline to them.`}
+              style={{
+                left: pctOf(g.startMs, geo.totalDur),
+                width: `max(22px, ${pctOf(span, geo.totalDur)})`,
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => onZoomToRanges(g.startMs, g.endMs, first.id)}
+            >
+              {g.items.map((z) => (
+                <span
+                  key={z.id}
+                  className="ve-zoom-group-mark"
+                  aria-hidden="true"
+                  style={{
+                    left: `${((z.start_ms - g.startMs) / span) * 100}%`,
+                    width: `max(1px, ${((z.end_ms - z.start_ms) / span) * 100}%)`,
+                  }}
+                />
+              ))}
+              <span className="ve-zoom-group-count tnum">{g.items.length}</span>
+            </button>
+          </Hint>,
+        ];
       })}
     </div>
   );
 });
+
+const CAM_MODES: readonly WebcamLayoutMode[] = ["bubble", "fullscreen", "split", "hidden"];
+const CAM_MODE_LABEL: Record<WebcamLayoutMode, string> = {
+  bubble: "Bubble",
+  fullscreen: "Full",
+  split: "Split",
+  hidden: "Hidden",
+};
 
 export const OverlayTrackRow = memo(function OverlayTrackRow({
   captions,
@@ -674,6 +756,7 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
   onSeek,
   onUpdateCaptionRange,
   onUpdateWebcamRange,
+  onSetWebcamMode,
 }: {
   captions: readonly CaptionCue[];
   webcamKeyframes: readonly WebcamKeyframe[];
@@ -682,8 +765,22 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
   onSeek: (ms: number) => void;
   onUpdateCaptionRange: (id: string, startMs: number, endMs: number) => void;
   onUpdateWebcamRange: (id: string, startMs: number, endMs: number) => void;
+  onSetWebcamMode: (id: string, mode: WebcamLayoutMode) => void;
 }) {
+  const [selectedCam, setSelectedCam] = useState<string | null>(null);
+  const [layoutFor, setLayoutFor] = useState<string | null>(null);
+  const pillRefs = useRef(new Map<string, HTMLButtonElement>());
+  const layoutsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (layoutFor) layoutsRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+  }, [layoutFor]);
   if (captions.length === 0 && webcamKeyframes.length === 0) return null;
+  const editing = webcamKeyframes.find((kf) => kf.id === layoutFor) ?? null;
+  const closeLayouts = (refocus: boolean) => {
+    const id = layoutFor;
+    setLayoutFor(null);
+    if (refocus && id) pillRefs.current.get(id)?.focus();
+  };
   return (
     <div
       className={cn(
@@ -699,6 +796,10 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
           label={`Camera ${kf.mode} (${formatTimecode(kf.start_ms)}–${formatTimecode(kf.end_ms)}) · drag to retime`}
         >
           <RangeBlock
+            ref={(el) => {
+              if (el) pillRefs.current.set(kf.id, el);
+              else pillRefs.current.delete(kf.id);
+            }}
             className="ve-cam-pill"
             startMs={kf.start_ms}
             endMs={kf.end_ms}
@@ -706,15 +807,59 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
             totalDur={geo.totalDur}
             trackWidth={geo.trackWidth}
             dragConfig={dragConfig}
-            ariaLabel={`Camera ${kf.mode} at ${formatTimecode(kf.start_ms)}`}
-            onActivate={() => onSeek(kf.start_ms)}
+            ariaPressed={kf.id === selectedCam}
+            ariaLabel={`Camera ${CAM_MODE_LABEL[kf.mode]} from ${formatTimecode(kf.start_ms)} to ${formatTimecode(kf.end_ms)}. ${kf.id === selectedCam ? "Enter changes its layout." : "Enter selects it."}`}
+            onActivate={() => {
+              if (kf.id === selectedCam) {
+                setLayoutFor(kf.id);
+                return;
+              }
+              setSelectedCam(kf.id);
+              onSeek(kf.start_ms);
+            }}
             onCommit={(s, e) => onUpdateWebcamRange(kf.id, s, e)}
           >
-            <Video strokeWidth={2} className="size-3 shrink-0" aria-hidden="true" />
-            <span className="truncate">{kf.mode}</span>
+            <Video strokeWidth={1.75} className="size-3 shrink-0" aria-hidden="true" />
+            <span className="truncate">{CAM_MODE_LABEL[kf.mode]}</span>
           </RangeBlock>
         </Hint>
       ))}
+      {editing && (
+        <div
+          ref={layoutsRef}
+          className="ve-cam-layouts"
+          role="radiogroup"
+          tabIndex={-1}
+          aria-label={`Layout from ${formatTimecode(editing.start_ms)} to ${formatTimecode(editing.end_ms)}`}
+          style={{ left: pctOf(editing.start_ms, geo.totalDur) }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeLayouts(true);
+            }
+          }}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) closeLayouts(false);
+          }}
+        >
+          {CAM_MODES.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={editing.mode === mode}
+              onClick={() => {
+                if (mode !== editing.mode) onSetWebcamMode(editing.id, mode);
+                closeLayouts(true);
+              }}
+            >
+              {CAM_MODE_LABEL[mode]}
+            </button>
+          ))}
+        </div>
+      )}
       {captions.map((c) => (
         <Hint
           key={c.id}
@@ -732,7 +877,7 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
             onActivate={() => onSeek(c.start_ms)}
             onCommit={(s, e) => onUpdateCaptionRange(c.id, s, e)}
           >
-            <Captions strokeWidth={2} className="size-3 shrink-0" aria-hidden="true" />
+            <Captions strokeWidth={1.75} className="size-3 shrink-0" aria-hidden="true" />
             <span className="truncate">{c.text || "Caption"}</span>
           </RangeBlock>
         </Hint>
@@ -868,7 +1013,7 @@ function TakePill({
           onTrim={onTrim}
         />
       )}
-      <Mic strokeWidth={2.25} aria-hidden="true" />
+      <Mic strokeWidth={1.75} aria-hidden="true" />
       <span className="truncate">
         {name} · {takeLabel(takeLength(draft ?? clip))}
       </span>
@@ -942,7 +1087,7 @@ export function VoiceOverTrackRow({
             width: pctOf(Math.max(1, liveSpan.srcEnd - liveSpan.srcStart), geo.totalDur),
           }}
         >
-          <Mic strokeWidth={2.25} />
+          <Mic strokeWidth={1.75} />
           <LiveWaveform
             active
             analyser={analyser}

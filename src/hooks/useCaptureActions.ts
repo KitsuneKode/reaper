@@ -16,6 +16,8 @@ import type { CaptureSettings } from "./useCaptureSettings";
 import type { RecordingState } from "./useRecordingStatus";
 import type { ShowToast } from "./useToast";
 
+export type StopState = "idle" | "saving" | "failed";
+
 interface CaptureDeps {
   settings: CaptureSettings;
   recording: RecordingState;
@@ -26,6 +28,8 @@ interface CaptureDeps {
 export function useCaptureActions({ settings, recording, onCaptured, showToast }: CaptureDeps) {
   const { status, setStatus } = recording;
   const [busy, setBusy] = useState(false);
+  /** Where a stop stands: saving the take, or failed and waiting for Retry stop. */
+  const [stopState, setStopState] = useState<StopState>("idle");
   const busyRef = useRef(false);
   const audio = settings.micEnabled ? "both" : "system";
 
@@ -47,7 +51,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
         const shot = await takeScreenshot(settings.source, undefined, settings.selectedWindow);
         onCaptured(normalizeProject<ReaperProject>({ ...shot, kind: "screenshot" }));
       } catch (err) {
-        showToast(errorText(err, "Screenshot failed"), { error: true });
+        showToast(errorText(err, "Couldn’t take the screenshot. Try again."), { error: true });
       }
     });
 
@@ -55,13 +59,16 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
     setStatus((s) => ({ ...s, recording: false, paused: false, elapsed_ms: 0 }));
 
   const finishRecording = async () => {
+    setStopState("saving");
     try {
       const vid = await stopRecording();
+      setStopState("idle");
       resetStatus();
       onCaptured(normalizeProject<ReaperProject>({ ...vid, kind: "video" }));
     } catch (err) {
+      setStopState("failed");
       recording.refresh();
-      showToast(errorText(err, "Couldn’t stop the recording"), { error: true });
+      showToast(errorText(err, "Couldn’t stop the recording. Press Retry stop."), { error: true });
     }
   };
 
@@ -78,8 +85,9 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
         webcam_enabled: settings.webcamEnabled,
       });
       setStatus(st);
+      setStopState("idle");
     } catch (err) {
-      showToast(errorText(err, "Couldn’t start recording"), { error: true });
+      showToast(errorText(err, "Couldn’t start the recording. Try again."), { error: true });
     }
   };
 
@@ -89,7 +97,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
     try {
       setStatus(await togglePauseRecording());
     } catch (err) {
-      showToast(errorText(err, "Couldn’t pause"), { error: true });
+      showToast(errorText(err, "Couldn’t pause the recording. Try again."), { error: true });
     }
   };
 
@@ -99,7 +107,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
         setStatus(await startReplayBuffer({ seconds, fps: 60, audio, preset: "sharp" }));
         showToast(`Buffering the last ${replayLabel(seconds)}`);
       } catch (err) {
-        showToast(errorText(err, "Couldn’t start the replay buffer"), { error: true });
+        showToast(errorText(err, "Couldn’t start the replay buffer. Try again."), { error: true });
       }
     });
 
@@ -108,7 +116,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
       const res = await saveReplayBuffer();
       showToast(`Clip saved to ${res.dir}`);
     } catch (err) {
-      showToast(errorText(err, "Couldn’t save the clip"), { error: true });
+      showToast(errorText(err, "Couldn’t save the clip. Try again."), { error: true });
     }
   };
 
@@ -117,7 +125,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
       setStatus(await stopReplayBuffer());
       showToast("Replay buffer stopped");
     } catch (err) {
-      showToast(errorText(err, "Couldn’t stop the replay buffer"), { error: true });
+      showToast(errorText(err, "Couldn’t stop the replay buffer. Try again."), { error: true });
     }
   };
 
@@ -138,6 +146,7 @@ export function useCaptureActions({ settings, recording, onCaptured, showToast }
 
   return {
     busy,
+    stopState,
     primaryAction,
     quickScreenshot,
     quickRecord,

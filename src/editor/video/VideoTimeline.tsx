@@ -1,4 +1,4 @@
-import { memo, type RefObject, useEffect, useMemo, useState } from "react";
+import { memo, type RefObject, useCallback, useEffect, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
 import type { FlushSave } from "../../lib/saveQueue";
 import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
@@ -25,6 +25,17 @@ import { useVoiceOver, useVoiceOverPlayback } from "./useVoiceOver";
 import { migrateTakes } from "./voiceover";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
+import type { FilmSprite } from "./media";
+
+const FOCUS_TRIES = 8;
+
+function focusWhenShown(root: RefObject<HTMLElement | null>, rangeId: string, tries = FOCUS_TRIES) {
+  requestAnimationFrame(() => {
+    const el = root.current?.querySelector<HTMLElement>(`[data-range-id="${CSS.escape(rangeId)}"]`);
+    if (el) el.focus({ preventScroll: true });
+    else if (tries > 1) focusWhenShown(root, rangeId, tries - 1);
+  });
+}
 
 interface VideoTimelineProps {
   project: VideoProject;
@@ -34,14 +45,18 @@ interface VideoTimelineProps {
   edits: VideoEdits;
   tasks: VideoTasks;
   peaks: number[] | null;
-  frames: string[];
-  videoSrc: string | null;
+  filmstrip: FilmSprite | null;
   onFlushSave?: FlushSave;
   /** Set to the voice-over's start/stop, for the V key. */
   voiceToggle?: RefObject<(() => void) | null>;
+  onUndo: () => void;
 }
 
 const NO_CHAPTERS: ChapterMarker[] = [];
+
+function formatSeconds(ms: number): string {
+  return `${(ms / 1000).toFixed(ms % 100 === 0 ? 1 : 2)} s`;
+}
 
 function audioLabelOf(project: VideoProject): string {
   return project.audio_tracks?.length ? project.audio_tracks.join(" + ") : "Voice · System audio";
@@ -55,10 +70,10 @@ export const VideoTimeline = memo(function VideoTimeline({
   edits,
   tasks,
   peaks,
-  frames,
-  videoSrc,
+  filmstrip,
   onFlushSave,
   voiceToggle,
+  onUndo,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
   const mics = useMicDevices();
@@ -104,7 +119,15 @@ export const VideoTimeline = memo(function VideoTimeline({
     [voice.choose, voice.setGain, voice.remove, voice.trimTake],
   );
   const showVoiceTrack = takes.length > 0 || voice.phase.kind !== "idle";
-  const hover = useTimelineHover(player, layout.msAtClientX);
+  const { fitTimelineTo, tracksRef } = layout;
+  const zoomToRanges = useCallback(
+    (startMs: number, endMs: number, firstId: string) => {
+      fitTimelineTo(startMs, endMs);
+      focusWhenShown(tracksRef, firstId);
+    },
+    [fitTimelineTo, tracksRef],
+  );
+  const hover = useTimelineHover(player, layout.msAtClientX, filmstrip);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
   const [dragTrim, setDragTrim] = useState<VideoTrimRange | null>(null);
   const [snapMs, setSnapMs] = useState<number | null>(null);
@@ -171,19 +194,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   );
 
   return (
-    <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline">
-      {videoSrc && (
-        <video
-          ref={hover.videoRef}
-          src={videoSrc}
-          crossOrigin="anonymous"
-          className="hidden"
-          muted
-          playsInline
-          preload="auto"
-          onSeeked={hover.onVideoSeeked}
-        />
-      )}
+    <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline" data-space-plays>
       <div ref={hover.cardRef} className="tl-hover" style={{ width: HOVER_W }} aria-hidden="true">
         <canvas ref={hover.canvasRef} />
         <div className="tl-hover-meta">
@@ -217,6 +228,19 @@ export const VideoTimeline = memo(function VideoTimeline({
             onPointerCancel={scrub.onPointerUp}
             onPointerLeave={hover.hide}
           >
+            {edits.lastCut?.trim === project.trim && (
+              <div
+                className="ve-cut-notice"
+                role="status"
+                style={{ left: pctOf(edits.lastCut.atMs, totalDur) }}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <span className="tnum">Removed {formatSeconds(edits.lastCut.removedMs)}</span>
+                <button type="button" onClick={onUndo}>
+                  Undo
+                </button>
+              </div>
+            )}
             <TimelineRuler
               totalDur={totalDur}
               trackWidth={trackWidth}
@@ -229,7 +253,7 @@ export const VideoTimeline = memo(function VideoTimeline({
               height={project.height}
               trim={trim}
               geo={geo}
-              frames={frames}
+              filmstrip={filmstrip}
               switches={view.monitorSwitches}
               handlers={trimHandlers}
               dragConfig={dragConfig}
@@ -264,10 +288,12 @@ export const VideoTimeline = memo(function VideoTimeline({
               ducked={view.audioMix.auto_duck_music}
               selectedId={selection.selectedId}
               dragConfig={dragConfig}
+              tlZoom={layout.tlZoom}
               onSelect={edits.selectZoom}
               onClear={selection.clearSelection}
               onUpdateRange={edits.updateZoomRange}
               onAddAt={edits.addZoomAt}
+              onZoomToRanges={zoomToRanges}
             />
             <OverlayTrackRow
               captions={project.captions ?? []}
@@ -277,6 +303,7 @@ export const VideoTimeline = memo(function VideoTimeline({
               onSeek={player.seekTo}
               onUpdateCaptionRange={edits.updateCaptionRange}
               onUpdateWebcamRange={edits.updateWebcamKeyframeRange}
+              onSetWebcamMode={edits.setWebcamKeyframeMode}
             />
             {snapMs !== null && (
               <div

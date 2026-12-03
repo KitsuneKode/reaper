@@ -15,17 +15,19 @@ export function Zoom() {
           the keys you press. Every zoom is a pill on the timeline you can drag, stretch or delete.
         </Lede>
       </div>
-      <div className="mt-12 grid items-start gap-4 lg:grid-cols-12">
+      <div className="mt-12 grid gap-4 lg:grid-cols-12">
         <div className="lg:col-span-8">
           <ZoomDemo />
         </div>
-        <div className="hidden overflow-hidden rounded-xl shadow-raised lg:col-span-4 lg:block">
+        <div className="mx-auto w-full max-w-xl overflow-hidden rounded-xl shadow-raised lg:col-span-4 lg:mx-0 lg:max-w-none">
           <Shot
             name="motion"
             widths={[592]}
             width={592}
             height={656}
-            sizes="22rem"
+            sizes="(min-width: 64rem) 22rem, (min-width: 36rem) 36rem, calc(100vw - 2rem)"
+            className="lg:h-full"
+            imgClassName="lg:h-full lg:object-cover lg:object-top"
             alt="The Motion tab: two auto zooms at 1.6× and 1.8×, with cursor smoothing, click highlights and keystrokes switched on"
           />
         </div>

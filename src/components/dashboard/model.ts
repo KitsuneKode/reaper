@@ -29,7 +29,7 @@ export function fileUrlFor(path: string): string {
 
 export function capabilityRows(c: CaptureCapabilities): [string, boolean][] {
   return [
-    ["Screen capture", c.has_grim && c.has_slurp],
+    ["Screenshots", c.has_grim && c.has_slurp],
     ["Recorder", c.has_gsr],
     ["Encoder", c.has_ffmpeg],
     ["Hardware encode (NVENC)", c.has_nvenc],
@@ -46,7 +46,7 @@ export function engineSummary(c: CaptureCapabilities): string {
 
 export function pillPrimaryLabel(status: RecordingStatus, mode: CaptureMode): string {
   if (status.recording) return formatPillTimer(status.elapsed_ms);
-  return mode === "video" ? "Record" : "Capture";
+  return mode === "video" ? "Record" : "Screenshot";
 }
 
 export function replayLabel(seconds: number): string {

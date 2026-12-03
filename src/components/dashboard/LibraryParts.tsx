@@ -59,12 +59,15 @@ export function LibraryEmpty({
   title,
   body,
   actions,
+  plate = false,
 }: {
   title: string;
   body: string;
   actions: ReactNode;
+  /** The brand plate behind it, for the empty library (not for a search with no matches). */
+  plate?: boolean;
 }) {
-  return (
+  const empty = (
     <Empty className="min-h-96">
       <EmptyHeader>
         <EmptyMedia>
@@ -76,6 +79,7 @@ export function LibraryEmpty({
       <EmptyContent className="flex-row justify-center">{actions}</EmptyContent>
     </Empty>
   );
+  return plate ? <div className="plate rounded-(--r-card)">{empty}</div> : empty;
 }
 
 export function EngineOfflineCard({
@@ -88,15 +92,14 @@ export function EngineOfflineCard({
   return (
     <Alert role="status" className="mb-5">
       <PlugZap strokeWidth={1.75} />
-      <AlertTitle>Reaper’s engine isn’t running yet</AlertTitle>
+      <AlertTitle>{checking ? "Checking connection…" : "Engine offline"}</AlertTitle>
       <AlertDescription>
-        Recording, exporting and your saved captures come back as soon as it starts. The samples
-        still work in the meantime.
+        Recording and export need the Reaper engine. You can edit a sample now.
       </AlertDescription>
       <AlertAction>
         <Button variant="secondary" size="sm" disabled={checking} onClick={onRetry}>
           {checking && <Spinner data-icon="inline-start" />}
-          {checking ? "Checking" : "Try again"}
+          {checking ? "Checking…" : "Check again"}
         </Button>
       </AlertAction>
     </Alert>

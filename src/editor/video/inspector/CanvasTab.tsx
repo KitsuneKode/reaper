@@ -20,22 +20,26 @@ import {
   SPEEDS,
 } from "../constants";
 import { exportSizeLabel, followCrops, REFRAME_OPTIONS } from "../formatInfo";
+import { spriteTileStyle } from "../media";
 import { resetTrim } from "../projectEdits";
 import { isTrimDirty, rulerLabel, silenceSummary } from "../timeline";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
-function ClipGroup({ project, frames }: InspectorContext) {
+const CLIP_THUMB_W = 76;
+const CLIP_THUMB_H = (CLIP_THUMB_W * 9) / 16;
+
+function ClipGroup({ project, filmstrip }: InspectorContext) {
   const clipName = project.demo_mode ? "Sample take" : fileName(project.video_path) || "Recording";
-  const thumb = frames[Math.floor(frames.length / 3)] ?? frames[0];
+  const thumb = filmstrip
+    ? spriteTileStyle(filmstrip, Math.floor(filmstrip.count / 3), CLIP_THUMB_W, CLIP_THUMB_H)
+    : undefined;
   return (
     <InspectorGroup
       title="Clip"
       aside={<InspNum>{formatDuration(outputDurationMs(project.trim))} out</InspNum>}
     >
       <div className="insp-clip">
-        <span className="insp-clip-thumb">
-          {thumb && <img src={thumb} alt="" draggable={false} />}
-        </span>
+        <span className="insp-clip-thumb" style={thumb} />
         <span className="min-w-0">
           <Hint label={clipName}>
             <span className="block truncate text-xs ink-1">{clipName}</span>
@@ -119,7 +123,9 @@ function BackdropGroup({ project, edits, tasks }: InspectorContext) {
           max={1}
           step={0.02}
           value={backdrop.image_blur ?? 0}
-          onChange={(v) => edits.updateProject({ backdrop: { ...backdrop, image_blur: v } })}
+          onChange={(v) =>
+            edits.updateProject({ backdrop: { ...backdrop, image_blur: v } }, "backdrop:image_blur")
+          }
           format={(v) => `${Math.round(v * 100)}%`}
         />
       )}
@@ -342,11 +348,11 @@ function TrimGroup({ project, edits, tasks, player }: InspectorContext) {
       />
       <div className="flex gap-1.5">
         <Button variant="secondary" size="sm" className="flex-1" onClick={() => addRamp(2)}>
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           2× span
         </Button>
         <Button variant="secondary" size="sm" className="flex-1" onClick={() => addRamp(4)}>
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           4× span
         </Button>
       </div>
@@ -457,7 +463,7 @@ function DisplaysGroup({ view, edits }: InspectorContext) {
         max={800}
         step={20}
         value={view.monitorTransitionMs}
-        onChange={(v) => edits.updateProject({ monitor_transition_ms: v })}
+        onChange={(v) => edits.updateProject({ monitor_transition_ms: v }, "monitor_transition_ms")}
         format={(v) => (v === 0 ? "Cut" : `${v} ms`)}
       />
     </InspectorGroup>

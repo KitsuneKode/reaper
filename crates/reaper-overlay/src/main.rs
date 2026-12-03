@@ -11,6 +11,8 @@ mod provenance;
 mod quick_annotate;
 mod sfx;
 mod toast;
+#[allow(dead_code)] // The generator emits the full shared palette for native painting.
+mod tokens_gen;
 
 use bridge_client::{
     runtime_dir, BridgeAudioInventory, BridgeCameraInventory, BridgeClient, BridgeStatus,
@@ -55,7 +57,7 @@ const OVERLAY_CSS: &str = concat!(
 );
 const DEFAULT_BOTTOM: i32 = 18;
 const TRAY_GAP: i32 = 10;
-const SLIDE_MS: f64 = 170.0;
+const SLIDE_MS: f64 = tokens_gen::DUR_BASE_MS as f64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum PillSource {
     Region,
@@ -4801,7 +4803,7 @@ mod proof {
     const DIV: f64 = 13.0;
     const RED: Rgba = Rgba::rgb8(0xff, 0x3b, 0x30, 1.0);
     const WHITE: Rgba = Rgba::new(1.0, 1.0, 1.0, 1.0);
-    const COPY_BLUE: Rgba = Rgba::rgb8(0x00, 0x7a, 0xff, 1.0);
+    const COPY_ACCENT: Rgba = glass::DARK_ACCENT;
 
     /// A font family and whether it is set heavy (CSS 600 and up).
     #[derive(Clone, Copy)]
@@ -4844,8 +4846,8 @@ mod proof {
                 muted: ink(0.44),
                 disabled: ink(0.48),
                 faint: ink(0.30),
-                on: Rgba::rgb8(0x00, 0x7a, 0xff, 1.0),
-                accent: Rgba::rgb8(0x00, 0x7a, 0xff, 1.0),
+                on: theme.accent(),
+                accent: theme.accent(),
                 grip: ink(0.42),
                 divider: Rgba::rgb8(128, 134, 144, 0.35),
                 text: Rgba::rgb8(5, 5, 5, 1.0),
@@ -4865,8 +4867,8 @@ mod proof {
                 muted: white(0.48),
                 disabled: white(0.48),
                 faint: white(0.32),
-                on: Rgba::rgb8(0x40, 0x9c, 0xff, 1.0),
-                accent: Rgba::rgb8(0x0a, 0x84, 0xff, 1.0),
+                on: GlassTheme::Dark.accent_hover(),
+                accent: theme.accent(),
                 grip: white(0.46),
                 divider: Rgba::rgb8(160, 166, 176, 0.35),
                 text: white(0.96),
@@ -5567,7 +5569,7 @@ mod proof {
             (right, mid),
             (Icon::Copy, "Copy"),
             (13.0, 16.0),
-            (COPY_BLUE, WHITE, 0.30),
+            (COPY_ACCENT, WHITE, 0.30),
         )?;
         right -= 4.0 + icon_chip_width("Save", (12.0, 14.0))?;
         let save_lip = if theme == GlassTheme::Light {

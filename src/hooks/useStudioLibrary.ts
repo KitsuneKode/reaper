@@ -109,7 +109,10 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
           );
         },
         onError: (_id, err) => {
-          showToast(errorText(err, "Couldn’t autosave your changes"), { error: true });
+          showToast(
+            errorText(err, "Couldn’t autosave your changes. Check that the engine is running."),
+            { error: true },
+          );
         },
       }),
     [showToast],
@@ -144,7 +147,10 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
       onError: (err) => {
         if (syncFailing) return;
         syncFailing = true;
-        showToast(errorText(err, "Couldn’t refresh your library"), { error: true });
+        showToast(
+          errorText(err, "Couldn’t refresh your library. Check that the engine is running."),
+          { error: true },
+        );
       },
       onRecovered: () => {
         syncFailing = false;

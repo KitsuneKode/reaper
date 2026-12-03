@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { defaultFilter } from "cmdk";
 import {
   Camera,
   Circle,
@@ -27,8 +28,9 @@ import {
 import { isSampleProject } from "@/lib/presets";
 import type { ExportPreset, ReaperProject, ThemeMode } from "@/lib/types";
 import type { LibrarySpace } from "@/lib/files";
+import { PROJECT_RESULT_LIMIT, rankProjects } from "@/lib/projectSearch";
 
-const PROJECT_LIMIT = 40;
+const PROJECT_PREFIX = "project:";
 
 const EXPORTS: { preset: ExportPreset; label: string }[] = [
   { preset: "share", label: "Export Share (H.264)" },
@@ -69,7 +71,15 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
   };
   const exportable =
     activeProject?.kind === "video" && !isSampleProject(activeProject) ? activeProject : null;
-  const visibleProjects = query.trim() ? props.projects : props.projects.slice(0, PROJECT_LIMIT);
+  const typed = query.trim();
+  const visibleProjects = typed
+    ? rankProjects(props.projects, typed)
+    : props.projects.slice(0, PROJECT_RESULT_LIMIT);
+  const scores = new Map(visibleProjects.map((p, i) => [`${PROJECT_PREFIX}${p.id}`, 1 - i / 1000]));
+  const filter = (value: string, search: string, keywords?: string[]) =>
+    value.startsWith(PROJECT_PREFIX)
+      ? (scores.get(value) ?? 0)
+      : defaultFilter(value, search, keywords);
   const dark = theme === "dark";
 
   return (
@@ -80,10 +90,10 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
         setOpen(next);
       }}
       className="max-w-lg"
-      title="Command palette"
+      title="Command menu"
       description="Record, open a project, export, or change the appearance"
     >
-      <Command>
+      <Command filter={filter}>
         <CommandInput
           value={query}
           onValueChange={setQuery}
@@ -91,7 +101,7 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
         />
         <CommandList>
           <CommandEmpty>Nothing matches that.</CommandEmpty>
-          <CommandGroup heading="Capture">
+          <CommandGroup heading="Record and screenshot">
             <CommandItem disabled={props.busy} onSelect={run(props.onRecord)}>
               {props.recording ? <Square /> : <Circle />}
               {props.recording ? "Stop recording" : "Record"}
@@ -122,7 +132,8 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
               {visibleProjects.map((p) => (
                 <CommandItem
                   key={p.id}
-                  value={`${p.title || "Untitled"} ${p.id}`}
+                  value={`${PROJECT_PREFIX}${p.id}`}
+                  keywords={[p.title || "Untitled"]}
                   onSelect={run(() => props.onOpenProject(p.id))}
                 >
                   {p.kind === "video" ? <Film /> : <ImageIcon />}

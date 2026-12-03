@@ -27,7 +27,7 @@ step "Oxc lint (oxlint)"
 bunx oxlint --deny-warnings src tests
 
 if [ -f "$ROOT/scripts/token-ratchet.ts" ]; then
-  step "Design token & CSS literal ratchet"
+  step "Design tokens: every generated output fresh, CSS literal ratchet"
   bun run tokens:check
 fi
 

@@ -7,6 +7,10 @@ const PAD = 6;
 const GAP = 12;
 const CARD_W = 300;
 
+/** A sheet, dialog or the command menu: any of these opening ends the tour. */
+const MODAL =
+  '[data-slot="dialog-content"], [data-slot="sheet-content"], [data-slot="alert-dialog-content"]';
+
 const focusOnMount = (el: HTMLButtonElement | null) => el?.focus({ preventScroll: true });
 
 function findTarget(step: TourStep): HTMLElement | null {
@@ -46,6 +50,10 @@ function place(target: HTMLElement | null, cardH: number): Placement {
   return { spot, card: { left, top } };
 }
 
+/**
+ * A short walkthrough of `name`, seen once it shows. Opening a sheet or dialog ends it
+ * (the app ends it when the screen changes), and the command menu replays it.
+ */
 export function Tour({ name, onClose }: { name: TourName; onClose: () => void }) {
   const [steps] = useState(() => visibleSteps(name));
   const [index, setIndex] = useState(0);
@@ -80,6 +88,20 @@ export function Tour({ name, onClose }: { name: TourName; onClose: () => void })
   }, [step]);
 
   useEffect(() => {
+    markSeen(name);
+  }, [name]);
+
+  useEffect(() => {
+    const check = () => {
+      if (document.querySelector(MODAL)) finish();
+    };
+    check();
+    const watch = new MutationObserver(check);
+    watch.observe(document.body, { childList: true, subtree: true });
+    return () => watch.disconnect();
+  }, [finish]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -102,7 +124,7 @@ export function Tour({ name, onClose }: { name: TourName; onClose: () => void })
   if (!step) return null;
   const last = index === steps.length - 1;
   return (
-    <div className="tour" role="presentation">
+    <div className="tour" role="presentation" data-key-owner>
       {layout?.spot ? (
         <div
           className="tour-spot"

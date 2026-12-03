@@ -9,7 +9,7 @@ import {
   detectQuietSpans,
   filmTiles,
   filmTileWidth,
-  filmTimes,
+  groupDenseRanges,
   isTrimDirty,
   nextSpeed,
   pctOf,
@@ -18,6 +18,7 @@ import {
   silenceSummary,
   snapTargetsOf,
   tickStep,
+  zoomToFit,
   timelineZoomLabel,
   trimmedDurationMs,
 } from "../src/editor/video/timeline";
@@ -74,22 +75,16 @@ describe("waveform and filmstrip", () => {
     expect(w?.d.startsWith("M0.6")).toBe(true);
   });
 
-  test("film tiles cover the track and tolerate missing frames", () => {
-    expect(filmTiles(500, 100, [])).toEqual([null, null, null, null, null]);
-    const tiles = filmTiles(300, 100, ["a", "b", "c"]);
-    expect(tiles).toEqual(["a", "b", "c"]);
-    expect(filmTiles(0, 0, ["a"]).length).toBe(1);
+  test("film tiles cover the track, each showing the frame at its centre", () => {
+    expect(filmTiles(500, 100, 10_000, null)).toEqual([null, null, null, null, null]);
+    expect(filmTiles(300, 100, 3000, (ms) => ms)).toEqual([500, 1500, 2500]);
+    expect(filmTiles(0, 0, 1000, () => 0).length).toBe(1);
   });
 
   test("tile width clamps extreme aspect ratios", () => {
     expect(filmTileWidth(1920, 1080)).toBe(Math.round(52 * (1920 / 1080)));
     expect(filmTileWidth(10, 10_000)).toBe(24);
     expect(filmTileWidth(100_000, 10)).toBe(208);
-  });
-
-  test("film times are centred in equal slices", () => {
-    expect(filmTimes(1000, 4)).toEqual([125, 375, 625, 875]);
-    expect(filmTimes(0, 2)).toEqual([0.25, 0.75]);
   });
 });
 
@@ -226,5 +221,45 @@ describe("quiet spans and range drags", () => {
     expect(targets).toContain(1_234);
     for (const z of p.zooms) expect(targets).toContain(z.end_ms);
     expect(targets).toEqual(targets.toSorted((a, b) => a - b));
+  });
+});
+
+const range = (start_ms: number, end_ms: number) => ({ start_ms, end_ms });
+
+describe("dense zoom ranges", () => {
+  test("ranges whose centres sit closer than 12 px share one target and keep their times", () => {
+    const ranges = [
+      range(0, 2_000),
+      range(500, 2_500),
+      range(1_000, 3_000),
+      range(200_000, 202_000),
+    ];
+    const groups = groupDenseRanges(ranges, 1280 / 7_200_000);
+    expect(groups.map((g) => g.items.length)).toEqual([3, 1]);
+    expect(groups[0]).toMatchObject({ startMs: 0, endMs: 3_000 });
+    expect(groups[0]?.items).toEqual(ranges.slice(0, 3));
+  });
+
+  test("a long dense run splits into groups no wider than 96 px", () => {
+    const total = 7_200_000;
+    const ranges = Array.from({ length: 247 }, (_, i) =>
+      range((i * total) / 247, (i * total) / 247 + 17_000),
+    );
+    const pxPerMs = 1100 / total;
+    const groups = groupDenseRanges(ranges, pxPerMs);
+    expect(groups.length).toBeGreaterThan(8);
+    expect(groups.flatMap((g) => g.items)).toEqual(ranges);
+    for (const g of groups) expect((g.endMs - g.startMs) * pxPerMs).toBeLessThanOrEqual(96);
+  });
+
+  test("at editing scale every range is its own target again", () => {
+    const ranges = [range(0, 2_000), range(500, 2_500), range(1_000, 3_000)];
+    expect(groupDenseRanges(ranges, 1280 / 20_000).every((g) => g.items.length === 1)).toBe(true);
+  });
+
+  test("zooming to a group frames it and always moves closer", () => {
+    expect(zoomToFit(0, 3_000, 7_200_000, 1)).toBe(8);
+    expect(zoomToFit(0, 50_000, 100_000, 1)).toBe(2);
+    expect(zoomToFit(0, 90_000, 100_000, 3)).toBe(6);
   });
 });
