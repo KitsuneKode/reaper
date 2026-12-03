@@ -120,17 +120,12 @@ async function httpJson<T>(path: string, init?: RequestInit, retried = false): P
     return httpJson<T>(path, init, true);
   }
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
+    const err = (await res.json().catch(() => ({}))) as {
       error?: string;
       current_revision?: number;
       fallback_gaps?: FallbackGap[];
     };
-    throw new BridgeHttpError(
-      err.error || res.statusText,
-      res.status,
-      err.current_revision,
-      err.fallback_gaps,
-    );
+    throw new BridgeHttpError(err.error ?? "", res.status, err.current_revision, err.fallback_gaps);
   }
   return res.json() as Promise<T>;
 }

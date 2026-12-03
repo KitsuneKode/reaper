@@ -70,7 +70,7 @@ export function App() {
   const revealFolder = useCallback(
     (space: LibrarySpace) =>
       void openFolderTarget(folderRevealTarget(space, projects, lastExportPath)).catch((err) =>
-        showToast(errorText(err, "Couldn’t open the folder"), { error: true }),
+        showToast(errorText(err, "Couldn’t open the folder. Try again."), { error: true }),
       ),
     [projects, lastExportPath, showToast],
   );

@@ -6,7 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Spinner } from "@/components/ui/spinner";
 import { useExportJobs } from "../hooks/useExportJobs";
 import { copyExportedFile, revealInFiles } from "../lib/bridge";
-import { errorText } from "../lib/dom";
+import { errorText, isPlainSentence } from "../lib/dom";
 import { type ExportJob, isActive, jobProgressLabel, sortForView } from "../lib/exportJobs";
 import type { ExportPreset } from "../lib/types";
 import { EXPORT_PRESETS } from "../editor/video/constants";
@@ -25,13 +25,13 @@ function reportError(err: unknown, fallback: string) {
 }
 
 function reveal(path: string) {
-  void revealInFiles(path).catch((err) => reportError(err, "Couldn’t open the folder"));
+  void revealInFiles(path).catch((err) => reportError(err, "Couldn’t open the folder. Try again."));
 }
 
 function copyFile(path: string) {
   void copyExportedFile(path)
     .then(() => toast("Copied the video. Paste it into any app."))
-    .catch((err) => reportError(err, "Couldn’t copy the file"));
+    .catch((err) => reportError(err, "Couldn’t copy the file. Try again."));
 }
 
 function cancel(job: ExportJob) {
@@ -43,7 +43,7 @@ function cancel(job: ExportJob) {
 function retry(job: ExportJob, acceptFallbackGaps = false) {
   void exportQueue()
     .retry(job.id, acceptFallbackGaps)
-    .catch((err) => reportError(err, "Couldn’t queue the export"));
+    .catch((err) => reportError(err, "Couldn’t queue the export. Try again."));
 }
 
 function JobActions({ job }: { job: ExportJob }) {
@@ -211,7 +211,8 @@ function showJobToast(job: ExportJob, onDismiss: () => void) {
     case "failed":
       toast.error(`Couldn’t export ${what}`, {
         ...base,
-        description: job.error,
+        description:
+          job.error && isPlainSentence(job.error) ? job.error : "Press Retry to try again.",
         duration: 12000,
         action: { label: "Retry", onClick: () => retry(job) },
       });

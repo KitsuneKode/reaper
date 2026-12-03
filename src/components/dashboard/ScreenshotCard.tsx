@@ -69,7 +69,7 @@ function useShotCardActions(
       copied.show(true, 1400);
       onToast("Copied the image. Paste it anywhere.");
     } catch (err) {
-      onToast(errorText(err, "Couldn’t copy"), { error: true });
+      onToast(errorText(err, "Couldn’t copy the screenshot. Try again."), { error: true });
     } finally {
       setBusy(null);
     }
@@ -91,7 +91,7 @@ function useShotCardActions(
       if (res.text !== project.ocr_text) onUpdate({ ...project, ocr_text: res.text });
       onToast(`Copied ${res.text.length.toLocaleString()} characters of text`);
     } catch (err) {
-      onToast(errorText(err, "Text recognition failed"), { error: true });
+      onToast(errorText(err, "Couldn’t copy the text. Try again."), { error: true });
     } finally {
       setBusy(null);
     }
