@@ -770,11 +770,47 @@ fn prepare_take(clip: &VoiceOverClip) -> Result<Vec<f32>> {
     Ok(pcm)
 }
 
-/// The music track played on a loop, decoded as it is needed.
+/// The longest blend from the end of the music track into its start on every repeat
+/// (50 ms; at most a quarter of the track).
+pub(crate) const LOOP_XFADE_FRAMES: usize = 2_400;
+/// The music fades out over the last 1.5 s of the mix.
+pub(crate) const MUSIC_FADE_OUT_FRAMES: usize = 72_000;
+
+/// A sample `pos` frames into a repeat, blended at equal power with the matching sample
+/// of the track's last `xfade` frames.
+pub(crate) fn loop_seam(start: f32, tail: f32, pos: usize, xfade: usize) -> f32 {
+    let u = pos as f32 / xfade as f32;
+    let fade_in = (u * std::f32::consts::FRAC_PI_2).sin();
+    let fade_out = (u * std::f32::consts::FRAC_PI_2).cos();
+    start * fade_in + tail * fade_out
+}
+
+/// Fades `music`, which starts `first` frames into a mix of `total` frames, linearly to
+/// silence over the mix's last [`MUSIC_FADE_OUT_FRAMES`].
+pub(crate) fn music_end_fade(music: &mut [f32], first: usize, total: usize) {
+    let span = MUSIC_FADE_OUT_FRAMES.min(total).max(1) as f32;
+    let start = total.saturating_sub(MUSIC_FADE_OUT_FRAMES);
+    for (j, frame) in music.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+        let i = first + j;
+        if i < start {
+            continue;
+        }
+        let g = (total.saturating_sub(i) as f32 / span).clamp(0.0, 1.0);
+        for s in frame {
+            *s *= g;
+        }
+    }
+}
+
+/// The music track played on a loop, decoded as it is needed. Every repeat after the
+/// first starts with the track's end blended into it ([`loop_seam`]), from the last
+/// [`LOOP_XFADE_FRAMES`] frames kept from the first pass.
 pub(crate) struct MusicLoop {
     path: PathBuf,
     decoder: Option<Decoder>,
     pass_frames: usize,
+    track_frames: Option<usize>,
+    tail: Vec<f32>,
 }
 
 impl MusicLoop {
@@ -783,6 +819,8 @@ impl MusicLoop {
             path: path.to_path_buf(),
             decoder: None,
             pass_frames: 0,
+            track_frames: None,
+            tail: Vec::new(),
         }
     }
 
@@ -798,7 +836,9 @@ impl MusicLoop {
                 }
             };
             let ask = frames - got;
+            let first = out.len();
             let n = decoder.read(ask, out)?;
+            self.shape(&mut out[first..first + n * CHANNELS]);
             got += n;
             self.pass_frames += n;
             if n < ask {
@@ -806,9 +846,32 @@ impl MusicLoop {
                 if self.pass_frames == 0 {
                     bail!("the music track has no audio");
                 }
+                self.track_frames.get_or_insert(self.pass_frames);
             }
         }
         Ok(())
+    }
+
+    /// Keeps the first pass's tail, or blends it into the start of a repeat.
+    fn shape(&mut self, block: &mut [f32]) {
+        let Some(track) = self.track_frames else {
+            self.tail.extend_from_slice(block);
+            let excess = self.tail.len().saturating_sub(LOOP_XFADE_FRAMES * CHANNELS);
+            self.tail.drain(..excess);
+            return;
+        };
+        let xfade = LOOP_XFADE_FRAMES.min(track / 4);
+        let tail_frames = self.tail.len() / CHANNELS;
+        for (j, frame) in block.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+            let pos = self.pass_frames + j;
+            if pos >= xfade {
+                break;
+            }
+            let at = (tail_frames - xfade + pos) * CHANNELS;
+            for (ch, s) in frame.iter_mut().enumerate() {
+                *s = loop_seam(*s, self.tail[at + ch], pos, xfade);
+            }
+        }
     }
 }
 
