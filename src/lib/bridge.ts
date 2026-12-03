@@ -503,12 +503,14 @@ export async function pickImageFile(): Promise<PickedFile> {
   };
 }
 
+/** With `draft`, the bridge returns the captions without saving them over the current ones. */
 export async function transcribeVideoRemote(
   projectId: string,
-): Promise<{ captions: CaptionCue[]; revision?: number }> {
+  opts: { draft?: boolean } = {},
+): Promise<{ captions: CaptionCue[]; revision?: number; draft?: boolean }> {
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/transcribe`, {
     method: "POST",
-    body: "{}",
+    body: JSON.stringify({ draft: Boolean(opts.draft) }),
   });
 }
 
