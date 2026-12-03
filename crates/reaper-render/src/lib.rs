@@ -200,11 +200,22 @@ pub fn webcam_layout_at(
     height: f32,
     zoom: f32,
 ) -> WebcamLayout {
-    webcam_layout_in(config, source_t_ms, width, height, zoom, None, None, 0.0)
+    webcam_layout_in(
+        config,
+        source_t_ms,
+        width,
+        height,
+        zoom,
+        None,
+        None,
+        0.0,
+        1.0,
+    )
 }
 
 /// Where the camera sits: a bubble inside `safe` (the whole canvas when `None`), or the
 /// stacked `panel` with `panel_radius` corners, then blended toward any keyframed mode.
+/// `pixel_scale` is output pixels per preview pixel, which sizes the bubble's edge margin.
 #[allow(clippy::too_many_arguments)]
 pub fn webcam_layout_in(
     config: &WebcamConfig,
@@ -215,6 +226,7 @@ pub fn webcam_layout_in(
     safe: Option<[f32; 4]>,
     panel: Option<[f32; 4]>,
     panel_radius: f32,
+    pixel_scale: f32,
 ) -> WebcamLayout {
     let (base_rect, base_radius) = if let Some(panel) = panel {
         let radius = panel_radius.max(0.0).min(panel[2].min(panel[3]) / 2.0);
@@ -237,6 +249,7 @@ pub fn webcam_layout_in(
             },
             config,
             f64::from(shrink),
+            f64::from(pixel_scale),
         );
         let radius_frac = match config.shape.as_str() {
             "circle" => 0.5,
@@ -1085,6 +1098,7 @@ impl GpuCompositor {
                 params.safe_rect,
                 params.webcam_panel,
                 params.radius,
+                params.pixel_scale,
             );
             rect = layout.rect;
             flags = [
@@ -1103,7 +1117,7 @@ impl GpuCompositor {
                 layout.opacity,
                 cfg.bg_blur.clamp(0.0, 1.0) as f32,
                 params.dip_black.clamp(0.0, 1.0),
-                0.0,
+                params.pixel_scale.max(0.01),
             ]
         } else {
             [0.0, 0.0, params.dip_black.clamp(0.0, 1.0), 0.0]
@@ -1731,6 +1745,48 @@ mod tests {
             },
         });
         assert_eq!(comp.render_frame_rgba(&[80; 4], 1, 1, &p).unwrap(), base);
+    }
+
+    #[test]
+    fn webcam_shadow_and_rim_grow_with_the_export_scale() -> Result<()> {
+        let _guard = gpu_lock();
+        let mut comp = GpuCompositor::new(640, 360)?;
+        let src = [100, 100, 100, 255];
+        let config = WebcamConfig {
+            enabled: true,
+            border: true,
+            y: 0.3,
+            ..Default::default()
+        };
+        let mut p = plain();
+        let base = comp.render_frame_rgba(&src, 1, 1, &p)?;
+        let layout = webcam_layout_in(&config, 0.0, 640.0, 360.0, 1.0, None, None, 0.0, 1.0);
+        let [x, y, w, h] = layout.rect;
+        let cx = (x + w / 2.0) as usize;
+        let below = (y + h + 36.0) as usize;
+        let inside_rim = (y + h - 2.5) as usize;
+        let mut sample = |scale: f32| -> Result<(u8, u8)> {
+            p.pixel_scale = scale;
+            p.webcam = Some(WebcamFrame {
+                config: &config,
+                image: RgbaFrame {
+                    pixels: &[250, 8, 8, 255],
+                    width: 1,
+                    height: 1,
+                },
+            });
+            let frame = comp.render_frame_rgba(&src, 1, 1, &p)?;
+            Ok((
+                rgb(&frame, 640, cx, below)[0],
+                rgb(&frame, 640, cx, inside_rim)[1],
+            ))
+        };
+        let (shadow_1x, rim_1x) = sample(1.0)?;
+        let (shadow_2x, rim_2x) = sample(2.0)?;
+        assert_eq!(shadow_1x, rgb(&base, 640, cx, below)[0]);
+        assert!(shadow_2x < shadow_1x, "shadow {shadow_2x} vs {shadow_1x}");
+        assert!(rim_2x > rim_1x, "rim {rim_2x} vs {rim_1x}");
+        Ok(())
     }
 
     #[test]

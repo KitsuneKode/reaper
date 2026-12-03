@@ -741,8 +741,14 @@ pub fn prepare_export_assets(
     let (webcam_rect, webcam_radius, webcam_shape) = match layout.camera {
         Some(panel) => (panel, radius, "rounded"),
         None => {
-            let r =
-                format::bubble_rect(f64::from(out_w), f64::from(out_h), layout.safe, webcam, 1.0);
+            let r = format::bubble_rect(
+                f64::from(out_w),
+                f64::from(out_h),
+                layout.safe,
+                webcam,
+                1.0,
+                layout.scale,
+            );
             let w = to_even_px(r.w);
             (
                 Rect {
@@ -792,6 +798,7 @@ pub fn prepare_export_assets(
                 f64::from(out_h),
                 layout.safe,
                 &project.webcam,
+                layout.scale,
             ),
         ))
     } else {

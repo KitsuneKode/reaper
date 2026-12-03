@@ -668,6 +668,7 @@ fn render_video_gpu(
             f64::from(out_h),
             layout.safe,
             &proj.webcam,
+            layout.scale,
         );
         let image = load_watermark_rgba(mark.w as u32, mark.h as u32)?;
         comp.set_watermark(
@@ -1416,7 +1417,7 @@ mod tests {
                 .unwrap_or_default(),
         );
         let track = ReframeTrack::build(0, 2000, &[], samples.samples(), layout.view);
-        let mark = format::mark_rect(1080.0, 1920.0, layout.safe, &proj.webcam);
+        let mark = format::mark_rect(1080.0, 1920.0, layout.safe, &proj.webcam, layout.scale);
         for t in [0.0, 0.6, 1.2, 1.8] {
             let a = frame_at(&gpu, t, size)?;
             let b = frame_at(&ff, t, size)?;
@@ -1704,7 +1705,7 @@ mod tests {
         let size = (1080, 1920);
         let layout = format::base_layout(&LayoutInput::of(&proj));
         let safe = layout.safe;
-        let mark = format::mark_rect(1080.0, 1920.0, safe, &proj.webcam);
+        let mark = format::mark_rect(1080.0, 1920.0, safe, &proj.webcam, layout.scale);
         let mut tops = Vec::new();
         for (name, path) in [("GPU", &gpu), ("ffmpeg", &ff)] {
             for t in [0.5, 1.4] {
@@ -1941,6 +1942,7 @@ mod tests {
             layout.safe,
             &proj.webcam,
             1.0,
+            layout.scale,
         );
         let cell = |x: f64, y: f64| -> usize {
             let cx = ((x / f64::from(size.0)) * 64.0).clamp(0.0, 63.0) as usize;

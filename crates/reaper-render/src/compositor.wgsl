@@ -14,7 +14,7 @@ struct Uniforms {
     webcam_rect: vec4<f32>,     // x, y, w, h in output pixels
     webcam_flags: vec4<f32>,    // enabled, mirror, border, crop_zoom
     webcam_crop: vec4<f32>,     // crop_x, crop_y, shadow_strength, corner_radius_px
-    webcam_fx: vec4<f32>,       // opacity (0..1), bg_blur (0..1), dip_black (0..1), unused
+    webcam_fx: vec4<f32>,       // opacity (0..1), bg_blur (0..1), dip_black (0..1), output px per preview px
     hud_rect: vec4<f32>,
     caption_rect: vec4<f32>,
     hud_alpha: f32,
@@ -447,8 +447,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let half_size = u.webcam_rect.zw * 0.5;
         let rel = px - (u.webcam_rect.xy + half_size);
         let radius_wc = min(u.webcam_crop.w, min(half_size.x, half_size.y));
-        let shadow_dist = sd_rounded_box(rel - vec2<f32>(0.0, 8.0), half_size, radius_wc);
-        color *= 1.0 - u.scene_alpha * wc_opacity * u.webcam_crop.z * (1.0 - smoothstep(-24.0, 24.0, shadow_dist));
+        let k = max(u.webcam_fx.w, 0.01);
+        let shadow_dist = sd_rounded_box(rel - vec2<f32>(0.0, 8.0 * k), half_size, radius_wc);
+        color *= 1.0 - u.scene_alpha * wc_opacity * u.webcam_crop.z * (1.0 - smoothstep(-24.0 * k, 24.0 * k, shadow_dist));
         let dist = sd_rounded_box(rel, half_size, radius_wc);
         let coverage = clamp(0.5 - dist, 0.0, 1.0);
         if (coverage > 0.0) {
@@ -486,7 +487,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let face_alpha = coverage * u.scene_alpha * wc_opacity;
             color = mix(color, vec3<f32>(21.0, 21.0, 23.0) / 255.0, face_alpha);
             color = mix(color, camera.rgb, camera.a * face_alpha);
-            let rim = coverage - clamp(0.5 - (dist + 1.5), 0.0, 1.0);
+            let rim = coverage - clamp(0.5 - (dist + 1.5 * k), 0.0, 1.0);
             color = mix(color, vec3<f32>(1.0), rim * 0.22 * u.webcam_flags.z * u.scene_alpha * wc_opacity);
         }
     }
