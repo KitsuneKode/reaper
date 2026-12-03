@@ -674,7 +674,7 @@ status_cmd() {
         local line
         IFS= read -r line < "$marker" || true
         if [ -n "$line" ]; then
-            IFS=$'\t' read -r proj_id started_epoch target pid paused <<< "$line"
+            IFS=$'\t' read -r proj_id started_epoch target pid paused _ <<< "$line"
             if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
                 if [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "gpu-screen-recorder"; then
                     active=1
@@ -925,6 +925,12 @@ case "$cmd" in
         last_cmd "$@"
         ;;
     pause)
+        api_call POST "/api/record/pause" '{"paused":true}'
+        ;;
+    resume)
+        api_call POST "/api/record/pause" '{"paused":false}'
+        ;;
+    toggle-pause)
         api_call POST "/api/record/pause" "{}"
         ;;
     stop)
@@ -967,7 +973,7 @@ case "$cmd" in
                 -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|pause|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|pause|resume|toggle-pause|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac

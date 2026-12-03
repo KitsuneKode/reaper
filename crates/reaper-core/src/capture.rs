@@ -259,7 +259,7 @@ struct ActiveRecording {
     video_path: PathBuf,
     telemetry_path: PathBuf,
     log_path: PathBuf,
-    marker_path: PathBuf,
+    marker: Arc<Mutex<RecordingMarker>>,
     sidecar_path: PathBuf,
     ipc_socket: PathBuf,
     child: Child,
@@ -328,7 +328,9 @@ impl Drop for ActiveRecording {
         } else {
             self.stop_telemetry.store(true, Ordering::Relaxed);
         }
-        clear_marker_if_matches(&self.marker_path, &self.project_id);
+        let mut marker = lock_unpoison(&self.marker);
+        marker.closed = true;
+        clear_marker_if_matches(&marker.path, &self.project_id);
     }
 }
 
@@ -349,22 +351,46 @@ pub fn recording_saved_marker_path() -> PathBuf {
     reaper_runtime_dir().join("recording.saved")
 }
 
-fn write_recording_marker(
-    marker_path: &Path,
-    project_id: &str,
-    started_epoch: u64,
-    target_label: &str,
+struct RecordingMarker {
+    path: PathBuf,
+    id: String,
+    since: u64,
+    target: String,
     pid: u32,
-    paused: bool,
-) {
-    let sanitized_target: String = target_label
-        .chars()
-        .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
-        .collect();
-    let paused_flag = if paused { 1 } else { 0 };
-    let marker_content =
-        format!("{project_id}\t{started_epoch}\t{sanitized_target}\t{pid}\t{paused_flag}\n");
-    let _ = write_file_durable(marker_path, marker_content.as_bytes());
+    paused_total_ms: u64,
+    connector: String,
+    mode: &'static str,
+    paused_since: Option<u64>,
+    closed: bool,
+}
+
+impl RecordingMarker {
+    fn publish(&self) {
+        if self.closed {
+            return;
+        }
+        let sanitize = |value: &str| {
+            value
+                .chars()
+                .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+                .collect::<String>()
+        };
+        let line = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            self.id,
+            self.since,
+            sanitize(&self.target),
+            self.pid,
+            u8::from(self.paused_since.is_some()),
+            self.paused_total_ms,
+            sanitize(&self.connector),
+            self.mode,
+            self.paused_since.unwrap_or_default(),
+        );
+        if let Err(error) = write_file_durable(&self.path, line.as_bytes()) {
+            eprintln!("reaper: cannot publish recording state: {error}");
+        }
+    }
 }
 
 fn now_realtime_us() -> u64 {
@@ -965,6 +991,8 @@ fn spawn_hypr_event_listener(
     bounds: Rect,
     tracked_monitors: Vec<(String, Rect)>,
     initial_monitor: Option<String>,
+    marker: Arc<Mutex<RecordingMarker>>,
+    track_cursor: bool,
     samples: Arc<Mutex<Vec<TimedCursorSample>>>,
     keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
     monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
@@ -997,8 +1025,14 @@ fn spawn_hypr_event_listener(
                                 if !mon_name.is_empty()
                                     && tracked_monitors.iter().any(|(n, _)| n == mon_name)
                                 {
-                                    let changed = current_monitor.as_deref() != Some(mon_name);
-                                    if changed {
+                                    let mut marker = lock_unpoison(&marker);
+                                    if marker.mode == "follow"
+                                        && !marker.closed
+                                        && marker.paused_since.is_none()
+                                        && current_monitor.as_deref() != Some(mon_name)
+                                    {
+                                        marker.connector = mon_name.to_owned();
+                                        marker.publish();
                                         if let Some(prev) =
                                             current_monitor.replace(mon_name.to_string())
                                         {
@@ -1015,6 +1049,9 @@ fn spawn_hypr_event_listener(
                                     }
                                 }
                             }
+                            continue;
+                        }
+                        if !track_cursor {
                             continue;
                         }
                         if let Some(win_info) = trimmed.strip_prefix("activewindow>>") {
@@ -1806,10 +1843,11 @@ impl RecorderController {
             tracked_monitors.push((em.name.clone(), em.rect));
         }
 
+        let cursor_shape_state = Arc::new(Mutex::new(None));
         if opts.track_cursor {
             let initial_shape =
                 active_window().map(|w| infer_cursor_shape(&w.class, false).to_string());
-            let cursor_shape_state = Arc::new(Mutex::new(initial_shape));
+            *lock_unpoison(&cursor_shape_state) = initial_shape;
             let stop_c = Arc::clone(&stop_flag);
             let paused_c = Arc::clone(&paused_flag);
             let paused_tot_c = Arc::clone(&paused_total_ms);
@@ -1880,19 +1918,6 @@ impl RecorderController {
                     thread::sleep(poll_period.saturating_sub(poll_start.elapsed()));
                 }
             });
-
-            spawn_hypr_event_listener(
-                Arc::clone(&stop_flag),
-                Arc::clone(&paused_flag),
-                Arc::clone(&paused_total_ms),
-                logical_bounds,
-                tracked_monitors,
-                primary_monitor_name.clone(),
-                Arc::clone(&samples),
-                Arc::clone(&keystrokes),
-                Arc::clone(&monitor_switches),
-                Arc::clone(&cursor_shape_state),
-            );
         }
 
         let mut guard = lock_unpoison(&self.active);
@@ -1906,8 +1931,7 @@ impl RecorderController {
             }
             return Err("recording already active".into());
         }
-        let marker_path = recording_marker_path();
-        let started_epoch = started_realtime_us / 1_000_000;
+
         let target_label = match opts.source {
             CaptureSource::Region => "an area",
             CaptureSource::Window => "a window",
@@ -1925,20 +1949,65 @@ impl RecorderController {
                 }
             }
         };
-        write_recording_marker(
-            &marker_path,
-            &id,
-            started_epoch,
-            target_label,
-            child.id(),
-            false,
-        );
+        let mode = match opts.source {
+            CaptureSource::Screen if opts.follow_monitor => "follow",
+            CaptureSource::Screen => "display",
+            CaptureSource::Region => "region",
+            CaptureSource::Window => "window",
+        };
+        let connector = match opts.source {
+            CaptureSource::Screen => primary_monitor_name.clone(),
+            _ => {
+                let (x, y) = (
+                    f64::from(logical_bounds.x) + f64::from(logical_bounds.width) / 2.0,
+                    f64::from(logical_bounds.y) + f64::from(logical_bounds.height) / 2.0,
+                );
+                mons.iter()
+                    .find(|monitor| {
+                        let rect = monitor.logical_rect();
+                        x >= f64::from(rect.x)
+                            && x < f64::from(rect.x) + f64::from(rect.width)
+                            && y >= f64::from(rect.y)
+                            && y < f64::from(rect.y) + f64::from(rect.height)
+                    })
+                    .map(|monitor| monitor.name.clone())
+            }
+        };
+        let marker = Arc::new(Mutex::new(RecordingMarker {
+            path: recording_marker_path(),
+            id: id.clone(),
+            since: started_realtime_us / 1_000_000,
+            target: target_label.to_owned(),
+            pid: child.id(),
+            paused_total_ms: 0,
+            connector: connector.unwrap_or_default(),
+            mode,
+            paused_since: None,
+            closed: false,
+        }));
+        lock_unpoison(&marker).publish();
+        if opts.track_cursor || mode == "follow" {
+            spawn_hypr_event_listener(
+                Arc::clone(&stop_flag),
+                Arc::clone(&paused_flag),
+                Arc::clone(&paused_total_ms),
+                logical_bounds,
+                tracked_monitors,
+                primary_monitor_name.clone(),
+                Arc::clone(&marker),
+                opts.track_cursor,
+                Arc::clone(&samples),
+                Arc::clone(&keystrokes),
+                Arc::clone(&monitor_switches),
+                cursor_shape_state,
+            );
+        }
         *guard = Some(ActiveRecording {
             project_id: id,
             video_path,
             telemetry_path,
             log_path,
-            marker_path,
+            marker,
             sidecar_path,
             ipc_socket,
             child,
@@ -2285,11 +2354,20 @@ impl RecorderController {
     }
 
     pub fn toggle_pause(&self) -> Result<RecordingStatus, String> {
+        self.set_paused(None)
+    }
+
+    pub fn set_paused(&self, requested: Option<bool>) -> Result<RecordingStatus, String> {
         let mut guard = lock_unpoison(&self.active);
         let rec = guard
             .as_mut()
             .ok_or_else(|| "no active recording".to_string())?;
-        let next_paused = rec.paused_at.is_none();
+        let was_paused = rec.paused_at.is_some();
+        let next_paused = requested.unwrap_or(!was_paused);
+        if next_paused == was_paused {
+            drop(guard);
+            return Ok(self.status());
+        }
         let ipc_ok = rec.ipc_socket.exists()
             && send_gsr_ipc(
                 &rec.ipc_socket,
@@ -2319,19 +2397,12 @@ impl RecorderController {
             rec.paused_at = Some(Instant::now());
             rec.paused_flag.store(true, Ordering::Relaxed);
         }
-        let target_label = rec
-            .primary_monitor_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("the screen");
-        write_recording_marker(
-            &rec.marker_path,
-            &rec.project_id,
-            rec.started_realtime_us / 1_000_000,
-            target_label,
-            rec.child.id(),
-            rec.paused_at.is_some(),
-        );
+        {
+            let mut marker = lock_unpoison(&rec.marker);
+            marker.paused_total_ms = rec.paused_total_ms.load(Ordering::Relaxed);
+            marker.paused_since = next_paused.then(|| now_realtime_us() / 1_000_000);
+            marker.publish();
+        }
         drop(guard);
         Ok(self.status())
     }
@@ -3235,7 +3306,18 @@ mod tests {
             video_path: video.clone(),
             telemetry_path: base.join("take.kcap.json"),
             log_path: primary_log.clone(),
-            marker_path: marker.clone(),
+            marker: Arc::new(Mutex::new(RecordingMarker {
+                path: marker.clone(),
+                id: "take".into(),
+                since: 0,
+                target: "the screen".into(),
+                pid: primary.id(),
+                paused_total_ms: 0,
+                connector: String::new(),
+                mode: "display",
+                paused_since: None,
+                closed: false,
+            })),
             sidecar_path: sidecar.clone(),
             ipc_socket: primary_socket.clone(),
             child: primary,
