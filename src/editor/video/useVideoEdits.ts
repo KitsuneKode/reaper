@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatTimecode } from "../../lib/spring";
 import {
   type AudioMixConfig,
@@ -24,7 +24,7 @@ import {
   uniqueCuts,
   zoomAtPlayhead,
 } from "./projectEdits";
-import { markerStopsOf } from "./timeline";
+import { markerStopsOf, trimmedDurationMs } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { UpdateProject } from "./useVideoHistory";
@@ -41,9 +41,33 @@ const TRIM_REJECT: Record<"in" | "out", string> = {
   out: "Out must come after In",
 };
 
-export function useVideoEdits({ player, selection, updateProject, onFocusMotion }: EditsDeps) {
+const CUT_NOTICE_MS = 5000;
+
+/** The last S cut: where it was made, what it really removed, and the trim it produced. */
+export interface LastCut {
+  atMs: number;
+  removedMs: number;
+  trim: VideoTrimRange;
+}
+
+export function useVideoEdits({
+  player,
+  selection,
+  updateProject: commitProject,
+  onFocusMotion,
+}: EditsDeps) {
   const { projectRef, playheadRef, aimRef, flashOsd, seekTo, renderAt } = player;
   const { selectedIdRef, setSelectedId, setAimMode } = selection;
+  const [lastCut, setLastCut] = useState<LastCut | null>(null);
+  const lastCutTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(lastCutTimer.current), []);
+  const updateProject = useCallback<UpdateProject>(
+    (patch, key) => {
+      setLastCut(null);
+      commitProject(patch, key);
+    },
+    [commitProject],
+  );
   const previewRef = useRef<{ base: VideoProject; shown: VideoProject } | null>(null);
 
   const previewBase = useCallback(() => {
@@ -244,8 +268,16 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       flashOsd("Too close to the end");
       return;
     }
-    updateProject({ trim: { ...p.trim, cuts } });
-    flashOsd("Cut inserted");
+    const trim = { ...p.trim, cuts };
+    const removedMs = trimmedDurationMs(p.trim) - trimmedDurationMs(trim);
+    if (removedMs <= 0) {
+      flashOsd("Already removed");
+      return;
+    }
+    updateProject({ trim });
+    window.clearTimeout(lastCutTimer.current);
+    setLastCut({ atMs: Math.round(playheadRef.current), removedMs, trim });
+    lastCutTimer.current = window.setTimeout(() => setLastCut(null), CUT_NOTICE_MS);
   }, [flashOsd, playheadRef, projectRef, updateProject]);
 
   const deleteSelectedZoom = useCallback(() => {
@@ -402,6 +434,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       addZoomAtPlayhead,
       updateZoomRange,
       cutAtPlayhead,
+      lastCut,
       cutSpan,
       addSpeedRampAtPlayhead,
       updateSpeedRamp,
@@ -434,6 +467,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
       addZoomAtPlayhead,
       updateZoomRange,
       cutAtPlayhead,
+      lastCut,
       cutSpan,
       addSpeedRampAtPlayhead,
       updateSpeedRamp,

@@ -242,6 +242,7 @@ export function VideoEditor({
           videoSrc={sources.videoSrc}
           onFlushSave={onFlushSave}
           voiceToggle={voiceToggle}
+          onUndo={history.undo}
         />
       </div>
     </div>

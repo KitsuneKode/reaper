@@ -1,3 +1,4 @@
+import { PAUSE_CUT_MS } from "./projectEdits";
 import type { HoldSource } from "./useVideoPlayer";
 
 export interface VideoKeyActions {
@@ -39,8 +40,6 @@ export interface VideoBinding {
 }
 
 const MOD = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform) ? "⌘" : "Ctrl";
-
-export const CUT_PAUSE_MS = 600;
 
 export const VIDEO_BINDINGS: VideoBinding[] = [
   { section: "Playback", keys: ["Space"], label: "Play or pause; hold to play faster" },
@@ -90,7 +89,7 @@ export const VIDEO_BINDINGS: VideoBinding[] = [
   {
     section: "Editing",
     keys: ["S"],
-    label: "Cut a pause at the playhead",
+    label: `Remove the next ${PAUSE_CUT_MS / 1000} s`,
     commands: { KeyS: (_e, a) => a.cutAtPlayhead() },
   },
   {
