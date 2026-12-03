@@ -5,7 +5,7 @@ export const SITE = {
   title: "Reaper: screen recorder and launch-video studio for Linux",
   description:
     "Record your screen, camera and voice on Hyprland. Reaper zooms where you click, smooths the cursor and exports Reels, Shorts and YouTube cuts on your GPU. Local, open source, no account.",
-  url: process.env.NEXT_PUBLIC_SITE_URL ?? "https://reaper.example",
+  url: process.env.NEXT_PUBLIC_SITE_URL ?? "https://reaper.kitsunekode.in",
   version: "0.0.4 alpha",
   licence: "MIT",
   repo: REPO,

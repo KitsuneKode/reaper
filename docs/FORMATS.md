@@ -85,9 +85,8 @@ is 6 % of the shorter side, so it scales with the output. Captions that would co
 above it. Every video and GIF export can carry it. Screenshots, project thumbnails and
 timeline frames never do.
 
-- The mark is on by default. In the export menu, clicking the **Shot on REAPER** row turns it
-  on. Turning it off takes a 0.7 s press-and-hold, with a ring that fills while you hold.
-  Space or Enter work the same way from the keyboard.
+- The mark is on by default. In the export menu, one click on the **Shot on REAPER** row
+  turns it off or back on. Space or Enter do the same from the keyboard.
 - Turning it off is remembered as your preference
   (`localStorage["reaper:export:watermark"]`). Each project also records the choice it was
   exported with (`VideoProject.watermark`), so re-exporting an old project keeps its look.

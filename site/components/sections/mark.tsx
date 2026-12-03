@@ -21,9 +21,9 @@ export function Mark() {
           <SectionTitle id="mark">Shot on REAPER, until you turn it off</SectionTitle>
           <Lede>
             Videos and GIFs carry a small mark in the corner of the safe area, sized to 6% of the
-            frame’s shorter side. To turn it off, hold the Shot on REAPER row in the export menu for
-            0.7 seconds. Reaper keeps that as your default, and each project remembers the choice it
-            was exported with. Screenshots never carry it.
+            frame’s shorter side. To turn it off, click the Shot on REAPER row in the export menu.
+            Reaper keeps that as your default, and each project remembers the choice it was exported
+            with. Screenshots never carry it.
           </Lede>
         </div>
       </div>
