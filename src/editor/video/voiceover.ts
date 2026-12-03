@@ -135,6 +135,10 @@ export function withTake(
   return { clips: [...kept, added].toSorted(byStart), replaced: hit.length };
 }
 
+export function takeName(clip: Pick<VoiceOverClip, "take">, groupSize: number): string {
+  return groupSize > 1 ? `Take ${clip.take ?? 1}` : "Voice-over";
+}
+
 export function takesInGroup(clips: VoiceOverClip[], id: string): VoiceOverClip[] {
   const target = clips.find((c) => c.id === id);
   if (!target) return [];
