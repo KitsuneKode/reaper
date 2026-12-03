@@ -84,7 +84,10 @@ pub struct CameraTime {
 /// Maps screen time to camera-file time. Gaps hold the first frame of the next segment;
 /// after the last segment its final frame is held.
 pub fn camera_time_ms(sync: Option<&CameraSync>, screen_ms: f64) -> CameraTime {
-    let Some(segments) = sync.map(|s| s.segments.as_slice()).filter(|s| !s.is_empty()) else {
+    let Some(segments) = sync
+        .map(|s| s.segments.as_slice())
+        .filter(|s| !s.is_empty())
+    else {
         return CameraTime {
             segment: 0,
             camera_ms: screen_ms.max(0.0),
@@ -176,7 +179,8 @@ impl FramePlan {
 
     /// The source moment output frame `frame` of `seg` shows.
     pub fn source_ms(&self, seg: &PlannedSegment, frame: u64) -> f64 {
-        let local_out_ms = (frame as f64 * 1000.0 / f64::from(self.fps) - seg.out_start_ms).max(0.0);
+        let local_out_ms =
+            (frame as f64 * 1000.0 / f64::from(self.fps) - seg.out_start_ms).max(0.0);
         seg.start_ms as f64 + local_out_ms * seg.speed
     }
 }
@@ -286,7 +290,9 @@ mod tests {
         assert_eq!(read(r#"{"sync":null}"#), None);
         assert_eq!(read(r#"{"sync":{"version":9,"segments":[]}}"#), None);
         assert_eq!(
-            read(r#"{"sync":{"version":1,"segments":[{"screen_ms":0,"camera_ms":0,"duration_ms":0}]}}"#),
+            read(
+                r#"{"sync":{"version":1,"segments":[{"screen_ms":0,"camera_ms":0,"duration_ms":0}]}}"#
+            ),
             None
         );
         let ok = read(
@@ -328,7 +334,10 @@ mod tests {
                 } else {
                     run.camera_ms
                 };
-                assert!((got - want.camera_ms).abs() < 1e-6, "frame {frame}: {got} vs {want:?}");
+                assert!(
+                    (got - want.camera_ms).abs() < 1e-6,
+                    "frame {frame}: {got} vs {want:?}"
+                );
             }
         }
         assert!(camera_runs(None, &plan).iter().all(|r| r.live));
@@ -424,6 +433,10 @@ mod tests {
     fn bless_camera_sync_golden() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/camera-sync-golden.json");
-        std::fs::write(&path, serde_json::to_string_pretty(&golden_doc()).unwrap() + "\n").unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&golden_doc()).unwrap() + "\n",
+        )
+        .unwrap();
     }
 }

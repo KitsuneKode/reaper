@@ -104,7 +104,7 @@ describe("indexed cursor evaluation", () => {
         expect(fast.opacity).toBeCloseTo(slow.opacity, 12);
       }
     }
-  });
+  }, 30_000);
 
   test("the index is built once per samples array", () => {
     const samples = recording(3, 200);

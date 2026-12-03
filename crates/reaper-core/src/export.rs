@@ -970,7 +970,13 @@ fn build_export_args_with_encoder(
             frames: seg.end_frame - seg.first_frame,
             live: true,
         };
-        fc.push(read.filter(&mut args, &mut next_input, &project.video_path, target_fps, &format!("vs{i}")));
+        fc.push(read.filter(
+            &mut args,
+            &mut next_input,
+            &project.video_path,
+            target_fps,
+            &format!("vs{i}"),
+        ));
         concat_in.push_str(&format!("[vs{i}]"));
     }
     fc.push(format!(
@@ -1000,7 +1006,13 @@ fn build_export_args_with_encoder(
                 frames: run.frames(),
                 live: run.live,
             };
-            fc.push(read.filter(&mut args, &mut next_input, webcam_path, target_fps, &format!("ws{i}")));
+            fc.push(read.filter(
+                &mut args,
+                &mut next_input,
+                webcam_path,
+                target_fps,
+                &format!("ws{i}"),
+            ));
             wcat.push_str(&format!("[ws{i}]"));
         }
         fc.push(format!("{wcat}concat=n={}:v=1:a=0[wcut]", runs.len()));
