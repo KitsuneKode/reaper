@@ -33,6 +33,7 @@ function TaskButton({
   label,
   hint,
   icon,
+  unavailable,
   onClick,
 }: {
   task: ShotTask;
@@ -40,14 +41,15 @@ function TaskButton({
   primary?: boolean;
   label: string;
   hint?: string;
+  unavailable?: string | null;
   icon: ReactNode;
   onClick: () => void;
 }) {
   return (
-    <Hint label={hint ?? label} side="bottom">
+    <Hint label={unavailable ?? hint ?? label} side="bottom">
       <Button
         variant={primary ? "default" : "secondary"}
-        disabled={busy !== null}
+        disabled={busy !== null || Boolean(unavailable)}
         aria-busy={busy === task}
         aria-label={label}
         onClick={onClick}
@@ -74,6 +76,7 @@ export function ShotHeader({
   onRedo,
 }: ShotHeaderProps) {
   const marks = project.annotations.length;
+  const unavailable = output.imageReady ? null : "Waiting for the original screenshot";
   const sourcePath = canReveal ? revealPathOf(project) : null;
   return (
     <header className="flex h-11 shrink-0 items-center justify-between gap-2 pl-1 pr-1 md:gap-3">
@@ -145,6 +148,7 @@ export function ShotHeader({
           label="OCR"
           hint="Extract text with OCR and copy"
           icon={<ScanText data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />}
+          unavailable={unavailable}
           onClick={() => void output.recognizeText()}
         />
         <TaskButton
@@ -153,6 +157,7 @@ export function ShotHeader({
           label="Save"
           hint="Save as PNG"
           icon={<Download data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />}
+          unavailable={unavailable}
           onClick={() => void output.exportImage(false)}
         />
         <TaskButton
@@ -162,6 +167,7 @@ export function ShotHeader({
           label="Copy"
           hint="Copy to clipboard"
           icon={<Copy data-icon="inline-start" className="jiggle-icon" strokeWidth={2} />}
+          unavailable={unavailable}
           onClick={() => void output.exportImage(true)}
         />
       </div>
