@@ -13,6 +13,13 @@ import type { CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
 import { Hint } from "../../components/hint";
 import { formatTimecode } from "../../lib/spring";
+import {
+  formatFrameTimecode,
+  nextQuality,
+  type PreviewQuality,
+  QUALITY_HINT,
+  QUALITY_LABEL,
+} from "./previewSettings";
 import type { VideoProject } from "../../lib/types";
 import { nextSpeed } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
@@ -63,6 +70,8 @@ interface VideoTransportProps {
   project: VideoProject;
   initialPlayhead: number;
   onSpeedChange: (speed: number) => void;
+  quality: PreviewQuality;
+  onQuality: (quality: PreviewQuality) => void;
 }
 
 export function VideoTransport({
@@ -70,19 +79,33 @@ export function VideoTransport({
   project,
   initialPlayhead,
   onSpeedChange,
+  quality,
+  onQuality,
 }: VideoTransportProps) {
-  const { playing, holdFast, muted } = player;
+  const { playing, holdFast, muted, frameClock } = player;
+  const clock = (ms: number) =>
+    frameClock ? formatFrameTimecode(ms, project.fps) : formatTimecode(ms);
   const speed = project.trim.speed;
   const upcoming = nextSpeed(speed);
   return (
     <div className="ve-transport">
       <div className="ve-transport-time">
-        <span className="mono tnum">
-          <span ref={player.timecodeElRef} className="ink-1">
-            {formatTimecode(initialPlayhead)}
-          </span>
-          <span className="ink-3"> / {formatTimecode(project.duration_ms)}</span>
-        </span>
+        <Hint label={frameClock ? "Show seconds" : `Show frames (${project.fps} fps)`}>
+          <button
+            type="button"
+            className="ve-clock mono tnum pressable"
+            aria-pressed={frameClock}
+            aria-label={
+              frameClock ? "Timecode in frames, show seconds" : "Timecode in seconds, show frames"
+            }
+            onClick={() => player.setFrameClock(!frameClock)}
+          >
+            <span ref={player.timecodeElRef} className="ink-1">
+              {clock(player.playheadRef.current ?? initialPlayhead)}
+            </span>
+            <span className="ink-3"> / {clock(project.duration_ms)}</span>
+          </button>
+        </Hint>
         <span ref={player.chapterElRef} className="ve-transport-chapter" />
       </div>
       <div className="ve-transport-c">
@@ -113,6 +136,16 @@ export function VideoTransport({
             onClick={() => onSpeedChange(upcoming)}
           >
             {holdFast ? "2×" : `${speed}×`}
+          </button>
+        </Hint>
+        <Hint label={QUALITY_HINT[quality]}>
+          <button
+            type="button"
+            className="ve-chip is-button pressable ve-hide-sm"
+            aria-label={`Preview quality ${QUALITY_LABEL[quality]}, switch to ${QUALITY_LABEL[nextQuality(quality)]}`}
+            onClick={() => onQuality(nextQuality(quality))}
+          >
+            {QUALITY_LABEL[quality]}
           </button>
         </Hint>
         <Hint label={muted ? "Unmute" : "Mute"} keys={["M"]}>

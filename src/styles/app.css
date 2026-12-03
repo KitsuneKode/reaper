@@ -678,7 +678,7 @@
     gap: 6px;
     border-radius: 999px;
     background: var(--osd-bg);
-    color: #fafafa;
+    color: var(--osd-ink);
     font-size: var(--text-xs);
     font-weight: 550;
     font-variant-numeric: tabular-nums;
@@ -2059,6 +2059,58 @@
     gap: 12px;
     font-size: var(--text-xs);
     white-space: nowrap;
+  }
+
+  .ve-clock {
+    margin: 0 -6px;
+    padding: 3px 6px;
+    border: 0;
+    border-radius: var(--r-ctrl);
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  @media (hover: hover) {
+    .ve-clock:hover {
+      background: var(--well);
+    }
+  }
+
+  .ve-stats {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    z-index: 5;
+    min-width: 236px;
+    padding: 10px 12px 8px;
+    border-radius: 12px;
+    background: var(--osd-bg);
+    color: var(--osd-ink);
+    font-size: var(--text-2xs);
+    backdrop-filter: blur(14px);
+    box-shadow: 0 0 0 1px var(--osd-line) inset;
+    pointer-events: none;
+  }
+
+  .ve-stats dl {
+    display: grid;
+    gap: 3px;
+  }
+
+  .ve-stats dl > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .ve-stats dt {
+    opacity: 0.6;
+  }
+
+  .ve-stats p {
+    margin-top: 6px;
+    opacity: 0.45;
   }
 
   .ve-transport-chapter {

@@ -91,6 +91,16 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
       const a = actionsRef.current;
       if (!shortcutMayAct(e)) return;
       if (handleHistoryKey(e, a) || e.altKey) return;
+      if (e.code === "F12" && e.shiftKey) {
+        e.preventDefault();
+        if (!e.repeat) a.toggleStats();
+        return;
+      }
+      if (e.code === "Backslash") {
+        e.preventDefault();
+        a.compare(true);
+        return;
+      }
       if (e.code === "Space") {
         if (!spacePlays(e.target)) return;
         onSpaceDown(e);
@@ -111,6 +121,7 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Backslash") actionsRef.current.compare(false);
       if (e.code !== "Space" || !spaceDown) return;
       e.preventDefault();
       spaceDown = false;
@@ -123,6 +134,7 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
       spaceDown = false;
       spaceTimer.cancel();
       actionsRef.current.endHold();
+      actionsRef.current.compare(false);
     };
 
     window.addEventListener("keydown", onKeyDown);

@@ -8,6 +8,11 @@ import {
   type FormatPreset,
   frameFor,
 } from "./video/constants";
+import {
+  isPreviewQuality,
+  PREVIEW_QUALITY_KEY,
+  type PreviewQuality,
+} from "./video/previewSettings";
 import { initialPlayheadFrom } from "./video/projectEdits";
 import { useInspectorLayout } from "./video/useInspectorLayout";
 import { useLiveCamera } from "./video/useLiveCamera";
@@ -62,7 +67,15 @@ export function VideoEditor({
   const { setTab } = layout;
   const focusMotion = useCallback(() => setTab("motion"), [setTab]);
   const selection = useZoomSelection(project.zooms);
-  const sources = useVideoSources(project);
+  const [quality, setQualityState] = useState<PreviewQuality>(() =>
+    readJsonPref(PREVIEW_QUALITY_KEY, isPreviewQuality, "auto"),
+  );
+  const onQuality = useCallback((q: PreviewQuality) => {
+    setQualityState(q);
+    writeJsonPref(PREVIEW_QUALITY_KEY, q);
+  }, []);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const sources = useVideoSources(project, quality);
   const player = useVideoPlayer({
     project,
     initialPlayhead,
@@ -184,6 +197,8 @@ export function VideoEditor({
     jumpMarker: edits.jumpMarker,
     deleteSelectedZoom: edits.deleteSelectedZoom,
     escape: edits.escape,
+    compare: player.setCompare,
+    toggleStats: () => setStatsOpen((open) => !open),
   });
 
   return (
@@ -216,11 +231,15 @@ export function VideoEditor({
             aimZoom={selection.aimActive ? selection.selectedZoom : null}
             format={project.format}
             safeArea={safeArea}
+            quality={quality}
+            statsOpen={statsOpen}
           />
           <VideoTransport
             player={player}
             project={project}
             initialPlayhead={initialPlayhead}
+            quality={quality}
+            onQuality={onQuality}
             onSpeedChange={(speed) => history.updateProject({ trim: { ...project.trim, speed } })}
           />
         </section>

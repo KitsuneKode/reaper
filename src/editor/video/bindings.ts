@@ -28,6 +28,8 @@ export interface VideoKeyActions {
   jumpMarker: (dir: -1 | 1) => void;
   deleteSelectedZoom: () => boolean;
   escape: () => void;
+  compare: (on: boolean) => void;
+  toggleStats: () => void;
 }
 
 export type VideoCommand = (e: KeyboardEvent, a: VideoKeyActions) => void;
@@ -56,6 +58,8 @@ export const VIDEO_BINDINGS: VideoBinding[] = [
   { section: "Playback", keys: ["←", "→"], label: "Step one frame" },
   { section: "Playback", keys: ["Shift", "←"], label: "Seek 1 s; hold to seek faster" },
   { section: "Playback", keys: ["↑", "↓"], label: "Volume" },
+  { section: "Playback", keys: ["\\"], label: "Hold to compare with the original recording" },
+  { section: "Playback", keys: ["Shift", "F12"], label: "Preview stats" },
   {
     section: "Playback",
     keys: ["M"],
