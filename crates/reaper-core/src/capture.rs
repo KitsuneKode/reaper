@@ -1923,6 +1923,37 @@ impl RecorderController {
         }
     }
 
+    /// Before the machine sleeps: pauses the take if it is running, journals it and
+    /// flushes every track file to disk, so a take that never wakes is recovered whole. It
+    /// stays paused after waking. False when nothing is recording.
+    pub fn checkpoint_for_sleep(&self) -> bool {
+        let running = match lock_unpoison(&self.active).as_ref() {
+            None => return false,
+            Some(rec) => rec.paused_at.is_none(),
+        };
+        if running {
+            if let Err(e) = self.toggle_pause() {
+                eprintln!("reaper: could not pause the take before sleep: {e}");
+            }
+        }
+        let guard = lock_unpoison(&self.active);
+        let Some(rec) = guard.as_ref() else {
+            return false;
+        };
+        rec.write_journal();
+        let mut files = vec![rec.video_path.clone()];
+        files.extend(rec.extra_monitors.iter().map(|em| em.video_path.clone()));
+        if let Some(camera) = &rec.camera {
+            files.extend(camera.journal().parts.into_iter().map(|part| part.path));
+        }
+        for path in files {
+            if let Ok(file) = File::open(&path) {
+                let _ = file.sync_all();
+            }
+        }
+        true
+    }
+
     /// The microphone the active take records, by node name; `None` when it records the
     /// default input, no microphone, or nothing is recording.
     pub fn recording_mic(&self) -> Option<String> {
@@ -3848,6 +3879,72 @@ mod tests {
         assert_eq!(
             still.extra_monitors[0].track.lost_at_ms, lost,
             "stamped once"
+        );
+        drop(lock_unpoison(&ctrl.active).take());
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn a_take_is_journalled_and_stays_paused_through_sleep() -> std::io::Result<()> {
+        let base =
+            std::env::temp_dir().join(format!("reaper-sleep-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&base)?;
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let ctrl = RecorderController::new();
+        assert!(!ctrl.checkpoint_for_sleep(), "nothing to checkpoint");
+        fs::write(base.join("take.mp4"), b"frames")?;
+        *lock_unpoison(&ctrl.active) = Some(ActiveRecording {
+            created_at: now_iso(),
+            project_id: "take".into(),
+            video_path: base.join("take.mp4"),
+            telemetry_path: base.join("take.kcap.json"),
+            log_path: base.join("take.log"),
+            marker_path: base.join("marker"),
+            sidecar_path: base.join("take.active.json"),
+            ipc_socket: base.join("take.sock"),
+            child: Command::new("sleep").arg("30").spawn()?,
+            extra_monitors: Vec::new(),
+            primary_monitor_name: None,
+            primary_monitor_rect: rect,
+            camera: None,
+            started_at: Instant::now(),
+            started_realtime_us: 0,
+            paused_at: Some(Instant::now()),
+            paused_total_ms: Arc::new(AtomicU64::new(0)),
+            paused_flag: Arc::new(AtomicBool::new(true)),
+            source: CaptureSource::Screen,
+            fps: 60,
+            preset: "share".into(),
+            width: 1920,
+            height: 1080,
+            logical_bounds: rect,
+            auto_zoom: false,
+            webcam_enabled: false,
+            cursor_baked_in: false,
+            audio_tracks: Vec::new(),
+            stop_telemetry: Arc::new(AtomicBool::new(false)),
+            samples: Arc::default(),
+            keystrokes: Arc::default(),
+            monitor_switches: Arc::default(),
+            ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(true),
+            mic_device: None,
+        });
+        assert!(ctrl.checkpoint_for_sleep());
+        let journal: ActiveRecordingSidecar =
+            serde_json::from_slice(&fs::read(base.join("take.active.json"))?)?;
+        assert_eq!(journal.project_id, "take");
+        assert!(
+            lock_unpoison(&ctrl.active)
+                .as_ref()
+                .is_some_and(|rec| rec.paused_at.is_some()),
+            "still paused after the checkpoint"
         );
         drop(lock_unpoison(&ctrl.active).take());
         let _ = fs::remove_dir_all(&base);
