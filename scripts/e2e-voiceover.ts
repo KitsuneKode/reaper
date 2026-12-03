@@ -394,6 +394,25 @@ try {
     Math.abs(span.end - span.start - first.duration_ms) < 200,
     "take keeps its real length at 2x",
   );
+  const shots = process.env.REAPER_E2E_SHOTS;
+  if (shots) {
+    fs.mkdirSync(shots, { recursive: true });
+    await page.waitForTimeout(600);
+    await page.locator(".ve-timeline").screenshot({ path: path.join(shots, "timeline.png") });
+    await page
+      .getByRole("button", { name: /takes, volume, remove/ })
+      .first()
+      .click();
+    await page.getByRole("dialog").waitFor();
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: path.join(shots, "take-menu.png") });
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Mute the voice-over track" }).click();
+    await page.waitForTimeout(300);
+    await page.locator(".ve-timeline").screenshot({ path: path.join(shots, "muted.png") });
+    log(`screenshots in ${shots}`);
+  }
+
   console.warn("✓ voice-over e2e passed");
 } finally {
   await browser?.close().catch(() => undefined);
