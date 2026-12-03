@@ -654,12 +654,23 @@ pub(crate) fn salvage(path: &Path) -> Option<f64> {
     None
 }
 
-/// True when the last two seconds of `path` decode without an error.
+/// True when the last two seconds of `path` decode without an error. The frames keep
+/// their own timestamps on the way to the null output: rounded to a frame rate, two frames
+/// a tick apart (a camera on a busy machine) collide, and the muxer's complaint about that
+/// would read as damage.
 pub(crate) fn tail_decodes(path: &Path) -> bool {
     pdeathsig_command("ffmpeg")
         .args(["-v", "error", "-sseof", "-2", "-i"])
         .arg(path)
-        .args(["-f", "null", "-"])
+        .args([
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "demux",
+            "-f",
+            "null",
+            "-",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -817,6 +828,74 @@ fn join_segments(parts: &[PathBuf], out: &Path, expected_ms: f64) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A camera on a loaded machine drops a frame and stamps the next two a tick apart.
+    /// Recovery must keep such a take: it decodes, and a muxer's complaint about the near
+    /// duplicates is not damage.
+    #[test]
+    fn recovery_keeps_a_camera_recorded_on_a_busy_machine() {
+        let dir =
+            std::env::temp_dir().join(format!("reaper-busycam-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("take.cam.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x64:rate=30:duration=4")
+            .args([
+                "-vf",
+                "settb=1/90000,setpts=if(eq(mod(N\\,15)\\,1)\\,(N-1)*3000+1\\,N*3000)",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "1:90000",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+hybrid_fragmented+frag_keyframe",
+            ])
+            .arg(&part)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(made);
+        let rounded = Command::new("ffmpeg")
+            .args(["-v", "error", "-sseof", "-2", "-i"])
+            .arg(&part)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&rounded.stderr).contains("non monotonically increasing dts"),
+            "the fixture has the near-duplicate stamps of a busy machine"
+        );
+        assert!(tail_decodes(&part));
+        let log = dir.join("take.cam.log");
+        fs::write(&log, "").unwrap();
+        let take = assemble_camera(
+            CameraJournal {
+                final_path: part.clone(),
+                parts: vec![CameraPart {
+                    path: part.clone(),
+                    log,
+                    spawned_realtime_us: 1_764_770_000_000_000,
+                    paused_before_ms: 0,
+                    paused_at_screen_ms: None,
+                }],
+                pauses: Vec::new(),
+            },
+            1_764_770_000_000_000,
+            true,
+        );
+        assert!(take.is_some_and(|t| t.path == part), "the camera is kept");
+        assert!(probe_duration_ms(&part).is_some_and(|ms| ms > 3500.0));
+        assert!(!dir.join("quarantine").exists(), "nothing quarantined");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn asks_cameras_for_720p_preferring_compressed_and_leaves_loopbacks_alone() {
