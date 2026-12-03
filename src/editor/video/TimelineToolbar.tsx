@@ -59,8 +59,8 @@ function MicPicker({ mics }: { mics: MicDevices }) {
         </DropdownMenuTrigger>
       </Hint>
       <DropdownMenuContent align="start" className="min-w-56">
-        <DropdownMenuLabel>Voice-over microphone</DropdownMenuLabel>
         <DropdownMenuRadioGroup value={mics.chosen} onValueChange={(v) => mics.choose(String(v))}>
+          <DropdownMenuLabel>Voice-over microphone</DropdownMenuLabel>
           <DropdownMenuRadioItem value="">System default</DropdownMenuRadioItem>
           {mics.devices.map((d) => (
             <DropdownMenuRadioItem key={d.id} value={d.id}>

@@ -1,4 +1,5 @@
 import { warmStudioChunks, whenIdle } from "./lib/chunks";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Tour } from "./components/Tour";
 import { type TourName, tourSeen } from "./lib/tours";
@@ -102,17 +103,22 @@ export function App() {
   return (
     <TooltipProvider>
       <div className="app-root">
-        <Suspense fallback={<Skeleton className="flex-1" aria-busy="true" />}>
-          <StudioView
-            library={library}
-            actions={actions}
-            settings={settings}
-            capture={capture}
-            appearance={appearance}
-            status={recording.status}
-            showToast={showToast}
-          />
-        </Suspense>
+        <ErrorBoundary
+          resetKey={library.activeProject?.id ?? "library"}
+          onBack={() => library.setActiveId(null)}
+        >
+          <Suspense fallback={<Skeleton className="flex-1" aria-busy="true" />}>
+            <StudioView
+              library={library}
+              actions={actions}
+              settings={settings}
+              capture={capture}
+              appearance={appearance}
+              status={recording.status}
+              showToast={showToast}
+            />
+          </Suspense>
+        </ErrorBoundary>
         {import.meta.env.DEV && <DevDataToggle />}
         <CommandPalette
           projects={projects}
