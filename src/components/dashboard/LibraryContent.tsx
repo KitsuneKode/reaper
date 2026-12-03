@@ -89,7 +89,7 @@ function ShotSheet(props: LibraryContentProps) {
         count={props.shots.length}
         total={props.totals.screenshot}
         noun="screenshot"
-        hint="Click to copy · double-click to edit · drag out to share"
+        hint="Click to open · drag out to share"
       />
       <ul className="shot-sheet">
         {props.shots.map((p) => (
