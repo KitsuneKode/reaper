@@ -197,7 +197,9 @@ pub fn assemble_edl_audio(source_interleaved: &[f32], edl: &EditDecisionList) ->
     out
 }
 
-/// Deterministic VAD background music ducking (-12 dB when voice RMS > -32 dBFS).
+/// Music under the mix, whole-buffer: looped with [`stream::loop_seam`] at every repeat,
+/// faded out over the last 1.5 s, and ducked (-12 dB when voice RMS > -32 dBFS). The
+/// reference the streamed mix is checked against.
 pub fn mix_with_ducked_music(
     voice_and_sys: &mut [f32],
     voice_detector: &[f32],
@@ -205,15 +207,27 @@ pub fn mix_with_ducked_music(
     music_gain: f32,
     auto_duck: bool,
 ) {
-    if music_loop.len() < CHANNELS {
+    let track = &music_loop[..music_loop.len() / CHANNELS * CHANNELS];
+    let track_frames = track.len() / CHANNELS;
+    if track_frames == 0 {
         return;
     }
-    let music: Vec<f32> = music_loop[..music_loop.len() / CHANNELS * CHANNELS]
-        .iter()
-        .copied()
-        .cycle()
-        .take(voice_and_sys.len() / CHANNELS * CHANNELS)
-        .collect();
+    let frames = voice_and_sys.len() / CHANNELS;
+    let xfade = stream::LOOP_XFADE_FRAMES.min(track_frames / 4);
+    let mut music = Vec::with_capacity(frames * CHANNELS);
+    for i in 0..frames {
+        let pos = i % track_frames;
+        for ch in 0..CHANNELS {
+            let s = track[pos * CHANNELS + ch];
+            music.push(if i >= track_frames && pos < xfade {
+                let tail = track[(track_frames - xfade + pos) * CHANNELS + ch];
+                stream::loop_seam(s, tail, pos, xfade)
+            } else {
+                s
+            });
+        }
+    }
+    stream::music_end_fade(&mut music, 0, frames);
     let voice =
         (auto_duck && voice_detector.len() >= voice_and_sys.len()).then_some(voice_detector);
     Ducker::default().process(voice_and_sys, voice, &music, music_gain);
@@ -825,6 +839,7 @@ impl MixOutput<'_> {
                         self.music_path
                     )
                 })?;
+                stream::music_end_fade(&mut music, done, self.frames);
                 let voice = self.duck.then_some(&detector[..]);
                 self.ducker
                     .process(&mut mixed, voice, &music, self.music_gain);
@@ -1317,6 +1332,86 @@ mod tests {
             assert_eq!(got_lufs.to_bits(), want_lufs.to_bits(), "{name}: loudness");
         }
         Ok(())
+    }
+
+    #[test]
+    fn music_fades_out_over_the_last_second_and_a_half_in_any_block_size() {
+        let frames = 200_000;
+        let track = vec![1.0f32; (frames + 1) * CHANNELS];
+        let mut mix = vec![0.0f32; frames * CHANNELS];
+        mix_with_ducked_music(&mut mix, &[], &track, 1.0, false);
+        let at = |i: usize| mix[i * CHANNELS];
+        let start = frames - stream::MUSIC_FADE_OUT_FRAMES;
+        assert_eq!(at(start - 1), 1.0, "full level before the fade");
+        assert_eq!(at(start), 1.0, "the fade starts at full level");
+        assert!(
+            (at(start + 36_000) - 0.5).abs() < 1e-6,
+            "halfway: {}",
+            at(start + 36_000)
+        );
+        assert!(at(frames - 1) <= 1.0 / 72_000.0 + 1e-9, "ends at silence");
+        assert!(
+            (start..frames - 1).all(|i| at(i + 1) <= at(i)),
+            "the fade never rises"
+        );
+        for block in [1, 333, BLOCK_FRAMES] {
+            let mut music = vec![1.0f32; frames * CHANNELS];
+            for (k, chunk) in music.chunks_mut(block * CHANNELS).enumerate() {
+                stream::music_end_fade(chunk, k * block, frames);
+            }
+            assert!(music == mix, "block {block}: fade differs");
+        }
+    }
+
+    #[test]
+    fn every_repeat_of_the_music_starts_with_an_equal_power_blend_from_its_end() {
+        let track_frames = 20_000;
+        let track: Vec<f32> = (0..track_frames * CHANNELS)
+            .map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5)
+            .collect();
+        let frames = 3 * track_frames;
+        let mut mix = vec![0.0f32; (frames + stream::MUSIC_FADE_OUT_FRAMES) * CHANNELS];
+        mix_with_ducked_music(&mut mix, &[], &track, 1.0, false);
+        let xfade = stream::LOOP_XFADE_FRAMES;
+        let sample = |pos: usize, ch: usize| track[pos * CHANNELS + ch];
+        for ch in 0..CHANNELS {
+            assert!(
+                (0..track_frames).all(|i| mix[i * CHANNELS + ch] == sample(i, ch)),
+                "the first pass plays unchanged"
+            );
+            for pass in 1..3 {
+                let at = |pos: usize| mix[(pass * track_frames + pos) * CHANNELS + ch];
+                assert_eq!(
+                    at(0),
+                    sample(track_frames - xfade, ch),
+                    "a repeat opens on the tail"
+                );
+                for pos in [1, xfade / 2, xfade - 1] {
+                    let want = stream::loop_seam(
+                        sample(pos, ch),
+                        sample(track_frames - xfade + pos, ch),
+                        pos,
+                        xfade,
+                    );
+                    assert_eq!(at(pos), want, "pass {pass} pos {pos}");
+                }
+                assert_eq!(at(xfade), sample(xfade, ch), "the blend ends after 50 ms");
+            }
+        }
+        let mid = stream::loop_seam(1.0, 1.0, xfade / 2, xfade);
+        assert!(
+            (mid - std::f32::consts::SQRT_2).abs() < 1e-6,
+            "equal power: {mid}"
+        );
+        let short = vec![0.25f32; 4_000 * CHANNELS];
+        let mut mix = vec![0.0f32; (9_000 + stream::MUSIC_FADE_OUT_FRAMES) * CHANNELS];
+        mix_with_ducked_music(&mut mix, &[], &short, 1.0, false);
+        let quarter = stream::loop_seam(0.25, 0.25, 999, 1_000);
+        assert_eq!(
+            mix[(4_000 + 999) * CHANNELS],
+            quarter,
+            "a short track blends a quarter of itself"
+        );
     }
 
     /// ffmpeg processes started by this test process that name `needle` on their command line.
