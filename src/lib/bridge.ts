@@ -6,6 +6,7 @@ import type {
   CaptureSource,
   ExportOptions,
   FallbackGap,
+  FilmstripGrid,
   HyprWindow,
   ReaperProject,
   RecordingStatus,
@@ -169,6 +170,27 @@ export async function fetchCameras(): Promise<CameraInventory> {
       has_usbmuxd: false,
       iphone_bridge_hint: "Run `reaper iphone-cam --status` to inspect connected cameras.",
     };
+  }
+}
+
+const FILMSTRIP_BUSY_RETRIES = 40;
+const FILMSTRIP_BUSY_WAIT_MS = 1500;
+
+/** The take's filmstrip grid; the bridge makes it on first ask, answering 503 while it works. */
+export async function fetchProjectFilmstrip(
+  projectId: string,
+  signal: AbortSignal,
+  retries = FILMSTRIP_BUSY_RETRIES,
+): Promise<FilmstripGrid | null> {
+  try {
+    return await httpJson<FilmstripGrid | null>(
+      `/api/projects/${encodeURIComponent(projectId)}/filmstrip`,
+    );
+  } catch (err) {
+    if (signal.aborted || retries <= 0) return null;
+    if (!(err instanceof BridgeHttpError) || err.status !== 503) return null;
+    await new Promise((resolve) => window.setTimeout(resolve, FILMSTRIP_BUSY_WAIT_MS));
+    return fetchProjectFilmstrip(projectId, signal, retries - 1);
   }
 }
 

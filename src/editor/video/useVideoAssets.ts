@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { requestPreviewVideo } from "../../lib/bridge";
 import type { VideoProject } from "../../lib/types";
-import { demoPeaks, loadFilmstrip, loadPeaks, videoSources } from "./media";
+import { demoPeaks, type FilmSprite, loadFilmstrip, loadPeaks, videoSources } from "./media";
 
 const previewRequested = new Set<string>();
 
@@ -22,7 +22,7 @@ export function useVideoAssets(project: VideoProject, videoSrc: string | null) {
   const { id, width, height, duration_ms: durationMs } = project;
   const demo = Boolean(project.demo_mode);
   const [peaks, setPeaks] = useState<number[] | null>(() => (demo ? demoPeaks(durationMs) : null));
-  const [frames, setFrames] = useState<string[]>([]);
+  const [filmstrip, setFilmstrip] = useState<FilmSprite | null>(null);
 
   useEffect(() => {
     if (demo || !videoSrc) return;
@@ -35,12 +35,20 @@ export function useVideoAssets(project: VideoProject, videoSrc: string | null) {
 
   useEffect(() => {
     const ac = new AbortController();
-    const shape = { width, height, duration_ms: durationMs, demo_mode: demo };
-    void loadFilmstrip(shape, videoSrc, ac.signal).then((out) => {
-      if (!ac.signal.aborted && out.length > 0) setFrames(out);
+    const shape = { id, width, height, duration_ms: durationMs, demo_mode: demo };
+    void loadFilmstrip(shape, ac.signal).then((out) => {
+      if (out && ac.signal.aborted && out.url.startsWith("blob:")) URL.revokeObjectURL(out.url);
+      else if (out) setFilmstrip(out);
     });
     return () => ac.abort();
-  }, [videoSrc, demo, durationMs, width, height]);
+  }, [id, demo, durationMs, width, height]);
 
-  return { peaks, frames };
+  useEffect(
+    () => () => {
+      if (filmstrip?.url.startsWith("blob:")) URL.revokeObjectURL(filmstrip.url);
+    },
+    [filmstrip],
+  );
+
+  return { peaks, filmstrip };
 }

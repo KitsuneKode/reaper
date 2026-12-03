@@ -1,7 +1,7 @@
 import { editSegments, speedAtSourceMs } from "../../lib/spring";
 import type { MonitorTrack, VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
-import { FILM_FRAMES, FILM_TRACK_H, SPEEDS, TL_ZOOM_MAX, TL_ZOOM_MIN, WAVE_H } from "./constants";
+import { FILM_TRACK_H, SPEEDS, TL_ZOOM_MAX, TL_ZOOM_MIN, WAVE_H } from "./constants";
 
 const TICK_STEPS = [250, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000];
 
@@ -76,17 +76,18 @@ export function filmTileWidth(width: number, height: number): number {
   return Math.max(24, Math.round(FILM_TRACK_H * clampAspect(width, height)));
 }
 
-export function filmTimes(durationMs: number, count = FILM_FRAMES): number[] {
-  const dur = Math.max(1, durationMs);
-  return Array.from({ length: count }, (_, i) => ((i + 0.5) / count) * dur);
-}
-
-export function filmTiles(trackWidth: number, tileW: number, frames: string[]): (string | null)[] {
+/** Which sprite tile each slot of a strip `trackWidth` wide shows: the frame at its centre. */
+export function filmTiles(
+  trackWidth: number,
+  tileW: number,
+  durationMs: number,
+  tileAt: ((ms: number) => number) | null,
+): (number | null)[] {
   const n = Math.max(1, Math.ceil(trackWidth / Math.max(1, tileW)));
   return Array.from({ length: n }, (_, i) => {
-    if (frames.length === 0) return null;
-    const frac = Math.min(0.9999, ((i + 0.5) * tileW) / Math.max(1, trackWidth));
-    return frames[Math.floor(frac * frames.length)] ?? null;
+    if (!tileAt) return null;
+    const frac = Math.min(1, ((i + 0.5) * tileW) / Math.max(1, trackWidth));
+    return tileAt(frac * Math.max(0, durationMs));
   });
 }
 
