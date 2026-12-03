@@ -43,6 +43,16 @@ pub struct ZoomKeyframe {
     pub auto: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PauseAcknowledgement {
+    pub connector: String,
+    pub paused: bool,
+    pub requested_realtime_us: u64,
+    pub acknowledged_realtime_us: u64,
+    /// The recorder's timestamp when its IPC version returns one.
+    pub effective_realtime_us: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelemetrySidecar {
     pub version: u32,
@@ -52,6 +62,8 @@ pub struct TelemetrySidecar {
     pub duration_ms: u64,
     pub samples: Vec<CursorSample>,
     pub keystrokes: Vec<KeystrokeEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pause_acknowledgements: Vec<PauseAcknowledgement>,
 }
 
 pub fn smooth_cursor_samples(samples: &[CursorSample], stiffness: f64) -> Vec<CursorSample> {

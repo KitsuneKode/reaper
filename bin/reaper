@@ -685,6 +685,7 @@ status_cmd() {
         fi
     fi
     if [ "$active" -eq 1 ]; then
+        started_epoch=${started_epoch%%.*}
         local now
         now=$(date +%s)
         if [[ "$started_epoch" =~ ^[0-9]+$ ]] && [ "$started_epoch" -gt 0 ] && [ "$now" -ge "$started_epoch" ]; then
@@ -930,6 +931,9 @@ case "$cmd" in
     resume)
         api_call POST "/api/record/pause" '{"paused":false}'
         ;;
+    toggle-record)
+        toggle_pill --toggle-record
+        ;;
     toggle-pause)
         api_call POST "/api/record/pause" "{}"
         ;;
@@ -973,7 +977,7 @@ case "$cmd" in
                 -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|pause|resume|toggle-pause|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|pause|resume|toggle-pause|toggle-record|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac
