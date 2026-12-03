@@ -1734,6 +1734,35 @@ mod tests {
     }
 
     #[test]
+    fn transparent_scene_hides_keystrokes_and_captions() -> Result<()> {
+        let _guard = gpu_lock();
+        let mut comp = GpuCompositor::new(640, 360)?;
+        let src = [100, 100, 100, 255];
+        let cue = CaptionCue {
+            id: "cap-1".into(),
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "Fades with the scene".into(),
+            words: Vec::new(),
+        };
+        let mut p = plain();
+        p.scene_alpha = 0.0;
+        let base = comp.render_frame_rgba(&src, 1, 1, &p)?;
+        p.hud = Some(ActiveKeystroke {
+            label: "Ctrl + S",
+            alpha: 1.0,
+        });
+        p.caption = active_caption(std::slice::from_ref(&cue), 900.0);
+        assert_eq!(comp.render_frame_rgba(&src, 1, 1, &p)?, base);
+        p.scene_alpha = 1.0;
+        let lit = comp.render_frame_rgba(&src, 1, 1, &p)?;
+        p.hud = None;
+        p.caption = None;
+        assert_ne!(lit, comp.render_frame_rgba(&src, 1, 1, &p)?);
+        Ok(())
+    }
+
+    #[test]
     fn keystroke_timing_uses_latest_source_event() {
         let events = [
             KeystrokeEvent {

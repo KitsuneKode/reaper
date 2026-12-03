@@ -494,19 +494,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (dip_black > 0.001) {
         color = mix(color, vec3<f32>(0.0), dip_black);
     }
-    if (u.hud_alpha > 0.0) {
+    let hud_alpha = u.hud_alpha * u.scene_alpha;
+    if (hud_alpha > 0.0) {
         let uv = (px - u.hud_rect.xy) / max(u.hud_rect.zw, vec2<f32>(1e-4));
         if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
             // The pill texture stores premultiplied RGBA so filtered edges stay clean.
             let pill = textureSampleLevel(hud_tex, frame_samp, uv, 0.0);
-            color = color * (1.0 - pill.a * u.hud_alpha) + pill.rgb * u.hud_alpha;
+            color = color * (1.0 - pill.a * hud_alpha) + pill.rgb * hud_alpha;
         }
     }
-    if (u.caption_alpha > 0.0) {
+    let caption_alpha = u.caption_alpha * u.scene_alpha;
+    if (caption_alpha > 0.0) {
         let uv = (px - u.caption_rect.xy) / max(u.caption_rect.zw, vec2<f32>(1e-4));
         if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
             let cap = textureSampleLevel(caption_tex, frame_samp, uv, 0.0);
-            color = color * (1.0 - cap.a * u.caption_alpha) + cap.rgb * u.caption_alpha;
+            color = color * (1.0 - cap.a * caption_alpha) + cap.rgb * caption_alpha;
         }
     }
     if (u.wm_params.x > 0.5) {
