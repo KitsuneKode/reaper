@@ -1,4 +1,4 @@
-import { lazy } from "react";
+import { lazy, Suspense } from "react";
 import type { useAppearance } from "../hooks/useAppearance";
 import type { CaptureActions } from "../hooks/useCaptureActions";
 import type { CaptureSettings } from "../hooks/useCaptureSettings";
@@ -14,6 +14,7 @@ import {
 import type { RecordingStatus } from "../lib/types";
 import { loadScreenshotEditor, loadVideoEditor } from "../lib/chunks";
 import { Dashboard } from "./Dashboard";
+import { EditorSkeleton } from "./EditorSkeleton";
 
 const ScreenshotEditor = lazy(() =>
   loadScreenshotEditor().then((mod) => ({ default: mod.ScreenshotEditor })),
@@ -45,25 +46,29 @@ export function StudioView({
 
   if (active?.kind === "screenshot") {
     return (
-      <ScreenshotEditor
-        key={active.id}
-        project={active}
-        onChange={actions.updateProject}
-        onBack={back}
-        canReveal={canReveal}
-      />
+      <Suspense fallback={<EditorSkeleton project={active} onBack={back} />}>
+        <ScreenshotEditor
+          key={active.id}
+          project={active}
+          onChange={actions.updateProject}
+          onBack={back}
+          canReveal={canReveal}
+        />
+      </Suspense>
     );
   }
   if (active?.kind === "video") {
     return (
-      <VideoEditor
-        key={active.id}
-        project={active}
-        onChange={actions.updateProject}
-        onFlushSave={actions.flushSave}
-        onBack={back}
-        canReveal={canReveal}
-      />
+      <Suspense fallback={<EditorSkeleton project={active} onBack={back} />}>
+        <VideoEditor
+          key={active.id}
+          project={active}
+          onChange={actions.updateProject}
+          onFlushSave={actions.flushSave}
+          onBack={back}
+          canReveal={canReveal}
+        />
+      </Suspense>
     );
   }
   return (

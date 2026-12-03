@@ -124,7 +124,7 @@ export function ScreenshotEditor({
   });
 
   return (
-    <div className="shell flex h-full w-full flex-col gap-2.5 overflow-hidden">
+    <div className="shell editor-in flex h-full w-full flex-col gap-2.5 overflow-hidden">
       <ShotHeader
         project={project}
         width={W}
