@@ -38,7 +38,7 @@ step "Frontend production build"
 bun run build
 
 step "React Doctor (100/100 gate)"
-doctor_out=$(bunx react-doctor . --no-dead-code)
+doctor_out=$(bunx react-doctor . --no-dead-code --offline </dev/null)
 printf '%s\n' "$doctor_out"
 printf '%s\n' "$doctor_out" | grep -q 'Score: 100 / 100'
 

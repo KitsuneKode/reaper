@@ -3,9 +3,7 @@ import { mediaUrl } from "../lib/bridge";
 import { monitorTransitionAt } from "../lib/monitorTransition";
 import {
   activeCaptionAt,
-  anchoredBubbleRect,
   type BubbleRect,
-  computeWebcamBubbleScale,
   cursorStyleAt,
   evaluateCamera,
   evaluateTransitionAt,
@@ -30,6 +28,8 @@ type FixedAspect = Exclude<FrameAspect, "auto">;
 
 export const CANVAS_SIZES: Record<FixedAspect, CanvasSize> = {
   "16:9": { width: 1920, height: 1080 },
+  "21:9": { width: 2560, height: 1080 },
+  "4:3": { width: 1440, height: 1080 },
   "1:1": { width: 1080, height: 1080 },
   "4:5": { width: 1080, height: 1350 },
   "9:16": { width: 1080, height: 1920 },
@@ -48,7 +48,15 @@ export function resolveCanvasSize(
   sourceW: number,
   sourceH: number,
 ): CanvasSize {
-  if (isFixedAspect(aspect)) return { ...CANVAS_SIZES[aspect] };
+  if (isFixedAspect(aspect)) {
+    const base = Math.min(2160, Math.max(1080, Math.min(sourceW || 1920, sourceH || 1080)));
+    const scale = base / 1080;
+    const ref = CANVAS_SIZES[aspect];
+    return {
+      width: toEven(Math.round(ref.width * scale)),
+      height: toEven(Math.round(ref.height * scale)),
+    };
+  }
   return { width: toEven(sourceW), height: toEven(sourceH) };
 }
 
@@ -88,9 +96,24 @@ export function outputGeometry(
       barH,
     };
   }
-  const { width: outW, height: outH } = CANVAS_SIZES[p.frame.aspect];
+  const { width: outW, height: outH } = resolveCanvasSize(p.frame.aspect, srcW, srcH);
   const availW = Math.max(2, outW - pad * 2);
   const availH = Math.max(2, outH - pad * 2);
+  if (p.frame.fit === "fill") {
+    const frameW = toEven(availW);
+    const barH = bar ? browserBarHeight(frameW) : 0;
+    const frameH = toEven(Math.max(2, availH - barH));
+    return {
+      outW,
+      outH,
+      pad,
+      frameX: Math.round((outW - frameW) / 2),
+      frameY: Math.round((outH - frameH - barH) / 2) + barH,
+      frameW,
+      frameH,
+      barH,
+    };
+  }
   const fit = Math.min(availW / srcW, availH / (srcH + (bar ? srcW * BROWSER_BAR_RATIO : 0)));
   const frameW = toEven(srcW * fit);
   const barH = bar ? browserBarHeight(frameW) : 0;
@@ -331,8 +354,9 @@ export function webcamRectAt(project: VideoProject, tMs: number): BubbleRect | n
   if (!wc.enabled) return null;
   const geo = outputGeometry(project);
   const cam = evaluateCamera(tMs, project.zooms, [], [], false);
-  const shrink = computeWebcamBubbleScale(cam.scale, wc.auto_shrink_on_zoom);
-  return anchoredBubbleRect(geo.outW, geo.outH, wc, shrink);
+  const layout = webcamLayoutAt(geo.outW, geo.outH, wc, tMs, cam.scale);
+  if (layout.opacity <= 0.005) return null;
+  return { x: layout.x, y: layout.y, size: Math.min(layout.w, layout.h) };
 }
 
 function drawCursor(
@@ -479,6 +503,7 @@ export function staticLayerKey(
     b.image_blur ?? 0,
     b.kind === "image" && getBackdropImage(b.image_path) ? 1 : 0,
     f.aspect,
+    f.fit ?? "fit",
     f.padding,
     f.radius,
     f.shadow,
@@ -670,10 +695,19 @@ export function drawVideoComposite(
   ctx.clip();
 
   const s = Math.max(1, cam.scale * tr.zoomBoost);
+  const coverFill = project.frame.fit === "fill" && isFixedAspect(project.frame.aspect);
+  const srcAspect = (project.width || 1920) / Math.max(1, project.height || 1080);
+  const frameAspect = W / Math.max(1, H);
+  const contentW = coverFill && srcAspect > frameAspect ? H * srcAspect : W;
+  const contentH = coverFill && srcAspect < frameAspect ? W / srcAspect : H;
+  const rawCenterX =
+    coverFill && cam.scale <= 1.001 && samples.length > 0 ? cam.cursorX : cam.centerX;
+  const rawCenterY =
+    coverFill && cam.scale <= 1.001 && samples.length > 0 ? cam.cursorY : cam.centerY;
   const halfW = W / (2 * s);
   const halfH = H / (2 * s);
-  const focusX = Math.max(halfW, Math.min(W - halfW, cam.centerX * W));
-  const focusY = Math.max(halfH, Math.min(H - halfH, cam.centerY * H));
+  const focusX = Math.max(halfW, Math.min(contentW - halfW, rawCenterX * contentW));
+  const focusY = Math.max(halfH, Math.min(contentH - halfH, rawCenterY * contentH));
   ctx.translate(fx + W / 2, fy + H / 2);
   ctx.scale(s, s);
   ctx.translate(-focusX, -focusY);
@@ -681,23 +715,23 @@ export function drawVideoComposite(
   const vid = media.video;
   const drewMonitors =
     !project.demo_mode && media.monitors
-      ? drawMonitorLayers(ctx, project, tMs, media.monitors, W, H)
+      ? drawMonitorLayers(ctx, project, tMs, media.monitors, contentW, contentH)
       : false;
   if (drewMonitors) {
     ctx.globalAlpha = alpha;
   } else if (isReady(vid) && !project.demo_mode) {
-    ctx.drawImage(vid, 0, 0, W, H);
+    ctx.drawImage(vid, 0, 0, contentW, contentH);
   } else if (project.demo_mode) {
-    drawDemoStudioFrame(ctx, W, H, tMs);
+    drawDemoStudioFrame(ctx, contentW, contentH, tMs);
   } else {
     ctx.fillStyle = "#0B0B0D";
-    ctx.fillRect(0, 0, W, H);
+    ctx.fillRect(0, 0, contentW, contentH);
   }
 
   if (samples.length > 0) {
-    const cx = cam.cursorX * W;
-    const cy = cam.cursorY * H;
-    const unit = H / 1080;
+    const cx = cam.cursorX * contentW;
+    const cy = cam.cursorY * contentH;
+    const unit = Math.min(W, H) / 1080;
     if (project.click_ripples && cam.rippleProgress !== null) {
       const p = cam.rippleProgress;
       const eased = 1 - (1 - p) ** 3;
@@ -842,9 +876,11 @@ export function drawVideoComposite(
       const style = project.caption_style ?? DEFAULT_CAPTION_STYLE;
       const fontScale = Math.max(0.75, Math.min(1.5, style.font_scale ?? 1));
       const unit = H / 1080;
-      const fs = Math.max(1, Math.round(28 * unit * fontScale));
+      const canvasUnit = Math.max(Math.min(outW, outH) / 1080, unit);
+      const fs = Math.max(12, Math.round(30 * canvasUnit * fontScale));
       const preset = style.preset ?? "pill";
-      const isOutline = preset === "outline";
+      const isBold = preset === "bold";
+      const isOutline = preset === "outline" || isBold;
       const isMinimal = preset === "minimal";
       const isKaraoke = preset === "karaoke";
       ctx.save();
@@ -856,10 +892,12 @@ export function drawVideoComposite(
       const padX = fs * 1.1;
       const maxBoxW = Math.max(64, Math.min(outW, Math.round(W * 0.88)));
       const limit = Math.max(fs, maxBoxW - padX * 2);
-      const laid = layCaptionWords(ctx, words, limit);
-      const textW = laid.at(-1)?.x1 ?? 0;
-      const boxW = Math.min(maxBoxW, Math.ceil(textW + padX * 2));
-      const boxH = Math.ceil(fs * (isMinimal ? 1.85 : 2.15));
+      const lines = layCaptionLines(ctx, words, limit);
+      const maxLineW = lines.reduce((acc, line) => Math.max(acc, line.width), 0);
+      const lineStep = fs * 1.28;
+      const padY = fs * (isMinimal ? 0.42 : 0.56);
+      const boxW = Math.min(maxBoxW, Math.ceil(maxLineW + padX * 2));
+      const boxH = Math.ceil(Math.max(1, lines.length) * lineStep + padY * 2);
       const bx = fx + (W - boxW) / 2;
       const by =
         style.position === "top"
@@ -884,49 +922,54 @@ export function drawVideoComposite(
         ctx.lineWidth = Math.max(1, unit);
         ctx.stroke();
       }
-      const left = bx + (boxW - textW) / 2;
-      const midY = by + boxH / 2 + 1;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      for (const word of laid) {
-        const active = word.index === cap.activeWord;
-        if (active && !isOutline) {
-          if (isMinimal) {
-            ctx.fillStyle = "rgba(255,255,255,0.92)";
-            ctx.fillRect(
-              left + word.x0,
-              midY + fs * 0.56,
-              word.x1 - word.x0,
-              Math.max(2, fs * 0.1),
-            );
-          } else {
-            ctx.fillStyle = isKaraoke ? "rgba(245,158,11,0.94)" : "rgba(10,132,255,0.92)";
-            ctx.beginPath();
-            ctx.roundRect(
-              left + word.x0 - fs * 0.26,
-              by + boxH / 2 - fs * 0.72,
-              word.x1 - word.x0 + fs * 0.52,
-              fs * 1.44,
-              fs * 0.34,
-            );
-            ctx.fill();
+      const firstLineCy = by + padY + lineStep / 2 + 1;
+      lines.forEach((line, lineIdx) => {
+        const left = bx + (boxW - line.width) / 2;
+        const midY = firstLineCy + lineIdx * lineStep;
+        for (const word of line.words) {
+          const active = word.index === cap.activeWord;
+          if (active && !isOutline) {
+            if (isMinimal) {
+              ctx.fillStyle = "rgba(255,255,255,0.92)";
+              ctx.fillRect(
+                left + word.x0,
+                midY + fs * 0.52,
+                word.x1 - word.x0,
+                Math.max(2, fs * 0.1),
+              );
+            } else {
+              ctx.fillStyle = isKaraoke ? "rgba(245,158,11,0.94)" : "rgba(10,132,255,0.92)";
+              ctx.beginPath();
+              ctx.roundRect(
+                left + word.x0 - fs * 0.24,
+                midY - fs * 0.62,
+                word.x1 - word.x0 + fs * 0.48,
+                fs * 1.24,
+                fs * 0.3,
+              );
+              ctx.fill();
+            }
           }
+          if (isOutline) {
+            ctx.lineWidth = Math.max(2, fs * (isBold ? 0.2 : 0.14));
+            ctx.strokeStyle = isBold ? "rgba(0,0,0,0.94)" : "rgba(0,0,0,0.85)";
+            ctx.lineJoin = "round";
+            ctx.strokeText(word.text, left + word.x0, midY);
+          }
+          ctx.fillStyle = active
+            ? isBold
+              ? "#FACC15"
+              : isKaraoke
+                ? "#09090B"
+                : isOutline
+                  ? "#38BDF8"
+                  : "#FFFFFF"
+            : "#F4F6FA";
+          ctx.fillText(word.text, left + word.x0, midY);
         }
-        if (isOutline) {
-          ctx.lineWidth = Math.max(2, fs * 0.14);
-          ctx.strokeStyle = "rgba(0,0,0,0.85)";
-          ctx.lineJoin = "round";
-          ctx.strokeText(word.text, left + word.x0, midY);
-        }
-        ctx.fillStyle = active
-          ? isKaraoke
-            ? "#09090B"
-            : isOutline
-              ? "#38BDF8"
-              : "#FFFFFF"
-          : "#ECEEF4";
-        ctx.fillText(word.text, left + word.x0, midY);
-      }
+      });
       ctx.restore();
     }
   }
@@ -939,16 +982,29 @@ interface LaidCaptionWord {
   x1: number;
 }
 
-function layCaptionWords(ctx: Ctx2D, words: readonly string[], limit: number): LaidCaptionWord[] {
+interface LaidCaptionLine {
+  words: LaidCaptionWord[];
+  width: number;
+}
+
+function layCaptionLines(ctx: Ctx2D, words: readonly string[], limit: number): LaidCaptionLine[] {
   const spaceW = ctx.measureText(" ").width;
-  const laid: LaidCaptionWord[] = [];
+  const lines: LaidCaptionLine[] = [];
+  let cur: LaidCaptionWord[] = [];
   let x = 0;
   for (let index = 0; index < words.length; index++) {
-    const start = index > 0 ? x + spaceW : x;
     const word = words[index] ?? "";
+    const wWidth = ctx.measureText(word).width;
+    const needed = cur.length > 0 ? x + spaceW + wWidth : wWidth;
+    if (cur.length > 0 && needed > limit && lines.length === 0) {
+      lines.push({ words: cur, width: x });
+      cur = [];
+      x = 0;
+    }
+    const start = cur.length > 0 ? x + spaceW : 0;
     let text = word;
-    let end = start + ctx.measureText(word).width;
-    if (end > limit && laid.length > 0) {
+    let end = start + wWidth;
+    if (end > limit && cur.length > 0) {
       const chars = [...word];
       text = "";
       end = start;
@@ -959,9 +1015,10 @@ function layCaptionWords(ctx: Ctx2D, words: readonly string[], limit: number): L
         end = next;
       }
     }
-    if (text) laid.push({ index, text, x0: start, x1: end });
+    if (text) cur.push({ index, text, x0: start, x1: end });
     x = end;
-    if (x >= limit) break;
+    if (x >= limit && lines.length > 0) break;
   }
-  return laid;
+  if (cur.length > 0) lines.push({ words: cur, width: x });
+  return lines;
 }

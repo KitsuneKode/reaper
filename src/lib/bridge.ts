@@ -75,7 +75,24 @@ export class BridgeHttpError extends Error {
   }
 }
 
-async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
+let reauthInFlight: Promise<boolean> | null = null;
+
+async function tryDesktopReauth(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  const shell = (window as unknown as { reaperShell?: { reauth?: () => Promise<boolean> } })
+    .reaperShell;
+  if (typeof shell?.reauth !== "function") return false;
+  if (!reauthInFlight) {
+    reauthInFlight = Promise.resolve(shell.reauth())
+      .catch(() => false)
+      .finally(() => {
+        reauthInFlight = null;
+      });
+  }
+  return reauthInFlight;
+}
+
+async function httpJson<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
   const tok = getBridgeToken();
   const extraHeaders = init?.headers as Record<string, string> | undefined;
   const headers: Record<string, string> = {
@@ -88,6 +105,9 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers,
   });
+  if (res.status === 401 && !retried && (await tryDesktopReauth())) {
+    return httpJson<T>(path, init, true);
+  }
   if (!res.ok) {
     const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
       error?: string;
@@ -322,10 +342,11 @@ export async function saveProjectRemote(
 export async function ocrImageRemote(
   imagePath: string,
   copy = true,
+  dataUrl?: string,
 ): Promise<{ text: string; copied: boolean }> {
   return httpJson("/api/ocr", {
     method: "POST",
-    body: JSON.stringify({ image_path: imagePath, copy }),
+    body: JSON.stringify(dataUrl ? { data_url: dataUrl, copy } : { image_path: imagePath, copy }),
   });
 }
 

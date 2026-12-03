@@ -1320,6 +1320,11 @@ fn open_scroll_hud(
             let client = Rc::clone(&client);
             let cleanup = Rc::clone(&cleanup);
             let win_w = win_w.clone();
+            let working_done = Rc::clone(&working);
+            let capture_btn_done = capture_btn_c.clone();
+            let done_btn_done = done_btn_c.clone();
+            let cancel_btn_done = cancel_btn_c.clone();
+            let status_done = status_lbl.clone();
             glib::spawn_future_local(async move {
                 let res = gio::spawn_blocking(move || -> Result<ShotResult> {
                     bridge.refresh_token();
@@ -1347,11 +1352,22 @@ fn open_scroll_hud(
                 .await
                 .map_err(|_| anyhow!("stitch worker stopped"))
                 .and_then(|r| r);
-                cleanup();
-                if let Some(w) = win_w.upgrade() {
-                    w.close();
+                match res {
+                    Ok(ok) => {
+                        cleanup();
+                        if let Some(w) = win_w.upgrade() {
+                            w.close();
+                        }
+                        deliver(&app, &client, Mode::Scroll, Ok(ok));
+                    }
+                    Err(err) => {
+                        working_done.set(false);
+                        capture_btn_done.set_sensitive(true);
+                        done_btn_done.set_sensitive(true);
+                        cancel_btn_done.set_sensitive(true);
+                        status_done.set_text(&format!("Stitch failed: {err}"));
+                    }
                 }
-                deliver(&app, &client, Mode::Scroll, res);
             });
         });
     }

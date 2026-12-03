@@ -23,6 +23,7 @@ const CAPTION_POSITIONS: { value: CaptionPosition; label: string }[] = [
 const CAPTION_PRESETS: { value: CaptionPreset; label: string }[] = [
   { value: "pill", label: "Pill" },
   { value: "karaoke", label: "Karaoke" },
+  { value: "bold", label: "Bold" },
   { value: "outline", label: "Outline" },
   { value: "minimal", label: "Minimal" },
 ];

@@ -11,6 +11,7 @@ import {
   BYTES_PER_MB,
   estimateShareBytes,
   FRAME_ASPECTS,
+  FRAME_FITS,
   SOCIAL_PRESETS,
   type SocialPresetId,
   SPEEDS,
@@ -146,6 +147,16 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
         onChange={(aspect) => edits.updateFrame({ aspect })}
         options={FRAME_ASPECTS}
       />
+      {project.frame.aspect !== "auto" && (
+        <SegmentedControl
+          label="Framing"
+          full
+          size="sm"
+          value={project.frame.fit ?? "fit"}
+          onChange={(fit) => edits.updateFrame({ fit })}
+          options={FRAME_FITS}
+        />
+      )}
       <SwitchRow
         label="Browser bar"
         checked={Boolean(project.frame.browser_bar)}

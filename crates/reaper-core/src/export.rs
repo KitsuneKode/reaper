@@ -427,7 +427,14 @@ pub fn prepare_export_assets(
     opts: &ExportOptions,
 ) -> Result<ExportAssets, String> {
     let dir = std::env::temp_dir().join(format!("reaper-exp-{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create export tmpdir: {e}"))?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("failed to create export tmpdir: {e}"))?;
+    }
 
     let mut frame_w = project.width.max(320);
     let mut frame_h = project.height.max(180);
@@ -906,6 +913,9 @@ pub fn sweep_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize
         "reaper-encoder-probe-",
         "reaper-render-audio-",
         "reaper-export-",
+        "reaper-exp-",
+        "reaper-stt-",
+        "reaper-mcp-sheet-",
     ];
     let my_uid = rustix::process::getuid().as_raw();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -989,7 +999,7 @@ where
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("reaper-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    let out_path: PathBuf = dir.join(format!("{stem}.{ext}"));
+    let out_path: PathBuf = unique_export_path(&dir, &stem, ext);
     let tmp_path: PathBuf = dir.join(format!(".{stem}-{}.{ext}", Uuid::new_v4().simple()));
 
     // Primary path: short-lived encoder-agnostic wgpu compositor + reaper-audio DSP worker
@@ -1102,6 +1112,16 @@ where
                 }
             }
         }
+    }
+
+    if !project.monitor_switches.is_empty()
+        || project.frame.aspect != "auto"
+        || project.frame.fit == "fill"
+    {
+        return Err(
+            "GPU compositor worker (reaper-render) is required for multi-monitor or custom aspect-ratio exports"
+                .into(),
+        );
     }
 
     let assets = prepare_export_assets(project, opts)?;
@@ -1272,6 +1292,20 @@ fn publish_video_export(
     result
 }
 
+fn unique_export_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let base = dir.join(format!("{stem}.{ext}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 2..1000u32 {
+        let candidate = dir.join(format!("{stem}-{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}.{ext}", Uuid::new_v4().simple()))
+}
+
 fn find_gpu_render_worker() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1327,6 +1361,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1441,6 +1476,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1552,6 +1588,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1633,6 +1670,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],

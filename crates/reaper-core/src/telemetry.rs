@@ -148,9 +148,18 @@ pub fn generate_auto_zooms(
                 last.max_y = next_max_y;
                 continue;
             }
+            // Prevent distant consecutive clusters from overlapping (which teleports camera focus).
+            if start < last.end_ms {
+                let split = start.max(last.start_ms.saturating_add(400));
+                last.end_ms = split;
+            }
+        }
+        let adjusted_start = clusters.last().map_or(start, |prev| start.max(prev.end_ms));
+        if end <= adjusted_start.saturating_add(300) {
+            continue;
         }
         clusters.push(Cluster {
-            start_ms: start,
+            start_ms: adjusted_start,
             end_ms: end,
             min_x: cx,
             max_x: cx,
