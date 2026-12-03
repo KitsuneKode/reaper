@@ -335,19 +335,22 @@ pub fn export_layout(input: &LayoutInput<'_>, out_height: Option<u32>) -> Layout
 
 /// The webcam bubble's resting square, kept inside `bounds` (the safe area on short-form
 /// formats) and anchored to its nearest canvas corner so a shrink keeps that corner still.
+/// `scale` is the layout's output pixels per preview pixel, so the edge margin grows with it.
 pub fn bubble_rect(
     out_w: f64,
     out_h: f64,
     bounds: Rect,
     webcam: &WebcamConfig,
     shrink: f64,
+    scale: f64,
 ) -> Rect {
     const MARGIN: f64 = 8.0;
+    let margin = MARGIN * scale.max(0.0);
     let full = (out_h * webcam.size.clamp(0.1, 0.36)).round();
     let place = |fraction: f64, extent: f64, lo: f64, span: f64| {
         (fraction * extent - full / 2.0)
-            .min(lo + span - full - MARGIN)
-            .max(lo + MARGIN)
+            .min(lo + span - full - margin)
+            .max(lo + margin)
     };
     let fx = place(webcam.x, out_w, bounds.x, bounds.w);
     let fy = place(webcam.y, out_h, bounds.y, bounds.h);
@@ -385,12 +388,12 @@ pub fn watermark_rect(out_w: f64, out_h: f64, safe: Rect) -> Rect {
 /// The mark's place in an export: [`watermark_rect`], stepped left of the webcam bubble's
 /// resting place when the two would touch (or above it when there is no room on the left).
 /// It reads only the project, never the clock, so the mark never moves mid-video.
-pub fn mark_rect(out_w: f64, out_h: f64, safe: Rect, webcam: &WebcamConfig) -> Rect {
+pub fn mark_rect(out_w: f64, out_h: f64, safe: Rect, webcam: &WebcamConfig, scale: f64) -> Rect {
     let mark = watermark_rect(out_w, out_h, safe);
     if !webcam.enabled || is_stacked(webcam) {
         return mark;
     }
-    let cam = bubble_rect(out_w, out_h, safe, webcam, 1.0);
+    let cam = bubble_rect(out_w, out_h, safe, webcam, 1.0, scale);
     let gap = (out_w.min(out_h) * WATERMARK_MARGIN).round();
     let around = Rect {
         x: cam.x - gap,
@@ -506,9 +509,31 @@ mod tests {
                 case.expect.watermark,
                 "{label}"
             );
-            let beside = mark_rect(w, h, l.safe, &golden_camera(case.stacked));
+            let beside = mark_rect(w, h, l.safe, &golden_camera(case.stacked), 1.0);
             assert_eq!(arr(beside), case.expect.mark_beside_camera, "{label}");
         }
+    }
+
+    #[test]
+    fn the_bubble_margin_grows_with_the_export_scale() {
+        let corner = WebcamConfig {
+            x: 1.0,
+            y: 1.0,
+            ..golden_camera(false)
+        };
+        let whole = |w: f64, h: f64| Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+        };
+        let base = bubble_rect(1920.0, 1080.0, whole(1920.0, 1080.0), &corner, 1.0, 1.0);
+        let big = bubble_rect(3840.0, 2160.0, whole(3840.0, 2160.0), &corner, 1.0, 2.0);
+        assert_eq!(1920.0 - base.right(), 8.0);
+        assert_eq!(
+            [big.x, big.y, big.w, big.h],
+            [base.x * 2.0, base.y * 2.0, base.w * 2.0, base.h * 2.0]
+        );
     }
 
     #[test]
@@ -521,8 +546,8 @@ mod tests {
         };
         let home = watermark_rect(1920.0, 1080.0, safe);
         let corner = golden_camera(false);
-        let cam = bubble_rect(1920.0, 1080.0, safe, &corner, 1.0);
-        let moved = mark_rect(1920.0, 1080.0, safe, &corner);
+        let cam = bubble_rect(1920.0, 1080.0, safe, &corner, 1.0, 1.0);
+        let moved = mark_rect(1920.0, 1080.0, safe, &corner, 1.0);
         assert!(!moved.intersects(&cam));
         assert_eq!(moved.y, home.y);
         assert!(moved.right() < cam.x);
@@ -531,13 +556,16 @@ mod tests {
             y: 0.15,
             ..corner.clone()
         };
-        assert_eq!(mark_rect(1920.0, 1080.0, safe, &far), home);
-        assert_eq!(mark_rect(1920.0, 1080.0, safe, &golden_camera(true)), home);
+        assert_eq!(mark_rect(1920.0, 1080.0, safe, &far, 1.0), home);
+        assert_eq!(
+            mark_rect(1920.0, 1080.0, safe, &golden_camera(true), 1.0),
+            home
+        );
         let off = WebcamConfig {
             enabled: false,
             ..corner.clone()
         };
-        assert_eq!(mark_rect(1920.0, 1080.0, safe, &off), home);
+        assert_eq!(mark_rect(1920.0, 1080.0, safe, &off, 1.0), home);
         let narrow = Rect {
             x: 0.0,
             y: 0.0,
@@ -550,8 +578,8 @@ mod tests {
             size: 0.36,
             ..corner
         };
-        let lifted = mark_rect(1080.0, 1920.0, narrow, &wide_cam);
-        let cam = bubble_rect(1080.0, 1920.0, narrow, &wide_cam, 1.0);
+        let lifted = mark_rect(1080.0, 1920.0, narrow, &wide_cam, 1.0);
+        let cam = bubble_rect(1080.0, 1920.0, narrow, &wide_cam, 1.0, 1.0);
         assert!(!lifted.intersects(&cam));
     }
 
@@ -619,7 +647,7 @@ mod tests {
                 y: 0.98,
                 ..WebcamConfig::default()
             };
-            let bubble = bubble_rect(1080.0, 1920.0, safe, &cam, 1.0);
+            let bubble = bubble_rect(1080.0, 1920.0, safe, &cam, 1.0, 1.0);
             assert!(bubble.right() <= safe.right() && bubble.bottom() <= safe.bottom());
         }
         assert_eq!(safe_rect(1920.0, 1080.0, Some("youtube-4k")).w, 1920.0);
@@ -837,7 +865,7 @@ mod tests {
                     let l = export_layout(&input, out_h);
                     let (w, h) = (f64::from(l.out_w), f64::from(l.out_h));
                     let mark = watermark_rect(w, h, l.safe);
-                    let beside = mark_rect(w, h, l.safe, &golden_camera(stacked));
+                    let beside = mark_rect(w, h, l.safe, &golden_camera(stacked), 1.0);
                     json!({
                         "width": width, "height": height, "padding": padding, "aspect": aspect,
                         "browser_bar": bar, "reframe": reframe, "stacked": stacked,

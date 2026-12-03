@@ -2,7 +2,7 @@ use crate::format::{self, LayoutInput, Rect};
 use crate::project::{
     export_captions_srt, exports_dir, BackdropConfig, CaptionStyle, MonitorTrack, VideoProject,
 };
-use crate::telemetry::{TelemetrySidecar, ZoomKeyframe};
+use crate::render_plan::{fallback_gaps, telemetry_of, FallbackGap, RenderPlan};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,50 @@ pub struct ExportResult {
     pub output_path: String,
     pub size_bytes: u64,
     pub preset: ExportPreset,
+    /// Rendered by the ffmpeg fallback instead of the GPU.
+    #[serde(default)]
+    pub fallback: bool,
+}
+
+/// `reaper-render`'s exit status when it found no usable GPU: the fallback may take over.
+pub const GPU_UNAVAILABLE_EXIT: i32 = 3;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportFailure {
+    Failed(String),
+    /// The export would run on the fallback, which leaves these effects out. Nothing was
+    /// rendered; export again with consent to go ahead without them.
+    NeedsConsent {
+        gpu_error: Option<String>,
+        gaps: Vec<FallbackGap>,
+    },
+}
+
+impl ExportFailure {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Failed(message) => message.clone(),
+            Self::NeedsConsent { gaps, .. } => {
+                let names: Vec<&str> = gaps.iter().map(|g| g.label).collect();
+                format!(
+                    "Exporting without the GPU would leave out: {}",
+                    names.join(", ")
+                )
+            }
+        }
+    }
+}
+
+impl From<String> for ExportFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for ExportFailure {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -135,17 +179,14 @@ pub struct ExportAssets {
     pub caption_fonts: Option<PathBuf>,
     /// Short-form safe area captions stay inside, when the format has one.
     pub safe: Option<Rect>,
-    /// The recording scaled so the follow crop is exactly the frame, and the per-frame
-    /// crop offsets `sendcmd` feeds the `crop@follow` filter.
-    pub follow: Option<FollowCrop>,
+    /// Per-frame `crop@view` commands: the part of the recording each frame shows after
+    /// reframing and zoom, from the shared [`RenderPlan`]. None when every frame shows
+    /// the whole recording.
+    pub view_commands: Option<PathBuf>,
+    /// The browser bar above the frame, drawn once: the image and its height.
+    pub bar: Option<(PathBuf, u32)>,
     pub watermark: Option<(PathBuf, Rect)>,
-}
-
-pub struct FollowCrop {
-    pub full_w: u32,
-    pub full_h: u32,
-    pub commands: PathBuf,
-    pub first: (u32, u32),
+    pub plan: RenderPlan,
 }
 
 impl Drop for ExportAssets {
@@ -513,149 +554,101 @@ pub fn map_source_s_to_output_s(src_s: f64, segments: &[(f64, f64)], speed: f64)
     None
 }
 
-pub fn build_zoom_expressions(
-    zooms: &[ZoomKeyframe],
-    edl: &reaper_audio::EditDecisionList,
-) -> Option<(String, String, String)> {
-    if zooms.is_empty() || edl.segments_ms.is_empty() {
-        return None;
-    }
-    let total_out_s = edl.output_duration_ms as f64 / 1000.0;
-    let mut z_expr = "1".to_string();
-    let mut cx_expr = "0.5".to_string();
-    let mut cy_expr = "0.5".to_string();
-    let mut added = 0usize;
-
-    for z in zooms.iter().take(16) {
-        let s = (edl.source_to_output_ms(z.start_ms as f64) / 1000.0).min(total_out_s);
-        let e = (edl.source_to_output_ms(z.end_ms as f64) / 1000.0).min(total_out_s);
-        if e <= s + 0.1 {
-            continue;
-        }
-        added += 1;
-        let speed = edl.speed_at_source_ms(z.start_ms as f64).max(0.25);
-        let ramp = ((e - s) * 0.32).min(0.48 / speed).max(0.08);
-        let scale = z.scale.clamp(1.05, 2.8);
-        let tx = z.target_x.clamp(0.05, 0.95);
-        let ty = z.target_y.clamp(0.05, 0.95);
-
-        let w = format!(
-            "if(lt(t,{s:.3}),0,if(gt(t,{e:.3}),0,if(lt(t,{sr:.3}),(t-{s:.3})/{ramp:.3},if(gt(t,{er:.3}),({e:.3}-t)/{ramp:.3},1))))",
-            s = s,
-            e = e,
-            sr = s + ramp,
-            er = e - ramp,
-            ramp = ramp
-        );
-        let cand_z = format!("(1+{dz:.4}*({w}))", dz = scale - 1.0, w = w);
-        z_expr = format!("max({z_expr},{cand_z})");
-        cx_expr = format!(
-            "if(between(t,{s:.3},{e:.3}),0.5+({dx:.4})*({w}),{cx_expr})",
-            dx = tx - 0.5
-        );
-        cy_expr = format!(
-            "if(between(t,{s:.3},{e:.3}),0.5+({dy:.4})*({w}),{cy_expr})",
-            dy = ty - 0.5
-        );
-    }
-    if added == 0 {
-        None
-    } else {
-        Some((z_expr, cx_expr, cy_expr))
-    }
-}
-
-fn telemetry_of(project: &VideoProject) -> Option<TelemetrySidecar> {
-    if let Some(t) = &project.telemetry {
-        return Some(t.clone());
-    }
-    let path = crate::project::owned_media_path(project.telemetry_path.as_deref()?)?;
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
-}
-
-fn scene_zooms(zooms: &[ZoomKeyframe]) -> Vec<reaper_scene::SceneZoom> {
-    zooms
-        .iter()
-        .map(|z| reaper_scene::SceneZoom {
-            id: z.id.clone(),
-            start_ms: z.start_ms,
-            end_ms: z.end_ms,
-            target_x: z.target_x,
-            target_y: z.target_y,
-            scale: z.scale,
-            easing: format!("{:?}", z.easing).to_lowercase(),
-        })
-        .collect()
-}
-
-/// Per-frame offsets of the follow crop, as `sendcmd` lines for `crop@follow`. The same
-/// [`reaper_scene::ReframeTrack`] drives the preview and the GPU export.
-#[allow(clippy::too_many_arguments)]
-fn write_follow_commands(
-    path: &Path,
-    project: &VideoProject,
-    edl: &reaper_audio::EditDecisionList,
-    view: (f64, f64),
-    full: (u32, u32),
-    frame: (u32, u32),
-    fps: u32,
-) -> Result<(u32, u32), String> {
-    let samples: Vec<reaper_scene::SceneCursorSample> = telemetry_of(project)
-        .map(|t| {
-            t.samples
-                .iter()
-                .map(|s| reaper_scene::SceneCursorSample {
-                    t_ms: s.t_ms,
-                    x: s.x,
-                    y: s.y,
-                    clicked: s.clicked && s.button.as_deref() != Some("dwell"),
-                    shape: s.shape.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let cursor = reaper_scene::CursorTrack::new(samples);
-    let track = reaper_scene::ReframeTrack::build(
-        project.trim.start_ms,
-        project.trim.end_ms,
-        &scene_zooms(&project.zooms),
-        cursor.samples(),
-        view,
+/// The view crop for each output frame, as `sendcmd` lines for `crop@view`, written only
+/// when the crop changes. Returns false when every frame shows the whole recording.
+fn write_view_commands(path: &Path, plan: &RenderPlan) -> Result<bool, String> {
+    use std::io::Write;
+    let fps = f64::from(plan.fps.max(1));
+    let mut out = std::io::BufWriter::new(
+        fs::File::create(path).map_err(|e| format!("failed to write view commands: {e}"))?,
     );
-    let offset = |t_ms: f64| {
-        let [u0, v0, _, _] = track.view_rect(t_ms, view);
-        let x = (u0 * f64::from(full.0))
-            .round()
-            .clamp(0.0, f64::from(full.0 - frame.0));
-        let y = (v0 * f64::from(full.1))
-            .round()
-            .clamp(0.0, f64::from(full.1 - frame.1));
-        (x as u32, y as u32)
+    let mut last = String::new();
+    let mut cropped = false;
+    let frames = if plan.frames.segments.is_empty() {
+        0
+    } else {
+        plan.total_frames()
     };
-    let out_duration_s = (edl.output_duration_ms as f64 / 1000.0).max(0.1);
-    let frames = (out_duration_s * f64::from(fps)).ceil() as u64 + 1;
-    let mut text = String::new();
-    let mut last = None;
-    let mut first = (0, 0);
     for n in 0..frames {
-        let t = n as f64 / f64::from(fps);
-        let src_ms = edl
-            .output_to_source_ms(t * 1000.0)
-            .unwrap_or(project.trim.end_ms as f64);
-        let xy = offset(src_ms);
-        if n == 0 {
-            first = xy;
-        }
-        if last != Some(xy) {
-            text.push_str(&format!(
-                "{t:.6} crop@follow x {}, crop@follow y {};\n",
-                xy.0, xy.1
-            ));
-            last = Some(xy);
+        let [x, y, w, h] = plan.frame(n).visible_rect();
+        cropped |= w < 1.0 - 1e-9 || h < 1.0 - 1e-9;
+        let spec = format!(
+            "crop@view w round(iw*{w:.7}), crop@view h round(ih*{h:.7}), crop@view x round(iw*{x:.7}), crop@view y round(ih*{y:.7})"
+        );
+        if spec != last {
+            let t = if n == 0 { 0.0 } else { (n as f64 - 0.25) / fps };
+            writeln!(out, "{t:.6} {spec};")
+                .map_err(|e| format!("failed to write view commands: {e}"))?;
+            last = spec;
         }
     }
-    fs::write(path, text).map_err(|e| format!("failed to write reframe commands: {e}"))?;
-    Ok(first)
+    out.flush()
+        .map_err(|e| format!("failed to write view commands: {e}"))?;
+    Ok(cropped)
+}
+
+/// The compositor's browser bar (`browser_chrome` in `compositor.wgsl`) as an RGB image
+/// `frame_w` wide and `bar_h` tall.
+fn write_browser_bar_ppm(
+    path: &Path,
+    frame_w: u32,
+    bar_h: u32,
+    radius: f64,
+    backdrop: &BackdropConfig,
+) -> Result<(), String> {
+    let ca = parse_hex_rgb(&backdrop.color_a, [15, 23, 42]);
+    let luma =
+        (0.2126 * f64::from(ca[0]) + 0.7152 * f64::from(ca[1]) + 0.0722 * f64::from(ca[2])) / 255.0;
+    let light = luma > 0.65;
+    let base = if light {
+        [235.0, 235.0, 239.0]
+    } else {
+        [28.0, 28.0, 31.0]
+    }
+    .map(|c: f64| c / 255.0);
+    let tint = if light { 0.0 } else { 1.0 };
+    let (w, h) = (f64::from(frame_w), f64::from(bar_h));
+    let pill_h = h * 0.56;
+    let pill_w = (w * 0.42).min(pill_h * 18.0);
+    let r = h * 0.13;
+    let start = (h * 0.62).max(radius * 0.7);
+    const LIGHTS: [[f64; 3]; 3] = [
+        [255.0, 95.0, 87.0],
+        [254.0, 188.0, 46.0],
+        [40.0, 200.0, 64.0],
+    ];
+    let header = format!("P6\n{frame_w} {bar_h}\n255\n");
+    let mut buf = Vec::with_capacity(header.len() + (frame_w * bar_h * 3) as usize);
+    buf.extend_from_slice(header.as_bytes());
+    for y in 0..bar_h {
+        for x in 0..frame_w {
+            let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let mix = |c: [f64; 3], to: [f64; 3], a: f64| {
+                let a = a.clamp(0.0, 1.0);
+                [0, 1, 2].map(|i| c[i] + (to[i] - c[i]) * a)
+            };
+            let mut color = mix(base, [tint; 3], 0.08 * (py - h + 1.0).clamp(0.0, 1.0));
+            let pill = sdf_rounded_box(
+                px - w * 0.5,
+                py - h * 0.5,
+                pill_w * 0.5,
+                pill_h * 0.5,
+                pill_h * 0.5,
+            );
+            color = mix(color, [tint; 3], (0.5 - pill).clamp(0.0, 1.0) * 0.07);
+            for (i, light) in LIGHTS.iter().enumerate() {
+                let cx = start + i as f64 * r * 3.4;
+                let d = ((px - cx).powi(2) + (py - h * 0.5).powi(2)).sqrt();
+                color = mix(
+                    color,
+                    light.map(|c| c / 255.0),
+                    (r - d + 0.5).clamp(0.0, 1.0),
+                );
+            }
+            buf.extend(color.map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8));
+        }
+    }
+    fs::write(path, buf).map_err(|e| format!("failed to write browser bar: {e}"))
 }
 
 pub fn prepare_export_assets(
@@ -676,6 +669,13 @@ pub fn prepare_export_assets(
     let (out_w, out_h) = (layout.out_w, layout.out_h);
     let frame_w = layout.frame.w as u32;
     let frame_h = layout.frame.h as u32;
+    let bar_h = layout.bar_h.max(0.0) as u32;
+    // The frame with its browser bar: the shadow, the rounded corners and fades take both.
+    let chrome = Rect {
+        y: layout.frame.y - f64::from(bar_h),
+        h: layout.frame.h + f64::from(bar_h),
+        ..layout.frame
+    };
 
     let backdrop_ppm = dir.join("backdrop.ppm");
     let frame_mask_pgm = dir.join("frame_mask.pgm");
@@ -730,21 +730,34 @@ pub fn prepare_export_assets(
         &backdrop_ppm,
         out_w,
         out_h,
-        layout.frame,
+        chrome,
         layout.scale,
         radius,
         project.frame.shadow,
         &project.backdrop,
         image_backdrop.as_deref(),
     )?;
-    write_rounded_mask_pgm(&frame_mask_pgm, frame_w, frame_h, radius, "rounded")?;
+    write_rounded_mask_pgm(&frame_mask_pgm, frame_w, frame_h + bar_h, radius, "rounded")?;
+    let bar = if bar_h > 0 {
+        let path = dir.join("browser-bar.ppm");
+        write_browser_bar_ppm(&path, frame_w, bar_h, radius, &project.backdrop)?;
+        Some((path, bar_h))
+    } else {
+        None
+    };
 
     let webcam = &project.webcam;
     let (webcam_rect, webcam_radius, webcam_shape) = match layout.camera {
         Some(panel) => (panel, radius, "rounded"),
         None => {
-            let r =
-                format::bubble_rect(f64::from(out_w), f64::from(out_h), layout.safe, webcam, 1.0);
+            let r = format::bubble_rect(
+                f64::from(out_w),
+                f64::from(out_h),
+                layout.safe,
+                webcam,
+                1.0,
+                layout.scale,
+            );
             let w = to_even_px(r.w);
             (
                 Rect {
@@ -777,35 +790,11 @@ pub fn prepare_export_assets(
         None
     };
 
-    let edl = reaper_audio::EditDecisionList::build_with_ramps(
-        project.trim.start_ms,
-        project.trim.end_ms,
-        &project.trim.cuts,
-        project.trim.speed,
-        &project.trim.speed_ramps,
-    );
-    let follow = if layout.view.0 < 1.0 - 1e-9 || layout.view.1 < 1.0 - 1e-9 {
-        let full_w = to_even_px(f64::from(frame_w) / layout.view.0).max(f64::from(frame_w)) as u32;
-        let full_h = to_even_px(f64::from(frame_h) / layout.view.1).max(f64::from(frame_h)) as u32;
-        let commands = dir.join("follow.cmd");
-        let first = write_follow_commands(
-            &commands,
-            project,
-            &edl,
-            layout.view,
-            (full_w, full_h),
-            (frame_w, frame_h),
-            target_fps(opts),
-        )?;
-        Some(FollowCrop {
-            full_w,
-            full_h,
-            commands,
-            first,
-        })
-    } else {
-        None
-    };
+    let telemetry = telemetry_of(project);
+    let plan = RenderPlan::new(project, layout, target_fps(opts), telemetry.as_ref());
+    let edl = &plan.edl;
+    let view_path = dir.join("view.cmd");
+    let view_commands = write_view_commands(&view_path, &plan)?.then_some(view_path);
 
     let watermark = if opts.watermark.or(project.watermark).unwrap_or(true) {
         let png = dir.join("watermark.png");
@@ -818,6 +807,7 @@ pub fn prepare_export_assets(
                 f64::from(out_h),
                 layout.safe,
                 &project.webcam,
+                layout.scale,
             ),
         ))
     } else {
@@ -828,7 +818,7 @@ pub fn prepare_export_assets(
         && !project.captions.is_empty()
         && ffmpeg_has_filter("subtitles")
     {
-        let srt = export_captions_srt(&project.captions, &edl);
+        let srt = export_captions_srt(&project.captions, edl);
         let path = dir.join("captions.srt");
         (!srt.trim().is_empty() && fs::write(&path, srt).is_ok()).then_some(path)
     } else {
@@ -857,25 +847,27 @@ pub fn prepare_export_assets(
         frame_h,
         pad: layout.pad as u32,
         webcam_rect,
-        follow,
+        view_commands,
+        bar,
         watermark,
+        plan,
     })
 }
 
 /// Reads `frames` output frames of a recording from `at_s`, the way the GPU export's
 /// decoders do: seek a little early, put `at_s` at zero, and let `fps` hold whichever frame
 /// was showing at each output moment. A held read repeats the frame showing at `at_s`.
-struct PlannedRead {
-    at_s: f64,
-    speed: f64,
-    frames: u64,
-    live: bool,
+pub(crate) struct PlannedRead {
+    pub(crate) at_s: f64,
+    pub(crate) speed: f64,
+    pub(crate) frames: u64,
+    pub(crate) live: bool,
 }
 
 const READ_PREROLL_S: f64 = 0.5;
 
 impl PlannedRead {
-    fn filter(
+    pub(crate) fn filter(
         &self,
         args: &mut Vec<String>,
         next_input: &mut usize,
@@ -1043,46 +1035,51 @@ fn build_export_args_with_encoder(
     let watermark_input = next_input;
     if let Some((png, _)) = &assets.watermark {
         args.extend(["-i".into(), png.to_string_lossy().into_owned()]);
+        next_input += 1;
     }
+    let bar_input = assets.bar.as_ref().map(|(ppm, _)| {
+        args.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            target_fps.to_string(),
+            "-t".into(),
+            format!("{out_duration_s:.3}"),
+            "-i".into(),
+            ppm.to_string_lossy().into_owned(),
+        ]);
+        next_input += 1;
+        next_input - 1
+    });
+    let cursor_input = assets.plan.draws_cursor().then(|| {
+        args.extend([
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "ya8".into(),
+            "-video_size".into(),
+            format!("{}x{}", assets.frame_w, assets.frame_h),
+            "-framerate".into(),
+            target_fps.to_string(),
+            "-i".into(),
+            "pipe:0".into(),
+        ]);
+        next_input += 1;
+        next_input - 1
+    });
 
-    let (scaled_w, scaled_h) = assets
-        .follow
-        .as_ref()
-        .map_or((assets.frame_w, assets.frame_h), |f| (f.full_w, f.full_h));
-    let v_chain_head = format!("scale={scaled_w}:{scaled_h}:flags=lanczos");
-    let mut v_chain = vec![v_chain_head, "setpts=PTS-STARTPTS".into()];
-    let mut zooms = project.zooms.clone();
-    if let Some(follow) = &assets.follow {
-        v_chain.push("format=rgba".into());
+    let mut v_chain = Vec::new();
+    if let Some(commands) = &assets.view_commands {
         v_chain.push(format!(
-            "sendcmd=f='{}',crop@follow=w={}:h={}:x={}:y={}:exact=1",
-            follow.commands.to_string_lossy().replace('\\', "/"),
-            assets.frame_w,
-            assets.frame_h,
-            follow.first.0,
-            follow.first.1,
+            "format=rgba,sendcmd=f={},crop@view=w=iw:h=ih:x=0:y=0:exact=1",
+            ffmpeg_filter_value(&commands.to_string_lossy())
         ));
-        for z in &mut zooms {
-            if follow.full_w > assets.frame_w {
-                z.target_x = 0.5;
-            }
-            if follow.full_h > assets.frame_h {
-                z.target_y = 0.5;
-            }
-        }
     }
-
-    if let Some((z_expr, cx_expr, cy_expr)) = build_zoom_expressions(&zooms, &edl) {
-        v_chain.push(format!(
-            "scale=w='trunc(iw*({z_expr})/2)*2':h='trunc(ih*({z_expr})/2)*2':eval=frame:flags=bicubic"
-        ));
-        v_chain.push(format!(
-            "crop=w={fw}:h={fh}:x='max(0,min(iw-{fw},(iw-{fw})*({cx_expr})))':y='max(0,min(ih-{fh},(ih-{fh})*({cy_expr})))'",
-            fw = assets.frame_w,
-            fh = assets.frame_h
-        ));
-    }
-
+    v_chain.push(format!(
+        "scale={}:{}:flags=lanczos",
+        assets.frame_w, assets.frame_h
+    ));
+    v_chain.push("setpts=PTS-STARTPTS".into());
     let edge_fade_s = match project.transition.as_str() {
         "fade" | "dissolve" => (out_duration_s * 0.18).clamp(0.08, 0.36),
         "zoom-punch" => (out_duration_s * 0.12).clamp(0.08, 0.16),
@@ -1090,7 +1087,23 @@ fn build_export_args_with_encoder(
     };
 
     v_chain.push("format=rgba".into());
-    fc.push(format!("[{v_src_label}]{}[fg]", v_chain.join(",")));
+    fc.push(format!("[{v_src_label}]{}[fg0]", v_chain.join(",")));
+    let mut fg = "fg0".to_string();
+    if let Some(cursor) = cursor_input {
+        fc.push(format!(
+            "[{cursor}:v]format=rgba[cur];[{fg}][cur]overlay=0:0:format=rgb:eof_action=pass[fgc]"
+        ));
+        fg = "fgc".into();
+    }
+    if let (Some(index), Some((_, bar_h))) = (bar_input, &assets.bar) {
+        fc.push(format!(
+            "[{fg}]pad=w={w}:h={h}:x=0:y={bar_h}[fgp];[{index}:v]format=rgba[bar];[fgp][bar]overlay=0:0:format=rgb[fgb]",
+            w = assets.frame_w,
+            h = assets.frame_h + bar_h,
+        ));
+        fg = "fgb".into();
+    }
+    fc.push(format!("[{fg}]null[fg]"));
     fc.push(format!("[{mask_input}:v]format=gray[mask]"));
     if edge_fade_s > 0.0 {
         let fade_out_st = (out_duration_s - edge_fade_s).max(0.0);
@@ -1113,7 +1126,7 @@ fn build_export_args_with_encoder(
     fc.push(format!(
         "[0:v]format=rgba{bg_split};[bg][fg_round]overlay={x}:{y}:shortest=1[comp0]",
         x = assets.frame_x,
-        y = assets.frame_y,
+        y = assets.frame_y - assets.bar.as_ref().map_or(0, |(_, h)| *h),
     ));
 
     let composed_label = if let Some(wc_mask_input) = webcam_inputs {
@@ -1128,7 +1141,7 @@ fn build_export_args_with_encoder(
         fc.push(format!("[{wc_mask_input}:v]format=gray[wc_mask]"));
         fc.push("[wc_raw][wc_mask]alphamerge[wc_bubble]".into());
         fc.push(format!(
-            "[comp0][wc_bubble]overlay={wx}:{wy}:eof_action=pass[comp1]"
+            "[comp0][wc_bubble]overlay={wx}:{wy}:eof_action=pass:ts_sync_mode=nearest[comp1]"
         ));
         "comp1"
     } else {
@@ -1380,15 +1393,28 @@ pub fn export_video_with_progress<F>(
     project: &VideoProject,
     opts: &ExportOptions,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<ExportResult, String>
 where
     F: FnMut(ExportProgress),
 {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    export_video_checked(project, opts, false, cancel, on_progress).map_err(|e| e.message())
+}
+
+/// Exports `project`, on the GPU when it can. The ffmpeg fallback runs when no GPU worker
+/// is installed or the worker found no usable GPU, but only after `accept_gaps` when the
+/// fallback would leave effects out ([`ExportFailure::NeedsConsent`] lists them).
+pub fn export_video_checked<F>(
+    project: &VideoProject,
+    opts: &ExportOptions,
+    accept_gaps: bool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut on_progress: F,
+) -> Result<ExportResult, ExportFailure>
+where
+    F: FnMut(ExportProgress),
+{
+    use std::sync::atomic::Ordering;
 
     if !Path::new(&project.video_path).exists() {
         return Err("source video file does not exist on disk".into());
@@ -1420,122 +1446,36 @@ where
     // (covers Share/Sharp/Showcase AND GIF so cursors, clicks, and zooms are never dropped).
     let resolved = opts.resolve(project);
     let project = &resolved;
+    let mut gpu_error = None;
     if let Some(worker) = find_gpu_render_worker() {
-        let proj_tmp =
-            std::env::temp_dir().join(format!("reaper-job-{}.json", Uuid::new_v4().simple()));
-        if let Ok(json) = serde_json::to_string(project) {
-            if write_private_file(&proj_tmp, json.as_bytes()).is_ok() {
-                let preset_name = match opts.preset {
-                    ExportPreset::Share => "share",
-                    ExportPreset::Showcase => "showcase",
-                    ExportPreset::Sharp => "sharp",
-                    ExportPreset::Gif => "gif",
-                };
-                let mut cmd = crate::capture::pdeathsig_command(&worker.to_string_lossy());
-                cmd.arg(&proj_tmp)
-                    .arg(&tmp_path)
-                    .arg(preset_name)
-                    .arg(opts.fps.clamp(24, 120).to_string())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped());
-                if opts.max_height.is_some() || opts.max_size_mb.is_some() {
-                    cmd.arg(opts.max_height.unwrap_or_default().to_string());
-                }
-                if let Some(limit) = opts.max_size_mb {
-                    cmd.arg(limit.to_string());
-                }
-                if let Some(h) = opts.canvas_height {
-                    cmd.arg("--canvas-height").arg(h.to_string());
-                }
-                if let Some(bps) = opts.video_bitrate {
-                    cmd.arg("--bitrate").arg(bps.to_string());
-                }
-                let mut child = match cmd.spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = fs::remove_file(&proj_tmp);
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("failed to launch reaper-render: {e}"));
-                    }
-                };
-                let child_pid = child.id();
-                let done = Arc::new(AtomicBool::new(false));
-                let watcher_done = Arc::clone(&done);
-                let watcher_cancel = Arc::clone(cancel);
-                let watcher = std::thread::spawn(move || {
-                    while !watcher_done.load(Ordering::Relaxed) {
-                        if watcher_cancel.load(Ordering::Relaxed) {
-                            if let Ok(raw) = i32::try_from(child_pid) {
-                                if let Some(pid) = rustix::process::Pid::from_raw(raw) {
-                                    let _ = rustix::process::kill_process(
-                                        pid,
-                                        rustix::process::Signal::TERM,
-                                    );
-                                }
-                            }
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
+        match run_gpu_worker(&worker, project, opts, &tmp_path, cancel, &mut on_progress)? {
+            WorkerOutcome::Rendered => {
+                let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
+                on_progress(ExportProgress {
+                    frame: 1,
+                    total_frames: 1,
+                    percent: 100.0,
+                    elapsed_ms: 0,
+                    eta_ms: Some(0),
+                    stage: "done".into(),
+                    bytes: size,
                 });
-                let mut last_err = String::new();
-                if let Some(stderr) = child.stderr.take() {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if let Some(payload) = line.strip_prefix("REAPER_PROGRESS ") {
-                            if let Ok(progress) = serde_json::from_str::<ExportProgress>(payload) {
-                                on_progress(progress);
-                            }
-                        } else if !line.trim().is_empty() {
-                            last_err = line;
-                        }
-                    }
-                }
-                let status = child.wait();
-                done.store(true, Ordering::Relaxed);
-                let _ = watcher.join();
-                let _ = fs::remove_file(&proj_tmp);
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(EXPORT_CANCELLED.into());
-                }
-                match status {
-                    Ok(st) if st.success() && tmp_path.exists() => {
-                        let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
-                        on_progress(ExportProgress {
-                            frame: 1,
-                            total_frames: 1,
-                            percent: 100.0,
-                            elapsed_ms: 0,
-                            eta_ms: Some(0),
-                            stage: "done".into(),
-                            bytes: size,
-                        });
-                        return Ok(ExportResult {
-                            output_path: out_path.to_string_lossy().into_owned(),
-                            size_bytes: size,
-                            preset: opts.preset,
-                        });
-                    }
-                    Ok(_) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        let tail = if last_err.is_empty() {
-                            "reaper-render exited with an error"
-                        } else {
-                            last_err.as_str()
-                        };
-                        return Err(format!("reaper-render failed: {tail}"));
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("reaper-render wait failed: {e}"));
-                    }
-                }
+                return Ok(ExportResult {
+                    output_path: out_path.to_string_lossy().into_owned(),
+                    size_bytes: size,
+                    preset: opts.preset,
+                    fallback: false,
+                });
             }
+            WorkerOutcome::Unavailable(reason) => gpu_error = Some(reason),
+            WorkerOutcome::Skipped => {}
         }
     }
 
+    let gaps = fallback_gaps(project, telemetry_of(project).as_ref());
+    if !gaps.is_empty() && !accept_gaps {
+        return Err(ExportFailure::NeedsConsent { gpu_error, gaps });
+    }
     render_with_ffmpeg(project, opts, &tmp_path, cancel)?;
 
     let size = publish_video_export(&tmp_path, &out_path, size_limit)?;
@@ -1543,6 +1483,7 @@ where
         output_path: out_path.to_string_lossy().into_owned(),
         size_bytes: size,
         preset: opts.preset,
+        fallback: true,
     })
 }
 
@@ -1751,12 +1692,142 @@ fn render_follow_source(
         .arg(graph_path)
         .args(["-map", "[follow]", "-c:v", "ffv1", "-level", "3", "-an"])
         .arg(output);
-    let result = run_cancellable(&mut cmd, cancel)
+    let result = run_cancellable(&mut cmd, cancel, None)
         .map_err(|error| cancelled_or(error, output, "monitor transition render failed"))?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).trim().to_owned());
     }
     Ok(())
+}
+
+enum WorkerOutcome {
+    Rendered,
+    /// The worker found no usable GPU; the reason, for the person exporting.
+    Unavailable(String),
+    /// The job could not be handed to the worker; the fallback takes it.
+    Skipped,
+}
+
+/// Runs the GPU worker on `project`, writing `tmp_path`.
+fn run_gpu_worker<F>(
+    worker: &Path,
+    project: &VideoProject,
+    opts: &ExportOptions,
+    tmp_path: &Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_progress: &mut F,
+) -> Result<WorkerOutcome, ExportFailure>
+where
+    F: FnMut(ExportProgress),
+{
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let proj_tmp =
+        std::env::temp_dir().join(format!("reaper-job-{}.json", Uuid::new_v4().simple()));
+    if let Ok(json) = serde_json::to_string(project) {
+        if write_private_file(&proj_tmp, json.as_bytes()).is_ok() {
+            let preset_name = match opts.preset {
+                ExportPreset::Share => "share",
+                ExportPreset::Showcase => "showcase",
+                ExportPreset::Sharp => "sharp",
+                ExportPreset::Gif => "gif",
+            };
+            let mut cmd = crate::capture::pdeathsig_command(&worker.to_string_lossy());
+            cmd.arg(&proj_tmp)
+                .arg(tmp_path)
+                .arg(preset_name)
+                .arg(opts.fps.clamp(24, 120).to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            if opts.max_height.is_some() || opts.max_size_mb.is_some() {
+                cmd.arg(opts.max_height.unwrap_or_default().to_string());
+            }
+            if let Some(limit) = opts.max_size_mb {
+                cmd.arg(limit.to_string());
+            }
+            if let Some(h) = opts.canvas_height {
+                cmd.arg("--canvas-height").arg(h.to_string());
+            }
+            if let Some(bps) = opts.video_bitrate {
+                cmd.arg("--bitrate").arg(bps.to_string());
+            }
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = fs::remove_file(&proj_tmp);
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(format!("failed to launch reaper-render: {e}").into());
+                }
+            };
+            let child_pid = child.id();
+            let done = Arc::new(AtomicBool::new(false));
+            let watcher_done = Arc::clone(&done);
+            let watcher_cancel = Arc::clone(cancel);
+            let watcher = std::thread::spawn(move || {
+                while !watcher_done.load(Ordering::Relaxed) {
+                    if watcher_cancel.load(Ordering::Relaxed) {
+                        if let Ok(raw) = i32::try_from(child_pid) {
+                            if let Some(pid) = rustix::process::Pid::from_raw(raw) {
+                                let _ = rustix::process::kill_process(
+                                    pid,
+                                    rustix::process::Signal::TERM,
+                                );
+                            }
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+            let mut last_err = String::new();
+            if let Some(stderr) = child.stderr.take() {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(payload) = line.strip_prefix("REAPER_PROGRESS ") {
+                        if let Ok(progress) = serde_json::from_str::<ExportProgress>(payload) {
+                            on_progress(progress);
+                        }
+                    } else if !line.trim().is_empty() {
+                        last_err = line;
+                    }
+                }
+            }
+            let status = child.wait();
+            done.store(true, Ordering::Relaxed);
+            let _ = watcher.join();
+            let _ = fs::remove_file(&proj_tmp);
+            if cancel.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(tmp_path);
+                return Err(EXPORT_CANCELLED.into());
+            }
+            match status {
+                Ok(st) if st.success() && tmp_path.exists() => {
+                    return Ok(WorkerOutcome::Rendered);
+                }
+                Ok(st) => {
+                    let _ = fs::remove_file(tmp_path);
+                    let tail = if last_err.is_empty() {
+                        "reaper-render exited with an error"
+                    } else {
+                        last_err.as_str()
+                    };
+                    if st.code() != Some(GPU_UNAVAILABLE_EXIT) {
+                        return Err(format!("reaper-render failed: {tail}").into());
+                    }
+                    return Ok(WorkerOutcome::Unavailable(tail.to_string()));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(format!("reaper-render wait failed: {e}").into());
+                }
+            }
+        }
+    }
+    Ok(WorkerOutcome::Skipped)
 }
 
 /// The fallback when no Vulkan worker is installed: one ffmpeg filtergraph with the same
@@ -1786,14 +1857,21 @@ pub fn render_with_ffmpeg(
             return Err("all footage is cut; nothing left to export".into());
         }
         let mix = assets.dir.join("studio-audio.opus");
-        reaper_audio::render_studio_mix_with_tracks(
+        reaper_audio::render_studio_mix_cancellable(
             source,
             &edl,
             &owned_mix,
             &project.audio_tracks,
             &mix,
+            cancel,
         )
-        .map_err(|e| format!("rendering Studio audio mix: {e}"))?;
+        .map_err(|e| {
+            if cancel.load(Ordering::Relaxed) {
+                EXPORT_CANCELLED.to_string()
+            } else {
+                format!("rendering Studio audio mix: {e}")
+            }
+        })?;
         Some(mix)
     } else {
         None
@@ -1829,8 +1907,14 @@ pub fn render_with_ffmpeg(
     if cancel.load(Ordering::Relaxed) {
         return Err(EXPORT_CANCELLED.into());
     }
-    let mut out = run_cancellable(Command::new("ffmpeg").args(&args), cancel)
-        .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg failed"))?;
+    let cursor = |out: &mut dyn std::io::Write| feed_cursor_layer(&assets, out);
+    let feed: Option<Feed<'_>> = assets.plan.draws_cursor().then_some(&cursor);
+    let mut out = run_cancellable(
+        crate::capture::pdeathsig_command("ffmpeg").args(&args),
+        cancel,
+        feed,
+    )
+    .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg failed"))?;
 
     if !out.status.success() && opts.preset != ExportPreset::Gif {
         let _ = fs::remove_file(tmp_path);
@@ -1843,8 +1927,12 @@ pub fn render_with_ffmpeg(
             mixed_audio.as_deref(),
             true,
         )?;
-        out = run_cancellable(Command::new("ffmpeg").args(&sw_args), cancel)
-            .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg fallback failed"))?;
+        out = run_cancellable(
+            crate::capture::pdeathsig_command("ffmpeg").args(&sw_args),
+            cancel,
+            feed,
+        )
+        .map_err(|e| cancelled_or(e, tmp_path, "ffmpeg fallback failed"))?;
     }
 
     if !out.status.success() {
@@ -1872,52 +1960,82 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write_all(bytes)
 }
 
+/// Streams one frame-sized layer per output frame into a child's stdin.
+type Feed<'a> = &'a (dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Sync);
+
 fn run_cancellable(
     cmd: &mut Command,
     cancel: &std::sync::atomic::AtomicBool,
+    feed: Option<Feed<'_>>,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     use std::process::Stdio;
     use std::sync::atomic::Ordering;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if feed.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
     let stderr = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut buf);
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        if let (Some(feed), Some(mut pipe)) = (feed, stdin) {
+            // A closed pipe means ffmpeg stopped reading (done, failed or cancelled).
+            scope.spawn(move || {
+                let _ = feed(&mut pipe);
+            });
         }
-        buf
-    });
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stderr = reader.join().unwrap_or_default();
-                return Ok(std::process::Output {
-                    status,
-                    stdout: Vec::new(),
-                    stderr,
-                });
-            }
-            Ok(None) if cancel.load(Ordering::Relaxed) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(EXPORT_CANCELLED.into());
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(e.to_string());
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(std::process::Output {
+                        status,
+                        stdout: Vec::new(),
+                        stderr: reader.join().unwrap_or_default(),
+                    });
+                }
+                Ok(None) if cancel.load(Ordering::Relaxed) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(EXPORT_CANCELLED.into());
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.to_string());
+                }
             }
         }
+    })
+}
+
+/// Writes the cursor layer for every output frame of `assets.plan`.
+fn feed_cursor_layer(assets: &ExportAssets, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    let plan = &assets.plan;
+    let mut layer = crate::cursor_paint::CursorLayer::new(
+        assets.frame_w,
+        assets.frame_h,
+        [f64::from(assets.frame_x), f64::from(assets.frame_y)],
+    );
+    for n in 0..plan.total_frames() {
+        let frame = plan.frame(n);
+        layer.paint(plan.cursor_pose(&frame).as_ref(), n);
+        out.write_all(&layer.pixels)?;
     }
+    out.flush()
 }
 
 fn cancelled_or(err: String, tmp_path: &Path, context: &str) -> String {
@@ -1980,7 +2098,7 @@ fn find_gpu_render_worker() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::project::{BackdropConfig, FrameStyle, SpeedRamp, VideoTrimRange, WebcamConfig};
-    use crate::telemetry::EasingStyle;
+    use crate::telemetry::{EasingStyle, ZoomKeyframe};
 
     #[test]
     fn export_options_default_to_no_size_limit() -> serde_json::Result<()> {
@@ -2020,6 +2138,8 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
+            camera_parts: Vec::new(),
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
@@ -2096,7 +2216,15 @@ mod tests {
         assert!(args.contains(&"hevc_nvenc".to_string()));
         assert!(fc.contains("alphamerge"));
         assert!(fc.contains("overlay=48:48"));
-        assert!(fc.contains("eval=frame"));
+        let view = fs::read_to_string(assets.view_commands.as_ref().unwrap()).unwrap();
+        assert!(
+            fc.contains("sendcmd=f=") && fc.contains("crop@view="),
+            "{fc}"
+        );
+        assert!(
+            view.lines().any(|l| l.contains("crop@view w round(iw*0.")),
+            "{view}"
+        );
         assert!(fc.contains("atempo=2.0,atempo=1.2500"));
 
         let opts = ExportOptions {
@@ -2141,6 +2269,8 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
+            camera_parts: Vec::new(),
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
@@ -2260,6 +2390,8 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
+            camera_parts: Vec::new(),
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
@@ -2348,6 +2480,8 @@ mod tests {
             poster_path: None,
             webcam_path: None,
             webcam_offset_ms: None,
+            preview_video: None,
+            camera_parts: Vec::new(),
             camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
@@ -2460,7 +2594,18 @@ mod tests {
         assert!(fc.contains("atrim=start=4.000:end=8.000,asetpts=PTS-STARTPTS,atempo=2.0,atempo=2.0,atempo=2.0000[as"));
         assert!(fc.contains("concat=n=4:v=0:a=1[aout]"));
         assert!(!fc.contains("[acut]"));
-        assert!(fc.contains("between(t,3.000,3.500)"), "{fc}");
+        // The zoom covers source 4-8 s, which the cut and the 8x ramp put at 3.0-3.5 s.
+        let view = fs::read_to_string(assets.view_commands.as_ref().unwrap()).unwrap();
+        let zoomed: Vec<f64> = view
+            .lines()
+            .filter(|l| !l.contains("w round(iw*1.0000000)"))
+            .map(|l| l.split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        assert!(!zoomed.is_empty(), "{view}");
+        assert!(
+            zoomed.iter().all(|t| (2.99..3.51).contains(t)),
+            "zoom commands outside 3.0-3.5 s: {zoomed:?}"
+        );
         assert_eq!(
             args.iter()
                 .skip_while(|a| *a != "-t")
@@ -2745,6 +2890,70 @@ mod tests {
         assert!(field(&top, "MarginV") * play_px >= safe.y, "{top}");
         let top_free = subtitle_force_style(&style("top"), &at(None, None));
         assert!(field(&top_free, "MarginV") < field(&top, "MarginV"));
+    }
+
+    fn fake_worker(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_worker_without_a_gpu_hands_over_and_other_failures_do_not() {
+        let dir = std::env::temp_dir().join(format!("reaper-route-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let proj = fixture_project("/tmp/in.mp4");
+        let opts: ExportOptions = serde_json::from_str(r#"{"preset":"share"}"#).unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out = dir.join("out.mp4");
+        let run = |worker: &Path| run_gpu_worker(worker, &proj, &opts, &out, &cancel, &mut |_| {});
+        let no_gpu = fake_worker(
+            &dir,
+            "no-gpu",
+            &format!(
+                "echo 'Error: no usable GPU: no Vulkan adapter' >&2; exit {GPU_UNAVAILABLE_EXIT}"
+            ),
+        );
+        let handed_over = matches!(
+            run(&no_gpu),
+            Ok(WorkerOutcome::Unavailable(reason)) if reason.contains("no Vulkan adapter")
+        );
+        assert!(handed_over, "a missing GPU should hand the export over");
+        let broken = fake_worker(
+            &dir,
+            "broken",
+            "echo 'Error: source is unreadable' >&2; exit 1",
+        );
+        assert_eq!(
+            run(&broken).err(),
+            Some(ExportFailure::Failed(
+                "reaper-render failed: Error: source is unreadable".into()
+            ))
+        );
+        let good = fake_worker(&dir, "good", "echo done > \"$2\"");
+        assert!(matches!(run(&good), Ok(WorkerOutcome::Rendered)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_fallback_names_what_it_leaves_out() {
+        let mut proj = fixture_project("/tmp/in.mp4");
+        assert!(fallback_gaps(&proj, None).is_empty());
+        proj.frame.tilt = 0.4;
+        proj.backdrop.halftone = true;
+        let gaps = fallback_gaps(&proj, None);
+        let ids: Vec<&str> = gaps.iter().map(|g| g.id).collect();
+        assert_eq!(ids, ["tilt", "halftone"]);
+        let failure = ExportFailure::NeedsConsent {
+            gpu_error: None,
+            gaps,
+        };
+        assert_eq!(
+            failure.message(),
+            "Exporting without the GPU would leave out: 3D tilt, Halftone backdrop"
+        );
     }
 
     #[test]

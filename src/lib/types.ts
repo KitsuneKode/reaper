@@ -14,6 +14,11 @@ export interface ExportOptions {
   video_bitrate?: number;
   watermark?: boolean;
 }
+/** An effect the CPU fallback exporter can't draw. */
+export interface FallbackGap {
+  id: string;
+  label: string;
+}
 export type AnnotationTool =
   | "select"
   | "arrow"
@@ -210,6 +215,7 @@ export interface MonitorTrack {
   video_path: string;
   proxy_path?: string | null;
   first_frame_offset_ms?: number | null;
+  lost_at_ms?: number | null;
 }
 
 export interface MonitorSwitch {
@@ -329,6 +335,16 @@ export interface CameraSync {
   pauses?: { screen_ms: number; paused_ms: number }[];
 }
 
+/** The studio's playback file: the screen with the camera packed beside it on one clock. */
+export interface PreviewVideo {
+  path: string;
+  width: number;
+  height: number;
+  /** x, y, width, height of each region in the packed frame. */
+  screen: [number, number, number, number];
+  camera: [number, number, number, number];
+}
+
 export interface VideoProject {
   kind: "video";
   id: string;
@@ -341,6 +357,8 @@ export interface VideoProject {
   poster_path?: string | null;
   webcam_path?: string | null;
   camera_sync?: CameraSync | null;
+  preview_video?: PreviewVideo | null;
+  camera_parts?: string[];
   telemetry_path?: string | null;
   cursor_baked_in?: boolean;
   audio_tracks?: string[];

@@ -1,5 +1,5 @@
-import { editSegments } from "../../lib/spring";
-import type { VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
+import { editSegments, speedAtSourceMs } from "../../lib/spring";
+import type { MonitorTrack, VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
 import { FILM_FRAMES, FILM_TRACK_H, SPEEDS, TL_ZOOM_MAX, TL_ZOOM_MIN, WAVE_H } from "./constants";
 
@@ -135,6 +135,52 @@ export function reverseTarget(ms: number, cuts: [number, number][]): number {
     if (ms >= start && ms < end) return Math.max(0, start - 1);
   }
   return ms;
+}
+
+/** Where reverse playback lands after `dtMs` of wall time, at the speed under the playhead. */
+export function reverseStepTarget(
+  playheadMs: number,
+  dtMs: number,
+  shuttleRate: number,
+  trim: VideoTrimRange,
+): number {
+  return reverseTarget(
+    playheadMs - dtMs * shuttleRate * speedAtSourceMs(playheadMs, trim),
+    trim.cuts,
+  );
+}
+
+export const MAX_MEDIA_RATE = 16;
+
+/** The media element rate: the speed under the playhead, doubled while held, times the shuttle. */
+export function mediaPlaybackRate(
+  speed: number,
+  holdRate: number | null,
+  shuttle: { dir: number; rate: number },
+): number {
+  const base = speed * (holdRate ?? 1);
+  return Math.min(MAX_MEDIA_RATE, shuttle.dir > 0 ? base * shuttle.rate : base);
+}
+
+export const MIX_NUDGE_MS = 15;
+export const MIX_RESEEK_MS = 80;
+export const MIX_NUDGE = 0.02;
+
+/** How the voice-over mix catches up when it drifts from the picture (`driftMs` = mix − picture). */
+export function mixDriftCorrection(driftMs: number): { reseek: boolean; factor: number } {
+  const off = Math.abs(driftMs);
+  if (off > MIX_RESEEK_MS) return { reseek: true, factor: 1 };
+  if (off > MIX_NUDGE_MS)
+    return { reseek: false, factor: driftMs > 0 ? 1 - MIX_NUDGE : 1 + MIX_NUDGE };
+  return { reseek: false, factor: 1 };
+}
+
+/** A monitor track's own clock for a source time; a track that started late holds its first frame. */
+export function monitorTrackMs(
+  sourceMs: number,
+  track: Pick<MonitorTrack, "first_frame_offset_ms"> | null | undefined,
+): number {
+  return Math.max(0, sourceMs - (track?.first_frame_offset_ms ?? 0));
 }
 
 export function nextShuttle(
