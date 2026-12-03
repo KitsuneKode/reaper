@@ -9,7 +9,7 @@ import {
 import { chapterTitleAt, formatTimecode } from "../../lib/spring";
 import { drawVideoComposite, outputGeometry } from "../composite";
 import { HOVER_W } from "./constants";
-import { clampTimelineZoom, wheelZoomAnchor } from "./timeline";
+import { clampTimelineZoom, wheelZoomAnchor, zoomToFit } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
 
 export function useTrackLayout(player: VideoPlayer) {
@@ -59,6 +59,21 @@ export function useTrackLayout(player: VideoPlayer) {
 
   const setTimelineZoom = useCallback((z: number) => applyZoom(z, "playhead"), [applyZoom]);
 
+  const fitTimelineTo = useCallback(
+    (startMs: number, endMs: number) => {
+      const total = Math.max(1, projectRef.current.duration_ms);
+      const sc = tlScrollRef.current;
+      const anchor = { frac: (startMs + endMs) / 2 / total, offset: (sc?.clientWidth ?? 0) / 2 };
+      const next = zoomToFit(startMs, endMs, total, tlZoomRef.current);
+      if (next !== tlZoomRef.current) {
+        applyZoom(next, anchor);
+      } else if (sc) {
+        sc.scrollLeft = Math.max(0, anchor.frac * trackWidthRef.current - anchor.offset);
+      }
+    },
+    [applyZoom, projectRef, tlScrollRef, tlZoomRef, trackWidthRef],
+  );
+
   useEffect(() => {
     const sc = tlScrollRef.current;
     if (!sc) return;
@@ -96,7 +111,7 @@ export function useTrackLayout(player: VideoPlayer) {
     [projectRef],
   );
 
-  return { tracksRef, trackWidth, tlZoom, setTimelineZoom, msAtClientX };
+  return { tracksRef, trackWidth, tlZoom, setTimelineZoom, fitTimelineTo, msAtClientX };
 }
 
 export function useTimelineHover(player: VideoPlayer, msAtClientX: (clientX: number) => number) {

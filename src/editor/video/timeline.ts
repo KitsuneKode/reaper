@@ -117,6 +117,58 @@ export function clampTimelineZoom(z: number): number {
   return Math.max(TL_ZOOM_MIN, Math.min(TL_ZOOM_MAX, Math.round(z * 4) / 4));
 }
 
+/** Closer than this, two ranges' centres would share one hit target. */
+export const DENSE_RANGE_PX = 12;
+/** A group never grows wider than this, so it zooms to where it was pressed. */
+export const RANGE_GROUP_MAX_PX = 96;
+
+export interface RangeGroup<T> {
+  items: T[];
+  startMs: number;
+  endMs: number;
+}
+
+/**
+ * Chains ranges whose centres sit within `minGapPx` of the previous one at this scale, so a
+ * dense run becomes one target no wider than `maxPx`. A lone range stays a group of one;
+ * timestamps are untouched.
+ */
+export function groupDenseRanges<T extends { start_ms: number; end_ms: number }>(
+  ranges: readonly T[],
+  pxPerMs: number,
+  minGapPx = DENSE_RANGE_PX,
+  maxPx = RANGE_GROUP_MAX_PX,
+): RangeGroup<T>[] {
+  const sorted = ranges.toSorted((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  const groups: RangeGroup<T>[] = [];
+  let lastCentre = Number.NEGATIVE_INFINITY;
+  for (const r of sorted) {
+    const centre = ((r.start_ms + r.end_ms) / 2) * pxPerMs;
+    const cur = groups.at(-1);
+    const fits = cur && (Math.max(cur.endMs, r.end_ms) - cur.startMs) * pxPerMs <= maxPx;
+    if (cur && fits && centre - lastCentre < minGapPx) {
+      cur.items.push(r);
+      cur.startMs = Math.min(cur.startMs, r.start_ms);
+      cur.endMs = Math.max(cur.endMs, r.end_ms);
+    } else {
+      groups.push({ items: [r], startMs: r.start_ms, endMs: r.end_ms });
+    }
+    lastCentre = centre;
+  }
+  return groups;
+}
+
+/** The zoom that frames `startMs..endMs`, and always at least doubles so each press gets closer. */
+export function zoomToFit(
+  startMs: number,
+  endMs: number,
+  totalMs: number,
+  current: number,
+): number {
+  const span = Math.max(1, endMs - startMs);
+  return clampTimelineZoom(Math.max(current * 2, totalMs / (span * 1.4)));
+}
+
 export function steppedTimelineZoom(z: number, dir: 1 | -1, factor = 1.5): number {
   return clampTimelineZoom(dir > 0 ? z * factor : z / factor);
 }

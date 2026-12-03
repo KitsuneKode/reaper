@@ -10,6 +10,7 @@ import {
   filmTiles,
   filmTileWidth,
   filmTimes,
+  groupDenseRanges,
   isTrimDirty,
   nextSpeed,
   pctOf,
@@ -18,6 +19,7 @@ import {
   silenceSummary,
   snapTargetsOf,
   tickStep,
+  zoomToFit,
   timelineZoomLabel,
   trimmedDurationMs,
 } from "../src/editor/video/timeline";
@@ -226,5 +228,45 @@ describe("quiet spans and range drags", () => {
     expect(targets).toContain(1_234);
     for (const z of p.zooms) expect(targets).toContain(z.end_ms);
     expect(targets).toEqual(targets.toSorted((a, b) => a - b));
+  });
+});
+
+const range = (start_ms: number, end_ms: number) => ({ start_ms, end_ms });
+
+describe("dense zoom ranges", () => {
+  test("ranges whose centres sit closer than 12 px share one target and keep their times", () => {
+    const ranges = [
+      range(0, 2_000),
+      range(500, 2_500),
+      range(1_000, 3_000),
+      range(200_000, 202_000),
+    ];
+    const groups = groupDenseRanges(ranges, 1280 / 7_200_000);
+    expect(groups.map((g) => g.items.length)).toEqual([3, 1]);
+    expect(groups[0]).toMatchObject({ startMs: 0, endMs: 3_000 });
+    expect(groups[0]?.items).toEqual(ranges.slice(0, 3));
+  });
+
+  test("a long dense run splits into groups no wider than 96 px", () => {
+    const total = 7_200_000;
+    const ranges = Array.from({ length: 247 }, (_, i) =>
+      range((i * total) / 247, (i * total) / 247 + 17_000),
+    );
+    const pxPerMs = 1100 / total;
+    const groups = groupDenseRanges(ranges, pxPerMs);
+    expect(groups.length).toBeGreaterThan(8);
+    expect(groups.flatMap((g) => g.items)).toEqual(ranges);
+    for (const g of groups) expect((g.endMs - g.startMs) * pxPerMs).toBeLessThanOrEqual(96);
+  });
+
+  test("at editing scale every range is its own target again", () => {
+    const ranges = [range(0, 2_000), range(500, 2_500), range(1_000, 3_000)];
+    expect(groupDenseRanges(ranges, 1280 / 20_000).every((g) => g.items.length === 1)).toBe(true);
+  });
+
+  test("zooming to a group frames it and always moves closer", () => {
+    expect(zoomToFit(0, 3_000, 7_200_000, 1)).toBe(8);
+    expect(zoomToFit(0, 50_000, 100_000, 1)).toBe(2);
+    expect(zoomToFit(0, 90_000, 100_000, 3)).toBe(6);
   });
 });
