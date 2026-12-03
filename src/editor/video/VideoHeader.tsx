@@ -108,15 +108,17 @@ export function VideoHeader({
           </Button>
         </Hint>
         <Separator orientation="vertical" className="ve-sep ve-hide-sm" />
-        <ExportControls
-          project={project}
-          preset={exportPreset}
-          social={social}
-          onPresetChange={onExportPresetChange}
-          onFlushSave={onFlushSave}
-          onNote={onNote}
-          onExported={onExported}
-        />
+        <span className="contents" data-tour="export">
+          <ExportControls
+            project={project}
+            preset={exportPreset}
+            social={social}
+            onPresetChange={onExportPresetChange}
+            onFlushSave={onFlushSave}
+            onNote={onNote}
+            onExported={onExported}
+          />
+        </span>
       </div>
     </header>
   );

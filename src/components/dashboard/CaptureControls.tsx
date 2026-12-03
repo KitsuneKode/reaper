@@ -56,7 +56,7 @@ function IdleControls(props: CaptureControlsProps) {
           {record ? <Camera strokeWidth={1.75} /> : <Video strokeWidth={1.75} />}
         </Button>
       </Hint>
-      <div className="capture-split">
+      <div className="capture-split" data-tour="record">
         <Button
           className="rounded-r-none"
           disabled={busy}

@@ -22,7 +22,7 @@ function LibrarySearch({
 }: Pick<LibraryHeaderProps, "space" | "query" | "onQueryChange" | "searchRef">) {
   const video = space === "video";
   return (
-    <label className="lib-search">
+    <label className="lib-search" data-tour="search">
       <Search strokeWidth={1.75} aria-hidden="true" />
       <span className="sr-only">Search {video ? "recordings" : "screenshots and their text"}</span>
       <input

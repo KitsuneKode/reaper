@@ -28,7 +28,13 @@ export const VideoInspector = memo(function VideoInspector({
   context,
 }: VideoInspectorProps) {
   return (
-    <aside className="ve-inspector" id="ve-inspector" aria-label="Inspector" inert={!visible}>
+    <aside
+      className="ve-inspector"
+      id="ve-inspector"
+      data-tour="inspector"
+      aria-label="Inspector"
+      inert={!visible}
+    >
       <Tabs
         className="ve-inspector-inner gap-0"
         value={tab}

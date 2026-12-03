@@ -1353,6 +1353,141 @@
     }
   }
 
+  .tour {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+  }
+
+  .tour-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--scrim);
+  }
+
+  .tour-spot {
+    position: fixed;
+    border-radius: var(--r-card);
+    box-shadow:
+      0 0 0 2px var(--primary-line),
+      0 0 0 9999px var(--scrim);
+    transition:
+      left var(--dur-base) var(--ease-out),
+      top var(--dur-base) var(--ease-out),
+      width var(--dur-base) var(--ease-out),
+      height var(--dur-base) var(--ease-out);
+  }
+
+  .tour-card {
+    position: fixed;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 14px 14px 12px;
+    border-radius: var(--r-card);
+    background: var(--elevated);
+    box-shadow: var(--elev-pop);
+    color: var(--ink-1);
+    pointer-events: auto;
+    animation: tour-in var(--dur-base) var(--ease-out);
+  }
+
+  @keyframes tour-in {
+    from {
+      opacity: 0;
+      translate: 0 6px;
+    }
+  }
+
+  .tour-count {
+    margin: 0;
+    color: var(--ink-3);
+    font-size: var(--text-2xs);
+  }
+
+  .tour-title {
+    margin: 0;
+    font-size: var(--text-sm);
+    font-weight: 500;
+  }
+
+  .tour-body {
+    margin: 0;
+    color: var(--ink-2);
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
+  }
+
+  .tour-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .tour-hint {
+    display: inline-flex;
+    gap: 2px;
+    margin-right: auto;
+    color: var(--ink-3);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tour-card {
+      animation: none;
+    }
+
+    .tour-spot {
+      transition: none;
+    }
+  }
+
+  .keys-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 20px 28px;
+    max-height: min(70vh, 640px);
+    overflow-y: auto;
+  }
+
+  .keys-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .keys-title {
+    margin: 0 0 2px;
+    color: var(--ink-3);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .keys-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .keys-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: var(--text-sm);
+  }
+
+  .keys-label {
+    min-width: 0;
+    color: var(--ink-2);
+  }
+
   .rec-card,
   .shot-card {
     content-visibility: auto;

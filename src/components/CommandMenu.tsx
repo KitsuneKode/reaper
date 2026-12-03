@@ -1,9 +1,11 @@
 import {
   Camera,
   Circle,
+  Compass,
   Film,
   FolderOpen,
   Image as ImageIcon,
+  Keyboard,
   LayoutGrid,
   Moon,
   Square,
@@ -46,6 +48,8 @@ export interface CommandActions {
   onThemeChange: (theme: ThemeMode) => void;
   onExport: (id: string, preset: ExportPreset) => void;
   onRevealFolder: (space: LibrarySpace) => void;
+  onShowShortcuts: () => void;
+  onShowTour: () => void;
 }
 
 export interface CommandMenuProps extends CommandActions {
@@ -143,6 +147,18 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
             <CommandItem onSelect={run(() => props.onThemeChange(dark ? "light" : "dark"))}>
               {dark ? <Sun /> : <Moon />}
               {dark ? "Use light appearance" : "Use dark appearance"}
+            </CommandItem>
+          </CommandGroup>
+          <CommandSeparator />
+          <CommandGroup heading="Help">
+            <CommandItem onSelect={run(props.onShowShortcuts)}>
+              <Keyboard />
+              Keyboard shortcuts
+              <CommandShortcut>?</CommandShortcut>
+            </CommandItem>
+            <CommandItem onSelect={run(props.onShowTour)}>
+              <Compass />
+              Show the tour
             </CommandItem>
           </CommandGroup>
         </CommandList>

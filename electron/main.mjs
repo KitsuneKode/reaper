@@ -17,6 +17,8 @@ const TOKEN_FILE = path.join(RUNTIME_DIR, "bridge.token");
 // Prefer native Wayland via Ozone with automatic fallback to XWayland
 app.commandLine.appendSwitch("ozone-platform-hint", "auto");
 app.commandLine.appendSwitch("enable-features", "UseOzonePlatform,WaylandWindowDecorations");
+app.commandLine.appendSwitch("enable-gpu-rasterization");
+app.commandLine.appendSwitch("enable-zero-copy");
 if (typeof app.setDesktopName === "function") {
   app.setDesktopName(`${DESKTOP_NAME}.desktop`);
 }
@@ -92,6 +94,7 @@ async function createWindow(projectId) {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      v8CacheOptions: "bypassHeatCheck",
     },
   });
 
