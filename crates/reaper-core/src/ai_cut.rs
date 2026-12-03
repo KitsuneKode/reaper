@@ -646,6 +646,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],

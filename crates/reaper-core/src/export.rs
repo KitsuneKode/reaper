@@ -853,6 +853,53 @@ pub fn prepare_export_assets(
     })
 }
 
+/// Reads `frames` output frames of a recording from `at_s`, the way the GPU export's
+/// decoders do: seek a little early, put `at_s` at zero, and let `fps` hold whichever frame
+/// was showing at each output moment. A held read repeats the frame showing at `at_s`.
+struct PlannedRead {
+    at_s: f64,
+    speed: f64,
+    frames: u64,
+    live: bool,
+}
+
+const READ_PREROLL_S: f64 = 0.5;
+
+impl PlannedRead {
+    fn filter(
+        &self,
+        args: &mut Vec<String>,
+        next_input: &mut usize,
+        path: &str,
+        fps: u32,
+        label: &str,
+    ) -> String {
+        let seek = (self.at_s - READ_PREROLL_S).max(0.0);
+        args.extend([
+            "-ss".into(),
+            format!("{seek:.6}"),
+            "-i".into(),
+            path.to_string(),
+        ]);
+        let input = *next_input;
+        *next_input += 1;
+        let offset = self.at_s - seek;
+        let (rate, take, hold) = if self.live {
+            (f64::from(fps) / self.speed.max(0.01), self.frames, 0)
+        } else {
+            (f64::from(fps), 1, self.frames.saturating_sub(1))
+        };
+        let tail = if hold > 0 {
+            format!(",tpad=stop_mode=clone:stop={hold}")
+        } else {
+            String::new()
+        };
+        format!(
+            "[{input}:v]setpts=PTS-{offset:.6}/TB,tpad=stop_mode=clone:stop=-1,fps={rate:.9}:start_time=0:round=up,trim=end_frame={take},setpts=N/{fps}/TB{tail}[{label}]"
+        )
+    }
+}
+
 fn to_even_px(v: f64) -> f64 {
     ((v / 2.0).round() * 2.0).max(2.0)
 }
@@ -898,12 +945,8 @@ fn build_export_args_with_encoder(
     if timed_segs.is_empty() {
         return Err("all footage is cut; nothing left to export".into());
     }
-    let has_ramps = edl.has_variable_speed();
-    let multi_seg = timed_segs.len() > 1 || has_ramps;
-    let single_start_s = timed_segs[0].0;
-    let single_dur_s = (timed_segs[0].1 - timed_segs[0].0).max(0.05);
-    let speed = timed_segs[0].2;
     let target_fps = target_fps(opts);
+    let plan = reaper_scene::FramePlan::new(&edl, target_fps);
 
     let out_duration_s = (edl.output_duration_ms as f64 / 1000.0).max(0.1);
     let mut args = vec![
@@ -917,84 +960,76 @@ fn build_export_args_with_encoder(
         "-i".into(),
         assets.backdrop_ppm.to_string_lossy().into_owned(),
     ];
-    if !multi_seg {
-        args.extend([
-            "-ss".into(),
-            format!("{single_start_s:.3}"),
-            "-t".into(),
-            format!("{single_dur_s:.3}"),
-        ]);
+    let mut fc = Vec::new();
+    let mut next_input = 1usize;
+    let mut concat_in = String::new();
+    for (i, seg) in plan.segments.iter().enumerate() {
+        let read = PlannedRead {
+            at_s: seg.start_ms as f64 / 1000.0,
+            speed: seg.speed,
+            frames: seg.end_frame - seg.first_frame,
+            live: true,
+        };
+        fc.push(read.filter(&mut args, &mut next_input, &project.video_path, target_fps, &format!("vs{i}")));
+        concat_in.push_str(&format!("[vs{i}]"));
     }
+    fc.push(format!(
+        "{concat_in}concat=n={}:v=1:a=0[vcut]",
+        plan.segments.len()
+    ));
+    let v_src_label = "vcut";
+    let mask_input = next_input;
     args.extend([
-        "-i".into(),
-        project.video_path.clone(),
         "-i".into(),
         assets.frame_mask_pgm.to_string_lossy().into_owned(),
     ]);
+    next_input += 1;
 
     let webcam_pair = project
         .webcam_path
         .as_ref()
         .zip(assets.webcam_mask_pgm.as_ref());
-    let has_webcam = webcam_pair.is_some();
+    let mut webcam_inputs = None;
     if let Some((webcam_path, mask_pgm)) = webcam_pair {
-        if !multi_seg {
-            args.extend([
-                "-ss".into(),
-                format!("{single_start_s:.3}"),
-                "-t".into(),
-                format!("{single_dur_s:.3}"),
-            ]);
+        let runs = reaper_scene::camera_runs(project.camera_sync.as_ref(), &plan);
+        let mut wcat = String::new();
+        for (i, run) in runs.iter().enumerate() {
+            let read = PlannedRead {
+                at_s: run.camera_ms / 1000.0,
+                speed: run.speed,
+                frames: run.frames(),
+                live: run.live,
+            };
+            fc.push(read.filter(&mut args, &mut next_input, webcam_path, target_fps, &format!("ws{i}")));
+            wcat.push_str(&format!("[ws{i}]"));
         }
-        args.extend([
-            "-i".into(),
-            webcam_path.clone(),
-            "-i".into(),
-            mask_pgm.to_string_lossy().into_owned(),
-        ]);
+        fc.push(format!("{wcat}concat=n={}:v=1:a=0[wcut]", runs.len()));
+        args.extend(["-i".into(), mask_pgm.to_string_lossy().into_owned()]);
+        webcam_inputs = Some(next_input);
+        next_input += 1;
     }
 
-    if let Some(path) = mixed_audio {
+    let mixed_input = mixed_audio.map(|path| {
         args.extend(["-i".into(), path.to_string_lossy().into_owned()]);
-    }
-    let watermark_input = 3 + 2 * usize::from(has_webcam) + usize::from(mixed_audio.is_some());
+        next_input += 1;
+        next_input - 1
+    });
+    let source_audio_input = (has_audio && mixed_audio.is_none()).then(|| {
+        args.extend(["-i".into(), project.video_path.clone()]);
+        next_input += 1;
+        next_input - 1
+    });
+    let watermark_input = next_input;
     if let Some((png, _)) = &assets.watermark {
         args.extend(["-i".into(), png.to_string_lossy().into_owned()]);
     }
-
-    let mut fc = Vec::new();
-    let v_src_label = if multi_seg {
-        let mut concat_in = String::new();
-        for (i, &(a, b, seg_speed)) in timed_segs.iter().enumerate() {
-            let pts_expr = if (seg_speed - 1.0).abs() > 0.01 {
-                format!("(PTS-STARTPTS)/{seg_speed:.4}")
-            } else {
-                "PTS-STARTPTS".into()
-            };
-            fc.push(format!(
-                "[1:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts={pts_expr}[vs{i}]"
-            ));
-            concat_in.push_str(&format!("[vs{i}]"));
-        }
-        fc.push(format!(
-            "{concat_in}concat=n={}:v=1:a=0[vcut]",
-            timed_segs.len()
-        ));
-        "vcut"
-    } else {
-        "1:v"
-    };
 
     let (scaled_w, scaled_h) = assets
         .follow
         .as_ref()
         .map_or((assets.frame_w, assets.frame_h), |f| (f.full_w, f.full_h));
-    let mut v_chain = vec![format!("scale={scaled_w}:{scaled_h}:flags=lanczos")];
-    if !multi_seg && (speed - 1.0).abs() > 0.01 {
-        v_chain.push(format!("setpts=(PTS-STARTPTS)/{speed:.4}"));
-    } else {
-        v_chain.push("setpts=PTS-STARTPTS".into());
-    }
+    let v_chain_head = format!("scale={scaled_w}:{scaled_h}:flags=lanczos");
+    let mut v_chain = vec![v_chain_head, "setpts=PTS-STARTPTS".into()];
     let mut zooms = project.zooms.clone();
     if let Some(follow) = &assets.follow {
         v_chain.push("format=rgba".into());
@@ -1035,7 +1070,7 @@ fn build_export_args_with_encoder(
 
     v_chain.push("format=rgba".into());
     fc.push(format!("[{v_src_label}]{}[fg]", v_chain.join(",")));
-    fc.push("[2:v]format=gray[mask]".into());
+    fc.push(format!("[{mask_input}:v]format=gray[mask]"));
     if edge_fade_s > 0.0 {
         let fade_out_st = (out_duration_s - edge_fade_s).max(0.0);
         fc.push(format!(
@@ -1060,39 +1095,16 @@ fn build_export_args_with_encoder(
         y = assets.frame_y,
     ));
 
-    let composed_label = if has_webcam {
+    let composed_label = if let Some(wc_mask_input) = webcam_inputs {
         let ww = assets.webcam_rect.w as u32;
         let wh = assets.webcam_rect.h as u32;
         let wx = assets.webcam_rect.x as i32;
         let wy = assets.webcam_rect.y as i32;
         let flip = if project.webcam.mirror { "hflip," } else { "" };
-        let wc_src = if multi_seg {
-            let mut wcat = String::new();
-            for (i, &(a, b, seg_speed)) in timed_segs.iter().enumerate() {
-                let pts_expr = if (seg_speed - 1.0).abs() > 0.01 {
-                    format!("(PTS-STARTPTS)/{seg_speed:.4}")
-                } else {
-                    "PTS-STARTPTS".into()
-                };
-                fc.push(format!(
-                    "[3:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts={pts_expr}[ws{i}]"
-                ));
-                wcat.push_str(&format!("[ws{i}]"));
-            }
-            fc.push(format!("{wcat}concat=n={}:v=1:a=0[wcut]", timed_segs.len()));
-            "wcut"
-        } else {
-            "3:v"
-        };
-        let w_pts = if !multi_seg && (speed - 1.0).abs() > 0.01 {
-            format!("setpts=(PTS-STARTPTS)/{speed:.4},")
-        } else {
-            "setpts=PTS-STARTPTS,".into()
-        };
         fc.push(format!(
-            "[{wc_src}]{w_pts}{flip}scale={ww}:{wh}:force_original_aspect_ratio=increase,crop={ww}:{wh},format=rgba[wc_raw]"
+            "[wcut]setpts=PTS-STARTPTS,{flip}scale={ww}:{wh}:force_original_aspect_ratio=increase,crop={ww}:{wh},format=rgba[wc_raw]"
         ));
-        fc.push("[4:v]format=gray[wc_mask]".into());
+        fc.push(format!("[{wc_mask_input}:v]format=gray[wc_mask]"));
         fc.push("[wc_raw][wc_mask]alphamerge[wc_bubble]".into());
         fc.push(format!(
             "[comp0][wc_bubble]overlay={wx}:{wy}:eof_action=pass[comp1]"
@@ -1176,12 +1188,13 @@ fn build_export_args_with_encoder(
     }
 
     let map_audio = (has_audio || mixed_audio.is_some()) && opts.preset != ExportPreset::Gif;
-    if map_audio && mixed_audio.is_some() {
-        let index = if has_webcam { 5 } else { 3 };
+    let multi_seg = timed_segs.len() > 1 || edl.has_variable_speed();
+    let speed = timed_segs[0].2;
+    if let Some(index) = mixed_input.filter(|_| map_audio) {
         fc.push(format!(
             "[{index}:a:0]apad=whole_dur={out_duration_s:.6},atrim=end={out_duration_s:.6}[aout]"
         ));
-    } else if map_audio {
+    } else if let Some(src) = source_audio_input.filter(|_| map_audio) {
         if multi_seg {
             let mut aconcat_in = String::new();
             for (i, &(a, b, seg_speed)) in timed_segs.iter().enumerate() {
@@ -1191,7 +1204,7 @@ fn build_export_args_with_encoder(
                     String::new()
                 };
                 fc.push(format!(
-                    "[1:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS{tempo}[as{i}]"
+                    "[{src}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS{tempo}[as{i}]"
                 ));
                 aconcat_in.push_str(&format!("[as{i}]"));
             }
@@ -1199,10 +1212,16 @@ fn build_export_args_with_encoder(
                 "{aconcat_in}concat=n={}:v=0:a=1[aout]",
                 timed_segs.len()
             ));
-        } else if (speed - 1.0).abs() > 0.01 {
-            fc.push(format!("[1:a]{}[aout]", build_atempo_chain(speed)));
         } else {
-            fc.push("[1:a]acopy[aout]".into());
+            let (a, b) = (timed_segs[0].0, timed_segs[0].1);
+            let tempo = if (speed - 1.0).abs() > 0.01 {
+                format!(",{}", build_atempo_chain(speed))
+            } else {
+                String::new()
+            };
+            fc.push(format!(
+                "[{src}:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS{tempo}[aout]"
+            ));
         }
     }
 
@@ -1730,6 +1749,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1849,6 +1869,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1907,7 +1928,8 @@ mod tests {
         let args = build_nvenc_export_args(&proj, &opts, Path::new("/tmp/out.mp4"), &assets, false)
             .unwrap();
         let ss_val = args.iter().skip_while(|a| *a != "-ss").nth(1).unwrap();
-        assert_eq!(ss_val, "1.000");
+        assert_eq!(ss_val, "0.500000");
+        assert!(filter_complex(&args).contains("[1:v]setpts=PTS-0.500000/TB"));
         assert_eq!(map_source_s_to_output_s(2.5, &[(1.0, 3.0)], 1.0), Some(1.5));
     }
 
@@ -1965,6 +1987,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -2051,6 +2074,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            camera_sync: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
