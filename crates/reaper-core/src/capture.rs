@@ -4433,8 +4433,13 @@ mod tests {
             .into_iter()
             .flat_map(|worker| worker.join().unwrap())
             .collect();
+        assert!(
+            failures.is_empty(),
+            "kept in {} for a look:\n{}",
+            base.display(),
+            failures.join("\n")
+        );
         let _ = fs::remove_dir_all(&base);
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
