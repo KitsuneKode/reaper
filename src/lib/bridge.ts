@@ -12,6 +12,7 @@ import type {
   RecordingStatus,
   ScreenshotProject,
   TelemetrySidecar,
+  ThemeMode,
   VideoProject,
 } from "./types";
 import type { BridgeExportEvent } from "./exportJobs";
@@ -250,6 +251,16 @@ export async function patchVideoRemote(
     method: "POST",
     body: JSON.stringify(patch),
   });
+}
+
+/** The desktop's light or dark mode, or null when it doesn't say or the bridge is away. */
+export async function fetchAppearance(): Promise<ThemeMode | null> {
+  try {
+    const { mode } = await httpJson<{ mode: ThemeMode | null }>("/api/appearance");
+    return mode === "dark" || mode === "light" ? mode : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchStatus(): Promise<RecordingStatus> {

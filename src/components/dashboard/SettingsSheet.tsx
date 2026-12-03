@@ -1,11 +1,11 @@
-import { Moon, Sun } from "lucide-react";
+import { Moon, Sun, SunMoon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { folderRevealTarget } from "../../lib/files";
-import type { ThemeMode } from "../../lib/types";
+import type { ThemePref } from "../../lib/types";
 import { type ChoiceOption, SegmentedControl } from "../fields";
 import { FolderHint } from "./LibraryParts";
 import { capabilityRows, engineSummary } from "./model";
@@ -16,7 +16,16 @@ type SettingsSheetProps = DashboardProps & {
   onOpenChange: (open: boolean) => void;
 };
 
-const THEME_OPTIONS: ChoiceOption<ThemeMode>[] = [
+const THEME_OPTIONS: ChoiceOption<ThemePref>[] = [
+  {
+    value: "auto",
+    label: (
+      <>
+        <SunMoon strokeWidth={1.75} />
+        Auto
+      </>
+    ),
+  },
   {
     value: "dark",
     label: (
@@ -72,15 +81,15 @@ function SheetSection({
   );
 }
 
-function AppearanceSection({ theme, onThemeChange }: DashboardProps) {
+function AppearanceSection({ themePref, onThemePrefChange }: DashboardProps) {
   return (
     <SheetSection title="Appearance">
       <div className="row">
         <span>Theme</span>
         <SegmentedControl
           label="Theme"
-          value={theme}
-          onChange={onThemeChange}
+          value={themePref}
+          onChange={onThemePrefChange}
           options={THEME_OPTIONS}
         />
       </div>

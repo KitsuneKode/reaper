@@ -1791,6 +1791,36 @@ fn json_ok<T: serde::Serialize>(
     }
 }
 
+fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+}
+
+fn theme_word(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "dark" => Some("dark"),
+        "light" => Some("light"),
+        _ => None,
+    }
+}
+
+/// The desktop's light or dark mode for the studio's Auto theme: the adapter's
+/// `reaper/appearance.json`, else kuwai's `kuwai/theme` word, the same order the overlay
+/// reads. None when neither says, and the studio then follows the system's colour scheme.
+fn desktop_appearance(state: &Path) -> Option<&'static str> {
+    let adapter = std::fs::read_to_string(state.join("reaper/appearance.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| v.get("mode")?.as_str().and_then(theme_word));
+    adapter.or_else(|| {
+        std::fs::read_to_string(state.join("kuwai/theme"))
+            .ok()
+            .and_then(|text| theme_word(&text))
+    })
+}
+
 fn resolve_dist_dir() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("REAPER_DIST_DIR") {
         let p = PathBuf::from(custom);
@@ -3059,6 +3089,10 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             json_ok(&serde_json::json!({"cancelled": job.is_some(), "job": job}), origin_ref)
         }
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
+        (Method::Get, "/api/appearance") => json_ok(
+            &serde_json::json!({"mode": state_home().as_deref().and_then(desktop_appearance)}),
+            origin_ref,
+        ),
         (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
         (Method::Get, p)
             if p.starts_with("/api/projects/")
@@ -4198,6 +4232,27 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_desktop_appearance_comes_from_the_adapter_then_kuwai() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("reaper-appearance-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("reaper")).unwrap();
+        std::fs::create_dir_all(dir.join("kuwai")).unwrap();
+        assert_eq!(desktop_appearance(&dir), None);
+        std::fs::write(dir.join("kuwai/theme"), "light\n").unwrap();
+        assert_eq!(desktop_appearance(&dir), Some("light"));
+        std::fs::write(dir.join("reaper/appearance.json"), r#"{"mode":"dark"}"#).unwrap();
+        assert_eq!(desktop_appearance(&dir), Some("dark"));
+        std::fs::write(dir.join("reaper/appearance.json"), r#"{"mode":"sepia"}"#).unwrap();
+        assert_eq!(desktop_appearance(&dir), Some("light"));
+        std::fs::write(dir.join("kuwai/theme"), "<b>dark</b>").unwrap();
+        assert_eq!(desktop_appearance(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

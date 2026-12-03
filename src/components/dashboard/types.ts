@@ -6,6 +6,7 @@ import type {
   ReaperProject,
   RecordingStatus,
   ThemeMode,
+  ThemePref,
 } from "../../lib/types";
 
 export type Space = LibrarySpace;
@@ -24,9 +25,11 @@ export interface DashboardProps {
   webcamEnabled: boolean;
   autoZoom: boolean;
   theme: ThemeMode;
+  themePref: ThemePref;
   checkingEngine: boolean;
   lastExportPath: string | null;
   onThemeChange: (t: ThemeMode) => void;
+  onThemePrefChange: (p: ThemePref) => void;
   onRetryEngine: () => void;
   onSourceChange: (s: CaptureSource) => void;
   onSelectWindow: (addr: string | null) => void;

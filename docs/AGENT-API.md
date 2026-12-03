@@ -80,6 +80,7 @@ All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/e
 | Method | Path                             | Purpose                                                                                                         |
 | ------ | -------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `GET`  | `/api/status`                    | Active recording state, elapsed ms, pause state, project id                                                     |
+| `GET`  | `/api/appearance`                | The desktop's light or dark mode (`{"mode": "dark" \| "light" \| null}`), for the studio's Auto theme         |
 | `GET`  | `/api/audio/level`               | Current mic/system volume, mute state, and live PipeWire VU (`?live=1` or while recording)                      |
 | `GET`  | `/api/events`                    | Server-Sent Events stream (`event: status`, `event: export`, `event: catalog`)                                  |
 | `GET`  | `/api/wallpaper`                 | Imports the active Hyprland wallpaper (`awww`/`swww`) into media (deduplicated)                                 |

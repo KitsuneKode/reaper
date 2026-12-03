@@ -1,4 +1,6 @@
 export type ThemeMode = "dark" | "light";
+/** What the person chose: Auto follows the desktop, Dark and Light pin the theme. */
+export type ThemePref = "auto" | ThemeMode;
 export type CaptureMode = "screenshot" | "video";
 export type CaptureSource = "region" | "window" | "screen";
 export type EasingStyle = "quick" | "smooth" | "mellow";
