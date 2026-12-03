@@ -102,19 +102,27 @@ function MainVideo({
   src,
   player,
   onReady,
+  onShown,
 }: {
   src: string;
   player: VideoPlayer;
   /** Set while this source warms up behind the one on screen. */
   onReady?: () => void;
+  /** Called once this source is the one on screen. */
+  onShown?: () => void;
 }) {
   const { videoRef, playheadRef, playingRef, renderAt, applyMediaRate, clearBuffering } = player;
   const warming = onReady !== undefined;
   const warmRef = useWarmUp(player, onReady);
+  const onShownRef = useRef(onShown);
+  useEffect(() => {
+    onShownRef.current = onShown;
+  }, [onShown]);
   useEffect(() => {
     if (warming) return;
     applyMediaRate();
     renderAt(playheadRef.current);
+    onShownRef.current?.();
   }, [warming, applyMediaRate, renderAt, playheadRef]);
   if (warming) {
     return (
@@ -163,16 +171,16 @@ function MainVideo({
  * playback carries on across the swap.
  */
 function MainVideoSwap({ src, player }: { src: string; player: VideoPlayer }) {
-  const [current, setCurrent] = useState(src);
+  const [shown, setShown] = useState<string | null>(null);
+  const current = shown ?? src;
   const sources = src === current ? [current] : [current, src];
-  return sources.map((s) => (
-    <MainVideo
-      key={s}
-      src={s}
-      player={player}
-      onReady={s === current ? undefined : () => setCurrent(s)}
-    />
-  ));
+  return sources.map((s) =>
+    s === current ? (
+      <MainVideo key={s} src={s} player={player} onShown={() => setShown(s)} />
+    ) : (
+      <MainVideo key={s} src={s} player={player} onReady={() => setShown(s)} />
+    ),
+  );
 }
 
 function MixAudio({ src, player }: { src: string; player: VideoPlayer }) {
