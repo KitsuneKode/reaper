@@ -44,7 +44,7 @@ export function TakeMenu({
           />
         }
       >
-        <Ellipsis strokeWidth={2.25} aria-hidden="true" />
+        <Ellipsis strokeWidth={1.75} aria-hidden="true" />
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6} className="w-60">
         <PopoverHeader>
@@ -69,7 +69,7 @@ export function TakeMenu({
               >
                 <Check
                   data-icon="inline-start"
-                  strokeWidth={2.25}
+                  strokeWidth={1.75}
                   className={isActive(c) ? "opacity-100" : "opacity-0"}
                 />
                 <span className="truncate">

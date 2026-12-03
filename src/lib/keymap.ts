@@ -1,4 +1,5 @@
 import { TOOLS } from "../editor/screenshot/constants";
+import { VIDEO_BINDINGS } from "../editor/video/bindings";
 
 export interface Shortcut {
   keys: string[];
@@ -22,35 +23,13 @@ export const KEYMAP: ShortcutSection[] = [
       { keys: [MOD, "B"], label: "Show or hide the sidebar" },
     ],
   },
-  {
-    title: "Playback",
-    items: [
-      { keys: ["Space"], label: "Play or pause" },
-      { keys: ["J", "K", "L"], label: "Shuttle back, pause, forward" },
-      { keys: ["←", "→"], label: "Seek; hold to seek faster" },
-      { keys: ["↑", "↓"], label: "Volume" },
-      { keys: ["M"], label: "Mute" },
-      { keys: ["F"], label: "Full screen" },
-      { keys: ["Shift", "I"], label: "Picture in picture" },
-    ],
-  },
-  {
-    title: "Editing",
-    items: [
-      { keys: ["I"], label: "Trim in at the playhead" },
-      { keys: ["O"], label: "Trim out at the playhead" },
-      { keys: ["S"], label: "Cut a pause at the playhead" },
-      { keys: ["Z"], label: "Add a zoom at the playhead" },
-      { keys: ["R"], label: "Add a speed ramp at the playhead" },
-      { keys: ["C"], label: "Add a caption at the playhead" },
-      { keys: ["V"], label: "Record a voice-over; press again to stop" },
-      { keys: ["[", "]"], label: "Jump to the previous or next mark" },
-      { keys: ["Delete"], label: "Delete the selected zoom" },
-      { keys: [MOD, "Z"], label: "Undo" },
-      { keys: [MOD, "Shift", "Z"], label: "Redo" },
-      { keys: ["Esc"], label: "Deselect, or cancel a voice-over" },
-    ],
-  },
+  ...(["Playback", "Editing"] as const).map((title) => ({
+    title,
+    items: VIDEO_BINDINGS.filter((b) => b.section === title).map(({ keys, label }) => ({
+      keys,
+      label,
+    })),
+  })),
   {
     title: "A focused zoom, ramp, caption or camera range",
     items: [

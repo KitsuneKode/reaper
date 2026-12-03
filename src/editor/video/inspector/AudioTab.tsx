@@ -13,6 +13,8 @@ import {
   DEFAULT_CAPTION_STYLE,
 } from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+import { retimeCueText } from "../../../lib/captionText";
+import type { CaptionCue } from "../../../lib/types";
 
 const CAPTION_POSITIONS: { value: CaptionPosition; label: string }[] = [
   { value: "bottom", label: "Bottom" },
@@ -185,7 +187,7 @@ function MusicGroup({ view, edits }: InspectorContext) {
       {name ? (
         <div className="row">
           <span className="flex min-w-0 items-center gap-2">
-            <Music className="size-3.5 shrink-0 text-ink-3" strokeWidth={2} aria-hidden="true" />
+            <Music className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} aria-hidden="true" />
             <Hint label={path}>
               <span className="truncate">{name}</span>
             </Hint>
@@ -196,7 +198,7 @@ function MusicGroup({ view, edits }: InspectorContext) {
             aria-label={`Remove ${name}`}
             onClick={() => edits.updateAudioMix({ music_path: null })}
           >
-            <X strokeWidth={2} />
+            <X strokeWidth={1.75} />
           </Button>
         </div>
       ) : (
@@ -265,14 +267,74 @@ function PreviewGroup({ player }: InspectorContext) {
   );
 }
 
-function retimeWords(start: number, end: number, text: string) {
-  const parts = text.split(/\s+/).filter(Boolean);
-  const dur = Math.max(120, end - start);
-  return parts.map((word, idx) => ({
-    word,
-    start_ms: Math.round(start + (idx / parts.length) * dur),
-    end_ms: Math.round(start + ((idx + 1) / parts.length) * dur),
-  }));
+function captionLabel(n: number): string {
+  return n === 1 ? "caption" : "captions";
+}
+
+function generateLabel(transcribing: boolean, hasCaptions: boolean): string {
+  if (transcribing) return "Transcribing audio…";
+  return hasCaptions ? "Regenerate captions" : "Generate local captions";
+}
+
+function GenerateCaptionsButton({
+  tasks,
+  hasCaptions,
+}: {
+  tasks: InspectorContext["tasks"];
+  hasCaptions: boolean;
+}) {
+  return (
+    <Button
+      variant="secondary"
+      className="w-full"
+      disabled={tasks.transcribing}
+      onClick={() => void tasks.generateCaptions()}
+    >
+      {tasks.transcribing ? (
+        <Spinner data-icon="inline-start" />
+      ) : (
+        <Captions data-icon="inline-start" strokeWidth={1.75} />
+      )}
+      {generateLabel(tasks.transcribing, hasCaptions)}
+    </Button>
+  );
+}
+
+function CaptionDraftCard({
+  draft,
+  current,
+  tasks,
+}: {
+  draft: CaptionCue[];
+  current: number;
+  tasks: InspectorContext["tasks"];
+}) {
+  return (
+    <div className="caption-draft" role="status">
+      <p className="caption-draft-title">
+        {draft.length} new {captionLabel(draft.length)} ready
+      </p>
+      <p className="insp-note">Your current captions and corrections stay until you choose.</p>
+      {draft.slice(0, 2).map((c) => (
+        <p key={c.id} className="caption-draft-line">
+          <span className="mono tnum ink-3">{formatTimecode(c.start_ms)}</span> {c.text}
+        </p>
+      ))}
+      <div className="flex gap-1.5">
+        <Button size="sm" className="flex-1" onClick={tasks.acceptCaptionDraft}>
+          Replace {current} {captionLabel(current)}
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="flex-1"
+          onClick={tasks.discardCaptionDraft}
+        >
+          Keep current
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
@@ -283,11 +345,14 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   const visible = showAll ? cues : cues.slice(0, CAPTION_PREVIEW);
   const hidden = cues.length - visible.length;
   const updateCueText = (id: string, text: string) => {
-    edits.updateProject({
-      captions: cues.map((c) =>
-        c.id === id ? { ...c, text, words: retimeWords(c.start_ms, c.end_ms, text) } : c,
-      ),
-    });
+    edits.updateProject(
+      {
+        captions: cues.map((c) =>
+          c.id === id ? { ...c, text, words: retimeCueText(c, text) } : c,
+        ),
+      },
+      `caption:${id}:text`,
+    );
   };
   const removeCue = (id: string) => {
     edits.updateProject({ captions: cues.filter((c) => c.id !== id) });
@@ -350,23 +415,10 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
         onChange={(font_scale) => edits.updateCaptionStyle({ font_scale })}
         format={percent}
       />
-      <Button
-        variant="secondary"
-        className="w-full"
-        disabled={tasks.transcribing}
-        onClick={() => void tasks.generateCaptions()}
-      >
-        {tasks.transcribing ? (
-          <Spinner data-icon="inline-start" />
-        ) : (
-          <Captions data-icon="inline-start" strokeWidth={1.75} />
-        )}
-        {tasks.transcribing
-          ? "Transcribing…"
-          : cues.length > 0
-            ? "Regenerate captions"
-            : "Generate local captions"}
-      </Button>
+      <GenerateCaptionsButton tasks={tasks} hasCaptions={cues.length > 0} />
+      {tasks.captionDraft && (
+        <CaptionDraftCard draft={tasks.captionDraft} current={cues.length} tasks={tasks} />
+      )}
       {visible.length > 0 && (
         <ul className="insp-list">
           {visible.map((cue) => (
@@ -411,7 +463,7 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
       )}
       <div className="flex gap-1.5">
         <Button variant="secondary" size="sm" className="flex-1" onClick={addCue}>
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           Add at playhead
         </Button>
         {cues.length > 0 && (

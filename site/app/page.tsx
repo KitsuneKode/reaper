@@ -25,8 +25,8 @@ const jsonLd = {
       applicationCategory: "MultimediaApplication",
       operatingSystem: "Linux",
       softwareVersion: SITE.version,
-      license: SITE.docs.licence,
-      codeRepository: SITE.repo,
+      license: SITE.licenceId,
+      ...(SITE.repo ? { codeRepository: SITE.repo } : {}),
       offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
     },
     {

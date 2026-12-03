@@ -1,4 +1,6 @@
 export type ThemeMode = "dark" | "light";
+/** What the person chose: Auto follows the desktop, Dark and Light pin the theme. */
+export type ThemePref = "auto" | ThemeMode;
 export type CaptureMode = "screenshot" | "video";
 export type CaptureSource = "region" | "window" | "screen";
 export type EasingStyle = "quick" | "smooth" | "mellow";
@@ -55,6 +57,17 @@ export interface CaptionWord {
   word: string;
   start_ms: number;
   end_ms: number;
+}
+
+/** A take's filmstrip sprite: tile k shows the frame at k × interval_ms, at column k % cols. */
+export interface FilmstripGrid {
+  cols: number;
+  rows: number;
+  count: number;
+  tile_w: number;
+  tile_h: number;
+  interval_ms: number;
+  path: string;
 }
 
 export interface CaptionCue {

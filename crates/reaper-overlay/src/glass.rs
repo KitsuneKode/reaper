@@ -6,24 +6,23 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-#[path = "tokens_gen.rs"]
-mod tokens;
+use crate::tokens_gen as tokens;
 
-pub const DARK_ACCENT: Rgba = tokens::DARK_PRIMARY;
+pub const DARK_ACCENT: Rgba = Rgba::from_token(tokens::DARK.primary);
 
 /// Logical height of the idle and recording pill.
 pub const PILL_HEIGHT: f64 = 44.0;
 /// Where the nested main capsule begins; everything left of it is the grip ear.
 pub const EAR_WIDTH: f64 = 22.0;
 /// Corner radius of the active-source highlight square.
-pub const SOURCE_RADIUS: f64 = 10.0;
+pub const SOURCE_RADIUS: f64 = tokens::RADIUS_LG;
 /// Inset of every nested control from the main capsule's edge.
 #[cfg(test)]
 pub const CAPSULE_INSET: f64 = 5.0;
 /// Left corners of the main capsule: concentric with the source square it holds.
-pub const CAPSULE_LEFT_RADIUS: f64 = 14.0;
+pub const CAPSULE_LEFT_RADIUS: f64 = tokens::RADIUS_XL;
 /// Left corners of the grip ear tucked behind the main capsule.
-pub const EAR_LEFT_RADIUS: f64 = 14.0;
+pub const EAR_LEFT_RADIUS: f64 = tokens::RADIUS_XL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GlassTheme {
@@ -73,6 +72,10 @@ impl Rgba {
         }
     }
 
+    const fn from_token(color: tokens::TokenRgba) -> Self {
+        Self::new(color.r, color.g, color.b, color.a)
+    }
+
     pub fn set(self, cr: &cairo::Context) {
         cr.set_source_rgba(self.r, self.g, self.b, self.a);
     }
@@ -109,59 +112,63 @@ pub struct Palette {
 }
 
 impl GlassTheme {
-    pub fn accent(self) -> Rgba {
+    fn tokens(self) -> &'static tokens::TokenPalette {
         match self {
-            Self::Light => tokens::LIGHT_PRIMARY,
-            Self::Dark => tokens::DARK_PRIMARY,
+            Self::Light => &tokens::LIGHT,
+            Self::Dark => &tokens::DARK,
         }
+    }
+
+    pub fn accent(self) -> Rgba {
+        Rgba::from_token(self.tokens().primary)
+    }
+
+    #[cfg(test)]
+    pub fn accent_hover(self) -> Rgba {
+        Rgba::from_token(self.tokens().primary_hover)
     }
 
     fn accent_fill(self) -> Rgba {
-        match self {
-            Self::Light => tokens::LIGHT_PRIMARY_FILL,
-            Self::Dark => tokens::DARK_PRIMARY_FILL,
-        }
+        Rgba::from_token(self.tokens().primary_fill)
     }
 
     pub fn danger(self) -> Rgba {
-        match self {
-            Self::Light => tokens::LIGHT_DANGER,
-            Self::Dark => tokens::DARK_DANGER,
-        }
+        Rgba::from_token(self.tokens().danger)
     }
 
     pub fn palette(self) -> Palette {
+        let shared = self.tokens();
         match self {
             Self::Light => Palette {
-                base: Rgba::rgb8(250, 251, 253, 0.91),
-                ear: Rgba::rgb8(232, 236, 242, 0.95),
+                base: Rgba::from_token(shared.glass_bg),
+                ear: Rgba::from_token(shared.glass_ear),
                 gloss_top: 0.55,
-                lip: 0.88,
+                lip: shared.glass_lip.a,
                 bottom_shade: 0.04,
                 rim: Rgba::new(1.0, 1.0, 1.0, 1.0),
                 rim_key: 0.88,
                 rim_bounce: 0.48,
-                ring: Rgba::new(0.0, 0.0, 0.0, 0.14),
+                ring: Rgba::from_token(shared.glass_ring),
                 ear_shadow: 0.08,
-                cta_fill: Rgba::rgb8(235, 239, 244, 0.94),
-                cta_hover: Rgba::rgb8(224, 229, 236, 0.98),
-                cta_border: Rgba::new(0.0, 0.0, 0.0, 0.10),
+                cta_fill: Rgba::from_token(shared.glass_cta),
+                cta_hover: Rgba::from_token(shared.glass_cta_hover),
+                cta_border: Rgba::from_token(shared.glass_border),
                 cta_lip: 0.9,
             },
             Self::Dark => Palette {
-                base: Rgba::rgb8(0x11, 0x12, 0x16, 0.86),
-                ear: Rgba::rgb8(0x0a, 0x0a, 0x0e, 0.91),
+                base: Rgba::from_token(shared.glass_bg),
+                ear: Rgba::from_token(shared.glass_ear),
                 gloss_top: 0.40 * 0.48,
-                lip: 0.44,
+                lip: shared.glass_lip.a,
                 bottom_shade: 0.14,
                 rim: Rgba::new(1.0, 1.0, 1.0, 1.0),
                 rim_key: 0.52,
                 rim_bounce: 0.24,
-                ring: Rgba::new(0.0, 0.0, 0.0, 0.68),
+                ring: Rgba::from_token(shared.glass_ring),
                 ear_shadow: 0.34,
-                cta_fill: Rgba::new(1.0, 1.0, 1.0, 0.18),
-                cta_hover: Rgba::new(1.0, 1.0, 1.0, 0.26),
-                cta_border: Rgba::new(1.0, 1.0, 1.0, 0.16),
+                cta_fill: Rgba::from_token(shared.glass_cta),
+                cta_hover: Rgba::from_token(shared.glass_cta_hover),
+                cta_border: Rgba::from_token(shared.glass_border),
                 cta_lip: 0.28,
             },
         }

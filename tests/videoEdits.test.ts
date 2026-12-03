@@ -6,8 +6,8 @@ import {
   cutsWithPauseAt,
   uniqueCuts,
   initialPlayheadFrom,
+  fieldsKey,
   insertZoom,
-  patchKey,
   resetTrim,
   retimeCue,
   shouldCoalesce,
@@ -164,12 +164,18 @@ describe("playhead memory", () => {
 });
 
 describe("undo coalescing", () => {
-  test("only repeated edits to the same fields merge", () => {
-    expect(patchKey({ trim: undefined, zooms: [] })).toBe("trim,zooms");
-    expect(shouldCoalesce("frame", "frame", 100, 600)).toBe(true);
-    expect(shouldCoalesce("frame", "frame", 700, 600)).toBe(false);
-    expect(shouldCoalesce("zooms", "trim", 50, 600)).toBe(false);
-    expect(shouldCoalesce("", "title", 10, 600)).toBe(false);
+  test("only repeated edits to the same control merge", () => {
+    expect(fieldsKey("frame", { padding: 1, radius: 2 })).toBe("frame:padding,radius");
+    expect(shouldCoalesce("frame:padding", "frame:padding", 100, 600)).toBe(true);
+    expect(shouldCoalesce("frame:padding", "frame:padding", 700, 600)).toBe(false);
+    expect(shouldCoalesce("frame:padding", "frame:radius", 50, 600)).toBe(false);
+    expect(shouldCoalesce(undefined, "title", 10, 600)).toBe(false);
+  });
+
+  test("adding, deleting and cutting never merge, even back to back", () => {
+    expect(shouldCoalesce(undefined, undefined, 0, 600)).toBe(false);
+    expect(shouldCoalesce("zoom:a:range", undefined, 0, 600)).toBe(false);
+    expect(shouldCoalesce("zoom:a:range", "zoom:b:range", 0, 600)).toBe(false);
   });
 });
 

@@ -9,16 +9,49 @@ import {
 import { errorText } from "../../lib/dom";
 import { DEMO_SILENCES } from "../../lib/presets";
 import { buildSubtitles, type SubtitleFormat, subtitleEntries } from "../../lib/subtitles";
-import { DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
+import { type CaptionCue, DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
 import type { EditorNote } from "./ExportControls";
 import { uniqueCuts } from "./projectEdits";
+import type { UpdateProject } from "./useVideoHistory";
 
 interface TaskDeps {
   projectRef: RefObject<VideoProject>;
-  updateProject: (patch: Partial<VideoProject>) => void;
+  updateProject: UpdateProject;
   showNote: (note: EditorNote) => void;
   bumpMix: () => void;
 }
+
+const DEMO_CAPTIONS: CaptionCue[] = [
+  {
+    id: "demo-cap-1",
+    start_ms: 400,
+    end_ms: 4200,
+    text: "Reaper renders ten-bit demos with zero bloat",
+    words: [
+      { word: "Reaper", start_ms: 400, end_ms: 950 },
+      { word: "renders", start_ms: 950, end_ms: 1550 },
+      { word: "ten-bit", start_ms: 1550, end_ms: 2150 },
+      { word: "demos", start_ms: 2150, end_ms: 2700 },
+      { word: "with", start_ms: 2700, end_ms: 3100 },
+      { word: "zero", start_ms: 3100, end_ms: 3650 },
+      { word: "bloat", start_ms: 3650, end_ms: 4200 },
+    ],
+  },
+  {
+    id: "demo-cap-2",
+    start_ms: 6800,
+    end_ms: 10600,
+    text: "Local AI captions stay completely private",
+    words: [
+      { word: "Local", start_ms: 6800, end_ms: 7400 },
+      { word: "AI", start_ms: 7400, end_ms: 7850 },
+      { word: "captions", start_ms: 7850, end_ms: 8600 },
+      { word: "stay", start_ms: 8600, end_ms: 9100 },
+      { word: "completely", start_ms: 9100, end_ms: 9900 },
+      { word: "private", start_ms: 9900, end_ms: 10600 },
+    ],
+  },
+];
 
 const isRecorded = (p: VideoProject) => !p.demo_mode && Boolean(p.video_path);
 
@@ -46,6 +79,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
   const [analyzing, setAnalyzing] = useState(false);
   const [mixing, setMixing] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [captionDraft, setCaptionDraft] = useState<{
+    projectId: string;
+    cues: CaptionCue[];
+  } | null>(null);
   const [backdropBusy, setBackdropBusy] = useState<"wallpaper" | "image" | null>(null);
 
   const applyWallpaper = useCallback(async () => {
@@ -63,7 +100,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
         },
       });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t read your wallpaper"), error: true });
+      showNote({
+        text: errorText(err, "Couldn’t read your wallpaper. Pick an image instead."),
+        error: true,
+      });
     } finally {
       setBackdropBusy(null);
     }
@@ -96,7 +136,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
         },
       });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t open that image"), error: true });
+      showNote({
+        text: errorText(err, "Couldn’t open that image. Try a PNG or JPEG."),
+        error: true,
+      });
     } finally {
       setBackdropBusy(null);
     }
@@ -120,7 +163,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       });
       if (cuts.length === 0) showNote({ text: "No pauses long enough to cut" });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t analyze the audio"), error: true });
+      showNote({ text: errorText(err, "Couldn’t analyze the audio. Try again."), error: true });
     } finally {
       setAnalyzing(false);
     }
@@ -143,7 +186,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       const lufs = typeof res.lufs === "number" ? ` · ${res.lufs.toFixed(1)} LUFS` : "";
       showNote({ text: `Studio audio mix ready${lufs}` });
     } catch (err) {
-      showNote({ text: errorText(err, "Audio mix failed"), error: true });
+      showNote({ text: errorText(err, "Couldn’t mix the audio. Try again."), error: true });
     } finally {
       setMixing(false);
     }
@@ -151,47 +194,24 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
 
   const generateCaptions = useCallback(async () => {
     const p = projectRef.current;
+    const hasCaptions = (p.captions ?? []).length > 0;
     if (!isRecorded(p)) {
-      updateProject({
-        show_captions: true,
-        captions: [
-          {
-            id: "demo-cap-1",
-            start_ms: 400,
-            end_ms: 4200,
-            text: "Reaper renders ten-bit demos with zero bloat",
-            words: [
-              { word: "Reaper", start_ms: 400, end_ms: 950 },
-              { word: "renders", start_ms: 950, end_ms: 1550 },
-              { word: "ten-bit", start_ms: 1550, end_ms: 2150 },
-              { word: "demos", start_ms: 2150, end_ms: 2700 },
-              { word: "with", start_ms: 2700, end_ms: 3100 },
-              { word: "zero", start_ms: 3100, end_ms: 3650 },
-              { word: "bloat", start_ms: 3650, end_ms: 4200 },
-            ],
-          },
-          {
-            id: "demo-cap-2",
-            start_ms: 6800,
-            end_ms: 10600,
-            text: "Local AI captions stay completely private",
-            words: [
-              { word: "Local", start_ms: 6800, end_ms: 7400 },
-              { word: "AI", start_ms: 7400, end_ms: 7850 },
-              { word: "captions", start_ms: 7850, end_ms: 8600 },
-              { word: "stay", start_ms: 8600, end_ms: 9100 },
-              { word: "completely", start_ms: 9100, end_ms: 9900 },
-              { word: "private", start_ms: 9900, end_ms: 10600 },
-            ],
-          },
-        ],
-      });
+      if (hasCaptions) {
+        setCaptionDraft({ projectId: p.id, cues: DEMO_CAPTIONS });
+        return;
+      }
+      updateProject({ show_captions: true, captions: DEMO_CAPTIONS });
       showNote({ text: "Sample captions added" });
       return;
     }
     setTranscribing(true);
     try {
-      const res = await transcribeVideoRemote(p.id);
+      const res = await transcribeVideoRemote(p.id, { draft: hasCaptions });
+      if (projectRef.current.id !== p.id) return;
+      if (hasCaptions) {
+        setCaptionDraft({ projectId: p.id, cues: res.captions });
+        return;
+      }
       updateProject({
         captions: res.captions,
         show_captions: res.captions.length > 0,
@@ -204,11 +224,23 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
             : "No speech detected in audio",
       });
     } catch (err) {
-      showNote({ text: errorText(err, "Transcription failed"), error: true });
+      showNote({ text: errorText(err, "Couldn’t make captions. Try again."), error: true });
     } finally {
       setTranscribing(false);
     }
   }, [projectRef, showNote, updateProject]);
+
+  const acceptCaptionDraft = useCallback(() => {
+    if (!captionDraft || captionDraft.projectId !== projectRef.current.id) return;
+    const before = (projectRef.current.captions ?? []).length;
+    updateProject({ captions: captionDraft.cues, show_captions: true });
+    setCaptionDraft(null);
+    showNote({
+      text: `Replaced ${before} captions with ${captionDraft.cues.length}. Undo brings the old ones back.`,
+    });
+  }, [captionDraft, projectRef, showNote, updateProject]);
+
+  const discardCaptionDraft = useCallback(() => setCaptionDraft(null), []);
 
   const exportSubtitles = useCallback(
     (format: SubtitleFormat) => {
@@ -228,7 +260,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
           format === "vtt" ? "text/vtt;charset=utf-8" : "application/x-subrip;charset=utf-8",
         );
       } catch (err) {
-        showNote({ text: errorText(err, "Couldn’t export captions"), error: true });
+        showNote({ text: errorText(err, "Couldn’t export the captions. Try again."), error: true });
       }
     },
     [projectRef, showNote],
@@ -243,6 +275,9 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       detectSilences,
       masterMix,
       generateCaptions,
+      captionDraft: captionDraft?.cues ?? null,
+      acceptCaptionDraft,
+      discardCaptionDraft,
       applyWallpaper,
       pickBackdropImage,
       exportSubtitles,
@@ -255,6 +290,9 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       detectSilences,
       masterMix,
       generateCaptions,
+      captionDraft,
+      acceptCaptionDraft,
+      discardCaptionDraft,
       applyWallpaper,
       pickBackdropImage,
       exportSubtitles,

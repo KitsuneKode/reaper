@@ -16,8 +16,11 @@ export const TAP_SLOP_PX = 4;
 export const SKIP_MS = 1000;
 export const SHUTTLE_MAX = 4;
 export const HOVER_W = 208;
-export const FILM_FRAMES = 24;
+/** Space between the timeline panel and the frame preview above it. */
+export const HOVER_GAP = 8;
 export const FILM_TRACK_H = 52;
+/** Height of the video track row (.ve-track-video); film tiles cover it. */
+export const VIDEO_TRACK_H = 54;
 export const WAVE_H = 12;
 export const TL_ZOOM_MIN = 1;
 export const TL_ZOOM_MAX = 8;

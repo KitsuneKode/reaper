@@ -6,6 +6,7 @@ import { type TourName, tourSeen } from "./lib/tours";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Skeleton } from "./components/ui/skeleton";
 import { CommandPalette } from "./components/CommandPalette";
+import { ExportJobToasts } from "./components/ExportJobs";
 import { FloatingPill } from "./components/FloatingPill";
 import { StudioView } from "./components/StudioView";
 import { Toaster } from "./components/ui/sonner";
@@ -50,6 +51,12 @@ export function App() {
   const [tour, setTour] = useState<TourName | null>(null);
   const showShortcuts = useCallback(() => setShortcutsOpen(true), []);
   const closeTour = useCallback(() => setTour(null), []);
+  const openId = library.activeProject?.id ?? null;
+  const [tourScreen, setTourScreen] = useState(openId);
+  if (tourScreen !== openId) {
+    setTourScreen(openId);
+    setTour(null);
+  }
   const tourContext: TourName = library.activeProject?.kind === "video" ? "editor" : "library";
   const replayTour = useCallback(() => setTour(tourContext), [tourContext]);
   const inScreenshot = library.activeProject?.kind === "screenshot";
@@ -69,7 +76,7 @@ export function App() {
   const revealFolder = useCallback(
     (space: LibrarySpace) =>
       void openFolderTarget(folderRevealTarget(space, projects, lastExportPath)).catch((err) =>
-        showToast(errorText(err, "Couldn’t open the folder"), { error: true }),
+        showToast(errorText(err, "Couldn’t open the folder. Try again."), { error: true }),
       ),
     [projects, lastExportPath, showToast],
   );
@@ -139,6 +146,7 @@ export function App() {
         <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
         {tour && <Tour name={tour} onClose={closeTour} />}
         <Toaster theme={appearance.theme} position="top-center" offset={64} />
+        <ExportJobToasts openProjectId={library.activeProject?.id ?? null} />
         {Agentation && (
           <Suspense fallback={null}>
             <Agentation />

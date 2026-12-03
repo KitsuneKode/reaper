@@ -1,4 +1,5 @@
-import type { ReactElement } from "react";
+import { type ReactElement, useCallback, useRef } from "react";
+import { rememberGridPlace, useGridWindow } from "@/hooks/useGridWindow";
 import { Button } from "@/components/ui/button";
 import { LIBRARY_FOLDERS } from "../../lib/files";
 import type { ScreenshotProject, VideoProject } from "../../lib/types";
@@ -39,19 +40,32 @@ function NoMatches({ space, query, onClearQuery }: LibraryContentProps) {
 function EmptyLibrary(props: LibraryContentProps) {
   const video = props.space === "video";
   const folder = LIBRARY_FOLDERS[props.space].path;
+  const openSample = video ? props.onOpenSampleVideo : props.onOpenSampleScreenshot;
+  if (!props.capabilities.bridge_connected) {
+    return (
+      <LibraryEmpty
+        plate
+        title={video ? "No recordings here yet" : "No screenshots here yet"}
+        body={
+          video
+            ? "Open a sample to try the editor while the engine is offline."
+            : "Open a sample to try marking up a shot while the engine is offline."
+        }
+        actions={<Button onClick={openSample}>Open a sample</Button>}
+      />
+    );
+  }
   return (
     <LibraryEmpty
+      plate
       title={video ? "No recordings yet" : "No screenshots yet"}
       body={
         video
           ? `Press Record in the header or on the desktop pill. Each take lands here, ready to edit; exports save to ${folder}.`
-          : `Press Capture in the header or on the desktop pill. Click a shot to copy it; files save to ${folder}.`
+          : `Press Screenshot in the header or on the desktop pill. Click a shot to copy it; files save to ${folder}.`
       }
       actions={
-        <Button
-          variant="secondary"
-          onClick={video ? props.onOpenSampleVideo : props.onOpenSampleScreenshot}
-        >
+        <Button variant="secondary" onClick={openSample}>
           Open a sample
         </Button>
       }
@@ -61,16 +75,35 @@ function EmptyLibrary(props: LibraryContentProps) {
 
 function RecordingGrid(props: LibraryContentProps) {
   const canReveal = props.capabilities.bridge_connected;
+  const { recordings } = props;
+  const listRef = useRef<HTMLUListElement>(null);
+  const indexOf = useCallback(
+    (id: string) => recordings.findIndex((p) => p.id === id),
+    [recordings],
+  );
+  const slice = useGridWindow({
+    count: recordings.length,
+    memoryKey: "video",
+    listRef,
+    indexOf,
+  });
   return (
     <>
-      <SpaceHeading count={props.recordings.length} total={props.totals.video} noun="recording" />
-      <ul className="rec-grid">
-        {props.recordings.map((p) => (
+      <SpaceHeading count={recordings.length} total={props.totals.video} noun="recording" />
+      <ul
+        ref={listRef}
+        className="rec-grid"
+        style={{ paddingTop: slice.padTop, paddingBottom: slice.padBottom }}
+      >
+        {recordings.slice(slice.start, slice.end).map((p) => (
           <RecordingCard
             key={p.id}
             project={p}
             canReveal={canReveal}
-            onOpen={() => props.onOpenProject(p.id)}
+            onOpen={() => {
+              rememberGridPlace("video", listRef.current, p.id);
+              props.onOpenProject(p.id);
+            }}
             onExport={() => props.onExportProject(p.id)}
             onDelete={() => props.onDeleteProject(p.id)}
             onToast={props.onToast}
@@ -89,7 +122,7 @@ function ShotSheet(props: LibraryContentProps) {
         count={props.shots.length}
         total={props.totals.screenshot}
         noun="screenshot"
-        hint="Click to copy · double-click to edit · drag out to share"
+        hint="Click to open · drag out to share"
       />
       <ul className="shot-sheet">
         {props.shots.map((p) => (

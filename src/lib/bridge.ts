@@ -5,15 +5,17 @@ import type {
   CaptureCapabilities,
   CaptureSource,
   ExportOptions,
-  ExportProgress,
   FallbackGap,
+  FilmstripGrid,
   HyprWindow,
   ReaperProject,
   RecordingStatus,
   ScreenshotProject,
   TelemetrySidecar,
+  ThemeMode,
   VideoProject,
 } from "./types";
+import type { BridgeExportEvent } from "./exportJobs";
 
 function bridgeBase(): string {
   if (
@@ -118,17 +120,12 @@ async function httpJson<T>(path: string, init?: RequestInit, retried = false): P
     return httpJson<T>(path, init, true);
   }
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
+    const err = (await res.json().catch(() => ({}))) as {
       error?: string;
       current_revision?: number;
       fallback_gaps?: FallbackGap[];
     };
-    throw new BridgeHttpError(
-      err.error || res.statusText,
-      res.status,
-      err.current_revision,
-      err.fallback_gaps,
-    );
+    throw new BridgeHttpError(err.error ?? "", res.status, err.current_revision, err.fallback_gaps);
   }
   return res.json() as Promise<T>;
 }
@@ -169,6 +166,27 @@ export async function fetchCameras(): Promise<CameraInventory> {
       has_usbmuxd: false,
       iphone_bridge_hint: "Run `reaper iphone-cam --status` to inspect connected cameras.",
     };
+  }
+}
+
+const FILMSTRIP_BUSY_RETRIES = 40;
+const FILMSTRIP_BUSY_WAIT_MS = 1500;
+
+/** The take's filmstrip grid; the bridge makes it on first ask, answering 503 while it works. */
+export async function fetchProjectFilmstrip(
+  projectId: string,
+  signal: AbortSignal,
+  retries = FILMSTRIP_BUSY_RETRIES,
+): Promise<FilmstripGrid | null> {
+  try {
+    return await httpJson<FilmstripGrid | null>(
+      `/api/projects/${encodeURIComponent(projectId)}/filmstrip`,
+    );
+  } catch (err) {
+    if (signal.aborted || retries <= 0) return null;
+    if (!(err instanceof BridgeHttpError) || err.status !== 503) return null;
+    await new Promise((resolve) => window.setTimeout(resolve, FILMSTRIP_BUSY_WAIT_MS));
+    return fetchProjectFilmstrip(projectId, signal, retries - 1);
   }
 }
 
@@ -228,6 +246,16 @@ export async function patchVideoRemote(
     method: "POST",
     body: JSON.stringify(patch),
   });
+}
+
+/** The desktop's light or dark mode, or null when it doesn't say or the bridge is away. */
+export async function fetchAppearance(): Promise<ThemeMode | null> {
+  try {
+    const { mode } = await httpJson<{ mode: ThemeMode | null }>("/api/appearance");
+    return mode === "dark" || mode === "light" ? mode : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchStatus(): Promise<RecordingStatus> {
@@ -455,13 +483,13 @@ export async function revealFolder(folder: RevealFolder): Promise<void> {
   });
 }
 
-export async function exportVideoRemote(
+export async function startVideoExport(
   projectId: string,
   options: ExportOptions,
-  expectedRevision?: number,
-  acceptFallbackGaps = false,
-): Promise<{ output_path: string; size_bytes: number; fallback?: boolean }> {
-  return httpJson("/api/export/video", {
+  expectedRevision: number | undefined,
+  acceptFallbackGaps: boolean,
+): Promise<{ job: number }> {
+  return httpJson("/api/export/video/start", {
     method: "POST",
     body: JSON.stringify({
       project_id: projectId,
@@ -472,8 +500,12 @@ export async function exportVideoRemote(
   });
 }
 
-export async function cancelVideoExport(): Promise<{ cancelled: boolean }> {
-  return httpJson("/api/export/cancel", { method: "POST", body: "{}" });
+export async function cancelVideoExport(job: number): Promise<{ cancelled: boolean }> {
+  return httpJson("/api/export/cancel", { method: "POST", body: JSON.stringify({ job }) });
+}
+
+export async function fetchExportStatus(): Promise<BridgeExportEvent> {
+  return httpJson("/api/export/status");
 }
 
 export async function copyExportedFile(path: string): Promise<void> {
@@ -499,46 +531,37 @@ export async function pickImageFile(): Promise<PickedFile> {
   };
 }
 
+/** With `draft`, the bridge returns the captions without saving them over the current ones. */
 export async function transcribeVideoRemote(
   projectId: string,
-): Promise<{ captions: CaptionCue[]; revision?: number }> {
+  opts: { draft?: boolean } = {},
+): Promise<{ captions: CaptionCue[]; revision?: number; draft?: boolean }> {
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/transcribe`, {
     method: "POST",
-    body: "{}",
+    body: JSON.stringify({ draft: Boolean(opts.draft) }),
   });
 }
 
-export interface ExportEvent {
-  job?: number;
-  active?: boolean;
-  project_id?: string | null;
-  progress?: ExportProgress | null;
-}
-
-export function subscribeExportProgress(
-  projectId: string,
-  onProgress: (progress: ExportProgress) => void,
+export function subscribeExportEvents(
+  onEvent: (ev: BridgeExportEvent) => void,
+  onOpen: () => void,
 ): () => void {
   if (typeof EventSource === "undefined") return () => {};
   const tok = getBridgeToken();
   const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
   const es = new EventSource(`${bridgeBase()}/api/events${q}`, { withCredentials: true });
   const onExport = (ev: Event) => {
-    const msg = ev as MessageEvent<string>;
-    let parsed: ExportEvent;
     try {
-      parsed = JSON.parse(msg.data) as ExportEvent;
+      onEvent(JSON.parse((ev as MessageEvent<string>).data) as BridgeExportEvent);
     } catch {
       // ignore malformed SSE payloads
-      return;
-    }
-    if (parsed.active && parsed.project_id === projectId && parsed.progress) {
-      onProgress(parsed.progress);
     }
   };
   es.addEventListener("export", onExport);
+  es.addEventListener("open", onOpen);
   return () => {
     es.removeEventListener("export", onExport);
+    es.removeEventListener("open", onOpen);
     es.close();
   };
 }

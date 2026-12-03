@@ -4599,7 +4599,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                     .replace(Some(Instant::now()))
                     .is_some_and(|previous| previous.elapsed() < Duration::from_secs(4))
             {
-                ed.say("Unsaved edits. Close again to discard.", Some(4000));
+                ed.say("Close again to discard", Some(4000));
                 return glib::Propagation::Stop;
             }
             keep.take();

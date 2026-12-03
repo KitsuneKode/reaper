@@ -117,7 +117,7 @@ function LayoutKeyframesGroup({ project, view, edits, player }: InspectorContext
           disabled={off}
           onClick={() => addKeyframe("fullscreen")}
         >
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           Full
         </Button>
         <Button
@@ -127,7 +127,7 @@ function LayoutKeyframesGroup({ project, view, edits, player }: InspectorContext
           disabled={off}
           onClick={() => addKeyframe("split")}
         >
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           Split
         </Button>
         <Button
@@ -137,7 +137,7 @@ function LayoutKeyframesGroup({ project, view, edits, player }: InspectorContext
           disabled={off}
           onClick={() => addKeyframe("hidden")}
         >
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           Hide
         </Button>
       </div>

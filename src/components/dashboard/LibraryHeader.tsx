@@ -4,6 +4,7 @@ import type { RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { JobsButton } from "../ExportJobs";
 import { CaptureControls } from "./CaptureControls";
 import type { DashboardProps, Space } from "./types";
 
@@ -48,7 +49,7 @@ function LibrarySearch({
             searchRef.current?.focus();
           }}
         >
-          <X strokeWidth={2} />
+          <X strokeWidth={1.75} />
         </Button>
       ) : (
         <Kbd aria-hidden="true">/</Kbd>
@@ -68,6 +69,7 @@ export function LibraryHeader(props: LibraryHeaderProps) {
       </div>
       <div className="lib-actions">
         <LibrarySearch {...props} />
+        <JobsButton />
         <Separator orientation="vertical" className="lib-sep" />
         <CaptureControls {...props} />
       </div>

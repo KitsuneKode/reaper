@@ -16,7 +16,7 @@ export function useRevealInFiles(onError: (message: string) => void) {
       try {
         await task();
       } catch (err) {
-        onError(errorText(err, "Couldn’t open the folder"));
+        onError(errorText(err, "Couldn’t open the folder. Try again."));
       } finally {
         setRevealing(false);
       }

@@ -1,0 +1,80 @@
+/*
+ * The raised keys (docs/DESIGN-BRIEF.md): one set of utilities for the studio and the site.
+ * Values that change with the theme (`--key-solid-lit`, `--key-soft-fill`, …) come from
+ * the generated tokens, so these need no theme selector and read the same on both.
+ */
+
+@utility key {
+  position: relative;
+  isolation: isolate;
+  background-color: transparent;
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background-color: var(--key-fill);
+    box-shadow: var(--key-shadow);
+    transition:
+      scale var(--dur-base) var(--ease-key),
+      filter var(--dur-base) var(--ease-key),
+      box-shadow var(--dur-base) var(--ease-key);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    &:hover:not(:disabled)::before {
+      filter: var(--key-lit);
+    }
+  }
+  &[aria-expanded="true"]::before {
+    filter: var(--key-lit);
+  }
+  &:active:not(:disabled, [aria-haspopup])::before {
+    scale: var(--scale-press);
+    transition-duration: var(--dur-press);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    &::before {
+      transition: none;
+    }
+    &:active:not(:disabled)::before {
+      scale: 1;
+    }
+  }
+}
+
+@utility key-solid {
+  --key-fill: var(--ink-1);
+  --key-shadow: var(--elev-key);
+  --key-lit: var(--key-solid-lit);
+  color: var(--canvas);
+}
+
+@utility key-soft {
+  --key-fill: var(--key-soft-fill);
+  --key-shadow: var(--elev-key-soft);
+  --key-lit: var(--key-soft-lit);
+  color: var(--ink-1);
+}
+
+@utility key-line {
+  --key-fill: var(--canvas);
+  --key-shadow: var(--elev-key-line);
+  --key-lit: var(--key-line-lit);
+  color: var(--ink-1);
+}
+
+@utility key-accent {
+  --key-fill: var(--primary-fill);
+  --key-shadow: var(--elev-key-accent);
+  --key-lit: brightness(1.1);
+  color: var(--primary-foreground);
+}
+
+@utility key-danger {
+  --key-fill: var(--danger);
+  --key-shadow: var(--elev-key-accent);
+  --key-lit: brightness(1.08);
+  color: var(--primary-foreground);
+}

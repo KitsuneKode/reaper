@@ -1,21 +1,15 @@
 import { ChevronDown, Copy, Upload, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
 import { Hint } from "../../components/hint";
 import type { EditorNote } from "../../hooks/useEditorNote";
-import {
-  BridgeHttpError,
-  cancelVideoExport,
-  copyExportedFile,
-  exportVideoRemote,
-  subscribeExportProgress,
-} from "../../lib/bridge";
+import { useExportJobs } from "../../hooks/useExportJobs";
+import { copyExportedFile } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
-import { exportSummary } from "../../lib/files";
-import type { ExportPreset, ExportProgress, FallbackGap, VideoProject } from "../../lib/types";
-import type { FlushSave } from "../../lib/saveQueue";
+import { activeJobFor, type ExportJob, isActive, jobProgressLabel } from "../../lib/exportJobs";
+import { exportQueue } from "../../lib/exportQueueInstance";
+import type { ExportPreset, VideoProject } from "../../lib/types";
 import { formatDuration, outputDurationMs } from "../../lib/spring";
 import { effectiveWatermark } from "../../lib/watermark";
 import { EXPORT_PRESETS, exportOptionsFor, type FormatPreset, isOverDuration } from "./constants";
@@ -31,26 +25,33 @@ interface ExportControlsProps {
   format: FormatPreset | null;
   onWatermarkChange: (on: boolean) => void;
   onPresetChange: (preset: ExportPreset) => void;
-  onFlushSave?: FlushSave;
   onNote: (note: EditorNote) => void;
-  onExported?: (path: string) => void;
 }
 
 function isPreset(v: string): v is ExportPreset {
   return EXPORT_PRESETS.some((p) => p.value === v);
 }
 
-function progressLabel(p: ExportProgress | null): string {
-  if (!p) return "Exporting";
-  if (p.stage === "audio") return "Audio…";
-  if (p.stage === "gif") return "GIF…";
-  if (p.stage === "finalizing") return "Saving…";
-  const pct = Math.round(p.percent);
-  if (typeof p.eta_ms === "number" && p.eta_ms >= 1000 && p.frame > 0) {
-    const secs = Math.ceil(p.eta_ms / 1000);
-    return `${pct}% · ${secs}s`;
+function buttonLabel(job: ExportJob | null): string {
+  if (!job) return "Export";
+  if (job.status === "queued") return "Queued";
+  if (job.cancelling) return "Cancelling…";
+  const pct = Math.round(job.percent ?? 0);
+  if (job.stage === "audio" || job.stage === "gif" || job.stage === "finalizing")
+    return jobProgressLabel(job);
+  if (pct <= 0) return "Exporting";
+  if (typeof job.etaMs === "number" && job.etaMs >= 1000)
+    return `${pct}% · ${Math.ceil(job.etaMs / 1000)}s`;
+  return `${pct}%`;
+}
+
+function latestFor(jobs: readonly ExportJob[], projectId: string): ExportJob | null {
+  let latest: ExportJob | null = null;
+  for (const j of jobs) {
+    if (j.projectId !== projectId || isActive(j)) continue;
+    if (!latest || (j.finishedAt ?? 0) > (latest.finishedAt ?? 0)) latest = j;
   }
-  return pct > 0 ? `${pct}%` : "Exporting";
+  return latest;
 }
 
 function ExportMenu({
@@ -92,90 +93,49 @@ export function ExportControls({
   format,
   onWatermarkChange,
   onPresetChange,
-  onFlushSave,
   onNote,
-  onExported,
 }: ExportControlsProps) {
-  const [exporting, setExporting] = useState(false);
-  const [progress, setProgress] = useState<ExportProgress | null>(null);
-  const [lastExportPath, setLastExportPath] = useState<string | null>(null);
-  const [cancelling, setCancelling] = useState(false);
-  const [fallbackGaps, setFallbackGaps] = useState<FallbackGap[] | null>(null);
-  const unsubRef = useRef<(() => void) | null>(null);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      unsubRef.current?.();
-      unsubRef.current = null;
-    };
-  }, []);
+  const jobs = useExportJobs();
+  const job = activeJobFor(jobs, project.id);
+  const last = latestFor(jobs, project.id);
+  const exporting = job !== null;
+  const consent = last?.status === "needs-consent" && !last.noticeDismissed ? last : null;
+  const lastExportPath = last?.status === "done" ? (last.outputPath ?? null) : null;
   const hint = format?.hint ?? EXPORT_PRESETS.find((p) => p.value === preset)?.hint ?? "";
 
-  const runExport = async (acceptFallbackGaps = false) => {
+  const runExport = () => {
     if (project.demo_mode || !project.video_path) {
       onNote({ text: "Sample projects can’t be exported. Record a clip first." });
       return;
     }
-    setExporting(true);
-    setCancelling(false);
-    setProgress(null);
-    unsubRef.current?.();
-    unsubRef.current = subscribeExportProgress(project.id, (p) => {
-      if (mountedRef.current) setProgress(p);
-    });
-    try {
-      const rev = onFlushSave ? await onFlushSave(project.id) : project.revision;
-      const res = await exportVideoRemote(
-        project.id,
-        exportOptionsFor(preset, project.fps, format, effectiveWatermark(project)),
-        rev,
-        acceptFallbackGaps,
+    void exportQueue()
+      .enqueue({
+        projectId: project.id,
+        title: project.title,
+        preset,
+        options: exportOptionsFor(preset, project.fps, format, effectiveWatermark(project)),
+      })
+      .catch((err) =>
+        onNote({ text: errorText(err, "Couldn’t start the export. Try again."), error: true }),
       );
-      if (mountedRef.current) setLastExportPath(res.output_path);
-      onExported?.(res.output_path);
-      const summary = exportSummary(res);
-      onNote({
-        text: res.fallback ? `${summary} · made without the GPU` : summary,
-        revealPath: res.output_path,
-      });
-    } catch (err) {
-      if (err instanceof BridgeHttpError && err.fallbackGaps?.length) {
-        if (mountedRef.current) setFallbackGaps(err.fallbackGaps);
-        return;
-      }
-      const msg = errorText(err, "Export failed");
-      onNote({ text: msg, error: msg !== "Export cancelled" });
-    } finally {
-      unsubRef.current?.();
-      unsubRef.current = null;
-      if (mountedRef.current) {
-        setExporting(false);
-        setCancelling(false);
-        setProgress(null);
-      }
-    }
   };
 
-  const handleCancel = async () => {
-    setCancelling(true);
-    try {
-      const res = await cancelVideoExport();
-      if (!res.cancelled && mountedRef.current) setCancelling(false);
-    } catch (err) {
-      if (mountedRef.current) setCancelling(false);
-      onNote({ text: errorText(err, "Couldn’t cancel the export"), error: true });
-    }
+  const handleCancel = () => {
+    if (!job) return;
+    void exportQueue()
+      .cancel(job.id)
+      .catch((err) =>
+        onNote({ text: errorText(err, "Couldn’t cancel the export. Try again."), error: true }),
+      );
   };
 
   const handleCopyLast = async () => {
     if (!lastExportPath) return;
     try {
       await copyExportedFile(lastExportPath);
-      onNote({ text: "Copied exported file to clipboard" });
+      onNote({ text: "Copied the video. Paste it into any app." });
     } catch (err) {
-      onNote({ text: errorText(err, "Couldn’t copy file"), error: true });
+      onNote({ text: errorText(err, "Couldn’t copy the file. Try again."), error: true });
     }
   };
 
@@ -217,16 +177,14 @@ export function ExportControls({
         className="ve-cta rounded-r-none"
         disabled={exporting}
         aria-busy={exporting}
-        onClick={() => void runExport()}
+        onClick={runExport}
       >
         {exporting ? (
           <Spinner data-icon="inline-start" />
         ) : (
-          <Upload data-icon="inline-start" strokeWidth={2} />
+          <Upload data-icon="inline-start" strokeWidth={1.75} />
         )}
-        <span className="tnum">
-          {exporting ? (cancelling ? "Cancelling…" : progressLabel(progress)) : "Export"}
-        </span>
+        <span className="tnum">{buttonLabel(job)}</span>
       </Button>
       <Popover>
         <PopoverTrigger
@@ -238,7 +196,7 @@ export function ExportControls({
             />
           }
         >
-          <ChevronDown strokeWidth={2} />
+          <ChevronDown strokeWidth={1.75} />
         </PopoverTrigger>
         <PopoverContent align="end" sideOffset={8} className="w-72">
           <ExportMenu
@@ -251,11 +209,20 @@ export function ExportControls({
         </PopoverContent>
       </Popover>
       <FallbackConsentDialog
-        gaps={fallbackGaps}
-        onCancel={() => setFallbackGaps(null)}
+        gaps={consent?.gaps ?? null}
+        onCancel={() => {
+          if (consent) exportQueue().dismissNotice(consent.id);
+        }}
         onConfirm={() => {
-          setFallbackGaps(null);
-          void runExport(true);
+          if (!consent) return;
+          void exportQueue()
+            .retry(consent.id, true)
+            .catch((err) =>
+              onNote({
+                text: errorText(err, "Couldn’t queue the export. Try again."),
+                error: true,
+              }),
+            );
         }}
       />
       {exporting && (
@@ -264,10 +231,10 @@ export function ExportControls({
             variant="ghost"
             size="icon"
             aria-label="Cancel export"
-            disabled={cancelling}
-            onClick={() => void handleCancel()}
+            disabled={Boolean(job.cancelling)}
+            onClick={handleCancel}
           >
-            <X strokeWidth={2} />
+            <X strokeWidth={1.75} />
           </Button>
         </Hint>
       )}

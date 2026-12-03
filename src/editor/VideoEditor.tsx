@@ -8,6 +8,11 @@ import {
   type FormatPreset,
   frameFor,
 } from "./video/constants";
+import {
+  isPreviewQuality,
+  PREVIEW_QUALITY_KEY,
+  type PreviewQuality,
+} from "./video/previewSettings";
 import { initialPlayheadFrom } from "./video/projectEdits";
 import { useInspectorLayout } from "./video/useInspectorLayout";
 import { useLiveCamera } from "./video/useLiveCamera";
@@ -32,7 +37,6 @@ interface VideoEditorProps {
   onChange: (next: VideoProject) => void;
   onFlushSave?: FlushSave;
   onBack: () => void;
-  onExported?: (path: string) => void;
   canReveal?: boolean;
 }
 
@@ -51,7 +55,6 @@ export function VideoEditor({
   onChange,
   onFlushSave,
   onBack,
-  onExported,
   canReveal = false,
 }: VideoEditorProps) {
   const storageKey = `reaper:playhead:${project.id}`;
@@ -64,7 +67,15 @@ export function VideoEditor({
   const { setTab } = layout;
   const focusMotion = useCallback(() => setTab("motion"), [setTab]);
   const selection = useZoomSelection(project.zooms);
-  const sources = useVideoSources(project);
+  const [quality, setQualityState] = useState<PreviewQuality>(() =>
+    readJsonPref(PREVIEW_QUALITY_KEY, isPreviewQuality, "auto"),
+  );
+  const onQuality = useCallback((q: PreviewQuality) => {
+    setQualityState(q);
+    writeJsonPref(PREVIEW_QUALITY_KEY, q);
+  }, []);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const sources = useVideoSources(project, quality);
   const player = useVideoPlayer({
     project,
     initialPlayhead,
@@ -126,7 +137,7 @@ export function VideoEditor({
     },
     [projectRef, updateProject],
   );
-  const { frames, peaks } = assets;
+  const { filmstrip, peaks } = assets;
   const inspectorContext = useMemo(
     () => ({
       project,
@@ -136,7 +147,7 @@ export function VideoEditor({
       player,
       camera,
       tasks,
-      frames,
+      filmstrip,
       format,
       onFormat,
       safeArea,
@@ -150,7 +161,7 @@ export function VideoEditor({
       player,
       camera,
       tasks,
-      frames,
+      filmstrip,
       format,
       onFormat,
       safeArea,
@@ -186,10 +197,12 @@ export function VideoEditor({
     jumpMarker: edits.jumpMarker,
     deleteSelectedZoom: edits.deleteSelectedZoom,
     escape: edits.escape,
+    compare: player.setCompare,
+    toggleStats: () => setStatsOpen((open) => !open),
   });
 
   return (
-    <div className="ve" data-inspector={layout.visible ? "open" : "closed"}>
+    <div className="ve editor-in" data-inspector={layout.visible ? "open" : "closed"}>
       <VideoMedia
         player={player}
         sources={sources}
@@ -208,11 +221,9 @@ export function VideoEditor({
         onToggleInspector={() => layout.setOpen((o) => !o)}
         onBack={onBack}
         onNote={showNote}
-        onFlushSave={onFlushSave}
-        onExported={onExported}
       />
       <div className="ve-body">
-        <section className="ve-player" aria-label="Player">
+        <section className="ve-player" aria-label="Player" data-space-plays>
           <VideoStage
             player={player}
             edits={edits}
@@ -220,11 +231,15 @@ export function VideoEditor({
             aimZoom={selection.aimActive ? selection.selectedZoom : null}
             format={project.format}
             safeArea={safeArea}
+            quality={quality}
+            statsOpen={statsOpen}
           />
           <VideoTransport
             player={player}
             project={project}
             initialPlayhead={initialPlayhead}
+            quality={quality}
+            onQuality={onQuality}
             onSpeedChange={(speed) => history.updateProject({ trim: { ...project.trim, speed } })}
           />
         </section>
@@ -242,10 +257,10 @@ export function VideoEditor({
           edits={edits}
           tasks={tasks}
           peaks={peaks}
-          frames={frames}
-          videoSrc={sources.videoSrc}
+          filmstrip={filmstrip}
           onFlushSave={onFlushSave}
           voiceToggle={voiceToggle}
+          onUndo={history.undo}
         />
       </div>
     </div>

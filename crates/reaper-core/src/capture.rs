@@ -3619,8 +3619,8 @@ fn patch_project_derivatives(
     }
 }
 
-/// The proxies, camera join and packed camera preview on one thread, poster and peaks on
-/// another, so a long peaks pass never delays what the studio plays.
+/// The proxies, filmstrip, camera join and packed camera preview on one thread, poster and
+/// peaks on another, so a long peaks pass never delays what the studio plays.
 fn spawn_post_capture_jobs(
     project_id: String,
     video_path: PathBuf,
@@ -3633,6 +3633,7 @@ fn spawn_post_capture_jobs(
         let _job = proxy_job;
         let proxy = generate_preview_proxy(&proxy_source, &proxy_id);
         patch_project_derivatives(&proxy_id, proxy.as_ref(), None, None, &proxy_change);
+        crate::filmstrip::filmstrip_job(&proxy_id);
         generate_monitor_proxies(&proxy_id, &proxy_change);
         join_pending_camera(&proxy_id, &proxy_change);
         build_and_store_preview(&proxy_id, &proxy_change);
