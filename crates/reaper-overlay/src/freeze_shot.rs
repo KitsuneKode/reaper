@@ -1497,7 +1497,8 @@ async fn capture_pointer_output() -> Result<(gdk::Monitor, FrozenFrame)> {
     .map_err(|_| anyhow!("monitor query worker stopped"))??;
     let output = crate::monitor_named(&monitor.name)
         .with_context(|| format!("capture output {} isn't available in GTK", monitor.name))?;
-    let geometry = output.geometry();
+    let geometry =
+        crate::monitor_layout(&output).context("The capture display was disconnected")?;
     if geometry.width() <= 0 || geometry.height() <= 0 {
         bail!("focused output has no logical size");
     }
@@ -1692,7 +1693,7 @@ fn report_error(app: &Application, mode: Mode, error: &anyhow::Error) {
     eprintln!("reaper-overlay: {error:#}");
     let message = match mode {
         Mode::Ocr => "Couldn't copy text from screenshot",
-        Mode::Annotate => "Couldn't open the annotator",
+        Mode::Annotate => "Couldn’t open Quick Annotate",
         Mode::Scroll => "Couldn't complete scroll capture",
         Mode::Quick | Mode::Screenshot => "Couldn't take screenshot",
     };

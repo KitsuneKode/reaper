@@ -103,7 +103,7 @@ impl PillSource {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Region => "Area",
+            Self::Region => "Region",
             Self::Window => "Window",
             Self::Screen => "Monitor",
         }
@@ -272,7 +272,7 @@ fn load_pill_pos(path: &Path, monitor: Option<&gdk::Monitor>) -> Option<PillPos>
         let monitor = monitor?;
         let connector = monitor.connector()?;
         let [left, bottom] = positions.displays.get(connector.as_str())?;
-        let geometry = monitor.geometry();
+        let geometry = monitor_layout(monitor)?;
         return Some(PillPos {
             left: (left * f64::from(geometry.width())).round() as i32,
             bottom: (bottom * f64::from(geometry.height())).round() as i32,
@@ -282,15 +282,14 @@ fn load_pill_pos(path: &Path, monitor: Option<&gdk::Monitor>) -> Option<PillPos>
 }
 
 fn save_pill_pos(path: &Path, pos: Option<PillPos>, monitor: Option<&gdk::Monitor>) {
-    let result = if let Some((monitor, connector)) =
-        monitor.zip(monitor.and_then(gdk::Monitor::connector))
+    let result = if let Some((geometry, connector)) =
+        monitor.and_then(|monitor| monitor_layout(monitor).zip(monitor.connector()))
     {
         let mut positions = fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<DisplayPositions>(&bytes).ok())
             .unwrap_or_default();
         if let Some(pos) = pos {
-            let geometry = monitor.geometry();
             positions.displays.insert(
                 connector.to_string(),
                 [
@@ -329,7 +328,7 @@ fn pill_monitor(win: &ApplicationWindow) -> Option<gdk::Monitor> {
 }
 
 fn monitor_size(win: &ApplicationWindow) -> Option<(i32, i32)> {
-    let g = pill_monitor(win)?.geometry();
+    let g = monitor_layout(&LayerShell::monitor(win).or_else(|| pill_monitor(win))?)?;
     Some((g.width(), g.height()))
 }
 
@@ -347,6 +346,13 @@ fn monitor_named(name: &str) -> Option<gdk::Monitor> {
     gdk_monitors()
         .into_iter()
         .find(|m| m.connector().as_deref() == Some(name))
+}
+
+fn monitor_layout(monitor: &gdk::Monitor) -> Option<gdk::Rectangle> {
+    let connector = monitor.connector()?;
+    let output = hypr::monitors().into_iter().find(|m| m.name == connector)?;
+    let (x, y, width, height) = output.logical_rect();
+    Some(gdk::Rectangle::new(x, y, width, height))
 }
 
 fn pointer_hypr_monitor(monitors: &[hypr::MonitorInfo]) -> Option<&hypr::MonitorInfo> {
@@ -448,8 +454,7 @@ fn move_pill_to_monitor(
         win.set_visible(false);
     }
     win.set_monitor(Some(target));
-    let applied = if let Some(p) = pos.get() {
-        let g = target.geometry();
+    let applied = if let Some((p, g)) = pos.get().zip(monitor_layout(target)) {
         let clamped = clamp_pos(p, (g.width(), g.height()), pill_extent(win));
         pos.set(Some(clamped));
         place_pill(win, Some(clamped));
@@ -544,9 +549,8 @@ struct HiddenSurfaces {
 
 fn surface_monitor_rect(win: &gtk4::Window) -> Option<park::Rect> {
     let surface = win.surface()?;
-    let g = WidgetExt::display(win)
-        .monitor_at_surface(&surface)?
-        .geometry();
+    let monitor = WidgetExt::display(win).monitor_at_surface(&surface)?;
+    let g = monitor_layout(&monitor)?;
     Some(park::Rect::new((g.x(), g.y(), g.width(), g.height())))
 }
 
@@ -605,24 +609,20 @@ fn plan_parking(win: &ApplicationWindow, area: Option<park::Rect>) -> park::Park
     let Some(area) = area else {
         return park::Park::Hide;
     };
-    let Some(mon) = LayerShell::monitor(win)
+    let Some(connector) = LayerShell::monitor(win)
         .or_else(|| pill_monitor(win))
-        .map(|m| m.geometry())
+        .and_then(|m| m.connector())
     else {
         return park::Park::Hide;
     };
-    let current = park::Rect::new((mon.x(), mon.y(), mon.width(), mon.height()));
-    let monitors: Vec<(String, park::Rect)> = gdk_monitors()
-        .iter()
-        .filter_map(|m| {
-            let g = m.geometry();
-            Some((
-                m.connector()?.to_string(),
-                park::Rect::new((g.x(), g.y(), g.width(), g.height())),
-            ))
-        })
+    let monitors: Vec<_> = hypr::monitors()
+        .into_iter()
+        .map(|m| (m.name.clone(), park::Rect::new(m.logical_rect())))
         .collect();
-    park::plan(area, current, &monitors)
+    let Some((_, current)) = monitors.iter().find(|(name, _)| name == connector.as_str()) else {
+        return park::Park::Hide;
+    };
+    park::plan(area, *current, &monitors)
 }
 
 fn apply_parking(
@@ -641,7 +641,7 @@ fn apply_parking(
         park::Park::Stay => return None,
         park::Park::Monitor(name) => {
             let monitor = monitor_named(name)?;
-            let geometry = monitor.geometry();
+            let geometry = monitor_layout(&monitor)?;
             let size = pill_extent(win);
             let finish = PillPos {
                 left: (geometry.width() - size.0) / 2,
@@ -1851,7 +1851,7 @@ fn rebuild_shot_popover(box_w: &GtkBox, pop: &Popover, start: &Rc<dyn Fn(ShotReq
         (
             Icon::SourceArea,
             "Freeze & select",
-            "Click a window or drag an area",
+            "Click a window or drag a region",
             ShotRequest::Freeze(freeze_shot::Mode::Screenshot),
         ),
         (
@@ -1862,8 +1862,8 @@ fn rebuild_shot_popover(box_w: &GtkBox, pop: &Popover, start: &Rc<dyn Fn(ShotReq
         ),
         (
             Icon::Text,
-            "Copy text (OCR)",
-            "Select an area, copy its words",
+            "Copy text",
+            "Select a region to copy its text",
             ShotRequest::Freeze(freeze_shot::Mode::Ocr),
         ),
         (
@@ -2172,6 +2172,7 @@ fn divider() -> DrawingArea {
     area.set_valign(Align::Center);
     area.add_css_class("pill-divider");
     area.set_draw_func(|area, cr, _, h| {
+        glass::set_surface_scale(area, cr);
         let _ = glass::draw_dashed_divider(cr, 0.0, 0.0, f64::from(h), Rgba::from(area.color()));
     });
     area
@@ -2212,7 +2213,8 @@ fn cta_button(theme: &Rc<Cell<GlassTheme>>, lead: &impl IsA<Widget>, label: &Lab
     {
         let weak = btn.downgrade();
         let theme = Rc::clone(theme);
-        bg.set_draw_func(move |_, cr, w, h| {
+        bg.set_draw_func(move |area, cr, w, h| {
+            glass::set_surface_scale(area, cr);
             let flags = weak
                 .upgrade()
                 .map_or(StateFlags::NORMAL, |b| b.state_flags());
@@ -2274,6 +2276,7 @@ impl Slide {
         let weak = Rc::downgrade(&slide);
         let theme = Rc::clone(theme);
         slide.area.set_draw_func(move |area, cr, _, _| {
+            glass::set_surface_scale(area, cr);
             let Some(s) = weak.upgrade() else {
                 return;
             };
@@ -2312,6 +2315,11 @@ impl Slide {
         if self.index.replace(index) == index {
             return;
         }
+        if glass::reduce_motion() {
+            self.started.set(None);
+            self.area.queue_draw();
+            return;
+        }
         self.from.set(self.x.get());
         self.started.set(Some(Instant::now()));
         let weak = Rc::downgrade(self);
@@ -2326,6 +2334,7 @@ impl Slide {
 }
 
 fn install_css() {
+    glass::read_motion_setting();
     let provider = CssProvider::new();
     provider.load_from_string(OVERLAY_CSS);
     if let Some(display) = gdk::Display::default() {
@@ -2406,8 +2415,7 @@ fn build_ui(
     place_pill(&window, pos.get());
     if let Some(monitor) = home_monitor.as_ref() {
         window.set_monitor(Some(monitor));
-        if let Some(p) = pos.get() {
-            let g = monitor.geometry();
+        if let Some((p, g)) = pos.get().zip(monitor_layout(monitor)) {
             let clamped = clamp_pos(p, (g.width(), g.height()), (420, glass::PILL_HEIGHT as i32));
             pos.set(Some(clamped));
             place_pill(&window, Some(clamped));
@@ -2426,7 +2434,10 @@ fn build_ui(
                 };
             };
             let monitor = pill_monitor(&win);
-            let mon_h = monitor.as_ref().map(|m| m.geometry().height());
+            let mon_h = monitor
+                .as_ref()
+                .and_then(monitor_layout)
+                .map(|g| g.height());
             let pill_bottom = win.margin(Edge::Bottom);
             let above = pill_bottom + win.height() + TRAY_GAP;
             let room = mon_h.map_or(i32::MAX, |h| h - above - 8);
@@ -2478,7 +2489,8 @@ fn build_ui(
     {
         let st = Rc::clone(&state);
         let theme = Rc::clone(&theme);
-        glass_bg.set_draw_func(move |_, cr, w, h| {
+        glass_bg.set_draw_func(move |area, cr, w, h| {
+            glass::set_surface_scale(area, cr);
             let _ = glass::draw_pill_backdrop(
                 cr,
                 f64::from(w),
@@ -2567,7 +2579,7 @@ fn build_ui(
     let (shot_btn, _) = pill_button(
         Icon::Screenshot,
         "Screenshot",
-        "Freeze & select · right-click for OCR, annotate",
+        "Select a region · right-click for more options",
     );
     let (fold_btn, _) = pill_button(
         Icon::Collapse,
@@ -2729,7 +2741,7 @@ fn build_ui(
     let (compact_shot, _) = pill_button(
         Icon::Screenshot,
         "Screenshot",
-        "Freeze & select · right-click for OCR, annotate",
+        "Select a region · right-click for more options",
     );
     let (expand_btn, _) = pill_button(Icon::Expand, "Expand", "Bring back every control");
     expand_btn.add_css_class("pill-fold");
@@ -2809,6 +2821,12 @@ fn build_ui(
                     (_, StopState::Ready) => "Stop",
                     (_, StopState::Failed) => "Retry stop",
                 });
+                let saving = st.saving || st.stop == StopState::Pending;
+                if saving {
+                    live_dot.add_css_class("is-saving");
+                } else {
+                    live_dot.remove_css_class("is-saving");
+                }
                 if st.paused {
                     live_dot.add_css_class("is-paused");
                     pause_view.set_icon(Icon::Play);
@@ -2886,8 +2904,7 @@ fn build_ui(
                 let theme = Rc::clone(&theme);
                 tray.check_unseen(move |unseen| {
                     let still_closed = weak.upgrade().is_some_and(|t| !t.is_open());
-                    pins_view
-                        .set_badge((unseen && still_closed).then(|| theme.get().palette().accent));
+                    pins_view.set_badge((unseen && still_closed).then(|| theme.get().accent()));
                 });
             }
         });
@@ -3337,9 +3354,25 @@ fn build_ui(
                     return;
                 }
             }
+            if matches!(shot, ShotRequest::Freeze(_))
+                && runtime_dir().join("recording.active").is_file()
+            {
+                let allowed = recording_overlay_monitor()
+                    .and_then(|monitor| monitor.connector())
+                    .zip(pointer_gdk_monitor().and_then(|monitor| monitor.connector()))
+                    .is_some_and(|(safe, target)| safe == target);
+                if !allowed {
+                    show_shot_status(
+                        &app,
+                        "Move to an unrecorded display to select a screenshot.",
+                    );
+                    return;
+                }
+            }
             st.borrow_mut().last_visible_at = Instant::now();
             let hidden = hide_surfaces(true, PinCover::All);
-            let restore_pill = hidden.pill && st.borrow().recording;
+            let restore_pill = hidden.pill
+                && (st.borrow().recording || runtime_dir().join("recording.active").is_file());
             let window = window.clone();
             let app = app.clone();
             let cli = Rc::clone(&cli);
@@ -3364,7 +3397,14 @@ fn build_ui(
                         if pending.get() {
                             return glib::ControlFlow::Continue;
                         }
-                        window.set_visible(true);
+                        if !runtime_dir().join("recording.active").is_file()
+                            || (!kuwai_hosts_recording()
+                                && LayerShell::monitor(&window)
+                                    .zip(recording_overlay_monitor())
+                                    .is_some_and(|(window_output, safe)| window_output == safe))
+                        {
+                            window.set_visible(true);
+                        }
                         glib::ControlFlow::Break
                     });
                 }
@@ -3422,7 +3462,15 @@ fn build_ui(
             if cancel_countdown() {
                 return;
             }
-            if st_c.borrow().recording || pending.get() || !prepare(Some(IpcCommand::ToggleRecord))
+            if st_c.borrow().recording
+                || st_c.borrow().saving
+                || pending.get()
+                || runtime_dir().join("recording.active").is_file()
+                || app.windows().iter().any(|window| {
+                    window.has_css_class("reaper-freeze-window")
+                        || window.has_css_class("reaper-scroll-window")
+                })
+                || !prepare(Some(IpcCommand::ToggleRecord))
             {
                 return;
             }
@@ -3445,6 +3493,16 @@ fn build_ui(
                         .or_else(|| LayerShell::monitor(&win_c))
                         .and_then(|monitor| monitor.connector().map(String::from))
                 };
+            }
+            if snap.source == PillSource::Window && snap.selected_window.is_none() {
+                snap.selected_window = hypr::active_window().map(|window| window.address);
+                if snap.selected_window.is_none() {
+                    show_shot_status(&app, "Couldn’t start recording. Choose a window.");
+                    pending.set(false);
+                    st_c.borrow_mut().starting = false;
+                    ref_c();
+                    return;
+                }
             }
             let is_region_source = snap.source == PillSource::Region;
             let launch_with_region = {
@@ -3650,7 +3708,9 @@ fn build_ui(
                     let result = match rx.try_recv() {
                         Ok(result) => result,
                         Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                        Err(mpsc::TryRecvError::Disconnected) => Err("Area selection ended".into()),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Err("Region selection ended".into())
+                        }
                     };
                     if let Ok(Some(rect)) = result {
                         launch_with_region(Some(rect), true);
@@ -3981,7 +4041,18 @@ fn build_ui(
                 IpcCommand::UpdateExecutable => {
                     prepare(None);
                 }
-                IpcCommand::Quit => app.quit(),
+                IpcCommand::Quit => {
+                    if !busy()
+                        && !record_pending.get()
+                        && !runtime_dir().join("recording.active").is_file()
+                        && !app.windows().iter().any(|window| {
+                            window.has_css_class("reaper-freeze-window")
+                                || window.has_css_class("reaper-scroll-window")
+                        })
+                    {
+                        app.quit();
+                    }
+                }
             }
             Duration::ZERO
         })
@@ -5203,7 +5274,7 @@ mod proof {
             } else {
                 (Icon::CameraOff, i.disabled, None)
             },
-            (Icon::PinsTray, i.icon, Some(theme.palette().accent)),
+            (Icon::PinsTray, i.icon, Some(theme.accent())),
             (Icon::Screenshot, i.icon, None),
         ];
         for (n, (icon, c, badge)) in toggles.into_iter().enumerate() {
@@ -5468,7 +5539,7 @@ mod proof {
             (12.0, 14.0),
             (i.save, i.title, save_lip),
         )?;
-        for label in ["Studio", "Pin", "OCR"] {
+        for label in ["Studio", "Pin", "Copy text"] {
             let w = (text_width(label, TEXT, 12.0)? + 22.0).round();
             right -= 4.0 + w;
             capsule(cr, (right, mid - 13.0, w, 26.0), i.chip, None)?;

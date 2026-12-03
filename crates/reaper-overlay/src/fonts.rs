@@ -13,10 +13,8 @@ use std::process::{Command, Stdio};
 pub const GEIST: &str = "Geist";
 #[cfg(test)]
 pub const GEIST_MONO: &str = "Geist Mono";
-#[cfg(test)]
-pub const INSTRUMENT_SERIF: &str = "Instrument Serif";
 
-const BUNDLED: [(&str, &[u8]); 4] = [
+const BUNDLED: [(&str, &[u8]); 2] = [
     (
         "Geist.ttf",
         include_bytes!("../../../assets/fonts/Geist.ttf"),
@@ -24,14 +22,6 @@ const BUNDLED: [(&str, &[u8]); 4] = [
     (
         "GeistMono.ttf",
         include_bytes!("../../../assets/fonts/GeistMono.ttf"),
-    ),
-    (
-        "InstrumentSerif-Regular.ttf",
-        include_bytes!("../../../assets/fonts/InstrumentSerif-Regular.ttf"),
-    ),
-    (
-        "InstrumentSerif-Italic.ttf",
-        include_bytes!("../../../assets/fonts/InstrumentSerif-Italic.ttf"),
     ),
 ];
 
@@ -111,17 +101,13 @@ mod tests {
         assert_eq!(TextFont::Sans.primary(), GEIST);
         assert_eq!(TextFont::Display.primary(), GEIST);
         assert_eq!(TextFont::Mono.primary(), GEIST_MONO);
-        assert_eq!(TextFont::Serif.primary(), INSTRUMENT_SERIF);
         let css = include_str!("theme.css");
         for line in css.lines().filter(|l| l.contains("font-family")) {
             let first = line
                 .split_once(':')
                 .and_then(|(_, v)| v.split(',').next())
                 .map(|f| f.trim().trim_matches('"'));
-            assert!(
-                matches!(first, Some(GEIST | GEIST_MONO | INSTRUMENT_SERIF)),
-                "{line}"
-            );
+            assert!(matches!(first, Some(GEIST | GEIST_MONO)), "{line}");
         }
     }
 
@@ -138,7 +124,7 @@ mod tests {
         assert_eq!(install_into(&dir)?, 0, "a second start writes nothing");
 
         fs::write(dir.join("GeistMono.ttf"), b"truncated")?;
-        fs::remove_file(dir.join("InstrumentSerif-Italic.ttf"))?;
+        fs::remove_file(dir.join("Geist.ttf"))?;
         assert_eq!(install_into(&dir)?, 2, "only the damaged and missing faces");
         let leftovers = fs::read_dir(&dir)?
             .filter_map(Result::ok)

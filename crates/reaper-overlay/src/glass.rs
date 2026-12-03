@@ -6,6 +6,11 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+#[path = "tokens_gen.rs"]
+mod tokens;
+
+pub const DARK_ACCENT: Rgba = tokens::DARK_PRIMARY;
+
 /// Logical height of the idle and recording pill.
 pub const PILL_HEIGHT: f64 = 44.0;
 /// Where the nested main capsule begins; everything left of it is the grip ear.
@@ -13,11 +18,12 @@ pub const EAR_WIDTH: f64 = 22.0;
 /// Corner radius of the active-source highlight square.
 pub const SOURCE_RADIUS: f64 = 10.0;
 /// Inset of every nested control from the main capsule's edge.
+#[cfg(test)]
 pub const CAPSULE_INSET: f64 = 5.0;
 /// Left corners of the main capsule: concentric with the source square it holds.
-pub const CAPSULE_LEFT_RADIUS: f64 = SOURCE_RADIUS + CAPSULE_INSET;
+pub const CAPSULE_LEFT_RADIUS: f64 = 14.0;
 /// Left corners of the grip ear tucked behind the main capsule.
-pub const EAR_LEFT_RADIUS: f64 = 13.0;
+pub const EAR_LEFT_RADIUS: f64 = 14.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GlassTheme {
@@ -96,7 +102,6 @@ pub struct Palette {
     pub rim_bounce: f64,
     pub ring: Rgba,
     pub ear_shadow: f64,
-    pub accent: Rgba,
     pub cta_fill: Rgba,
     pub cta_hover: Rgba,
     pub cta_border: Rgba,
@@ -104,6 +109,27 @@ pub struct Palette {
 }
 
 impl GlassTheme {
+    pub fn accent(self) -> Rgba {
+        match self {
+            Self::Light => tokens::LIGHT_PRIMARY,
+            Self::Dark => tokens::DARK_PRIMARY,
+        }
+    }
+
+    fn accent_fill(self) -> Rgba {
+        match self {
+            Self::Light => tokens::LIGHT_PRIMARY_FILL,
+            Self::Dark => tokens::DARK_PRIMARY_FILL,
+        }
+    }
+
+    pub fn danger(self) -> Rgba {
+        match self {
+            Self::Light => tokens::LIGHT_DANGER,
+            Self::Dark => tokens::DARK_DANGER,
+        }
+    }
+
     pub fn palette(self) -> Palette {
         match self {
             Self::Light => Palette {
@@ -117,7 +143,6 @@ impl GlassTheme {
                 rim_bounce: 0.48,
                 ring: Rgba::new(0.0, 0.0, 0.0, 0.14),
                 ear_shadow: 0.08,
-                accent: Rgba::rgb8(0x00, 0x7a, 0xff, 1.0),
                 cta_fill: Rgba::rgb8(235, 239, 244, 0.94),
                 cta_hover: Rgba::rgb8(224, 229, 236, 0.98),
                 cta_border: Rgba::new(0.0, 0.0, 0.0, 0.10),
@@ -134,7 +159,6 @@ impl GlassTheme {
                 rim_bounce: 0.24,
                 ring: Rgba::new(0.0, 0.0, 0.0, 0.68),
                 ear_shadow: 0.34,
-                accent: Rgba::rgb8(0x0a, 0x84, 0xff, 1.0),
                 cta_fill: Rgba::new(1.0, 1.0, 1.0, 0.18),
                 cta_hover: Rgba::new(1.0, 1.0, 1.0, 0.26),
                 cta_border: Rgba::new(1.0, 1.0, 1.0, 0.16),
@@ -164,7 +188,49 @@ impl GlassTheme {
         };
         widget.remove_css_class(other.css_class());
         widget.add_css_class(self.css_class());
+        if reduce_motion() {
+            widget.add_css_class("reduce-motion");
+        } else {
+            widget.remove_css_class("reduce-motion");
+        }
     }
+}
+
+thread_local! {
+    static HYPR_REDUCE_MOTION: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn read_motion_setting() {
+    let disabled = crate::hypr::option_json("animations:enabled")
+        .and_then(|value| value.get("int").and_then(serde_json::Value::as_i64))
+        == Some(0);
+    HYPR_REDUCE_MOTION.set(disabled);
+}
+
+pub fn reduce_motion() -> bool {
+    HYPR_REDUCE_MOTION.get()
+        || gtk4::Settings::default().is_some_and(|settings| !settings.is_gtk_enable_animations())
+}
+
+static SURFACE_SCALE: cairo::UserDataKey<f64> = cairo::UserDataKey::new();
+
+pub fn set_surface_scale(widget: &impl IsA<Widget>, cr: &cairo::Context) {
+    if let Some(surface) = widget.native().and_then(|native| native.surface()) {
+        let _ = cr
+            .target()
+            .set_user_data(&SURFACE_SCALE, Rc::new(surface.scale()));
+    }
+}
+
+fn physical_pixel(cr: &cairo::Context) -> f64 {
+    1.0 / cr
+        .target()
+        .user_data(&SURFACE_SCALE)
+        .map_or(1.0, |scale| (*scale).max(1.0))
+}
+
+fn pixel_center(x: f64, pixel: f64) -> f64 {
+    ((x / pixel).floor() + 0.5) * pixel
 }
 
 /// Reads one theme word from env values, kuwai state or `color-scheme`.
@@ -465,12 +531,17 @@ fn rim(
     (rl, rr): (f64, f64),
     strength: f64,
 ) -> Result<(), cairo::Error> {
+    let pixel = physical_pixel(cr);
+    let left = pixel_center(x + 1.45, pixel);
+    let top = pixel_center(y + 1.45, pixel);
+    let right = pixel_center(x + w - 1.45, pixel);
+    let bottom = pixel_center(y + h - 1.45, pixel);
     asymmetric_rounded_rect(
         cr,
-        x + 1.45,
-        y + 1.45,
-        w - 2.9,
-        h - 2.9,
+        left,
+        top,
+        right - left,
+        bottom - top,
         (rl - 1.45).max(0.5),
         (rr - 1.45).max(0.5),
     );
@@ -481,7 +552,7 @@ fn rim(
     g.add_color_stop_rgba(0.70, c.r, c.g, c.b, p.rim_bounce * 0.35 * strength);
     g.add_color_stop_rgba(1.0, c.r, c.g, c.b, p.rim_bounce * strength);
     cr.set_source(&g)?;
-    cr.set_line_width(1.1);
+    cr.set_line_width(pixel);
     cr.stroke()
 }
 
@@ -491,9 +562,14 @@ fn ring(
     (x, y, w, h): (f64, f64, f64, f64),
     (rl, rr): (f64, f64),
 ) {
-    asymmetric_rounded_rect(cr, x, y, w, h, rl, rr);
+    let pixel = physical_pixel(cr);
+    let left = pixel_center(x, pixel);
+    let top = pixel_center(y, pixel);
+    let right = pixel_center(x + w, pixel);
+    let bottom = pixel_center(y + h, pixel);
+    asymmetric_rounded_rect(cr, left, top, right - left, bottom - top, rl, rr);
     p.ring.set(cr);
-    cr.set_line_width(1.0);
+    cr.set_line_width(pixel);
     let _ = cr.stroke();
 }
 
@@ -600,9 +676,10 @@ pub fn draw_pill_backdrop(
 
     if recording {
         let g = cairo::LinearGradient::new(x, y, x + w, y + h);
-        g.add_color_stop_rgba(0.0, 1.0, 0.23, 0.19, 0.10);
-        g.add_color_stop_rgba(0.5, 1.0, 0.23, 0.19, 0.0);
-        g.add_color_stop_rgba(1.0, 1.0, 0.23, 0.19, 0.05);
+        let danger = theme.danger();
+        g.add_color_stop_rgba(0.0, danger.r, danger.g, danger.b, 0.10);
+        g.add_color_stop_rgba(0.5, danger.r, danger.g, danger.b, 0.0);
+        g.add_color_stop_rgba(1.0, danger.r, danger.g, danger.b, 0.05);
         cr.set_source(&g)?;
         cr.paint()?;
     }
@@ -626,13 +703,12 @@ pub fn draw_source_highlight(
     h: f64,
     theme: GlassTheme,
 ) -> Result<(), cairo::Error> {
-    let p = theme.palette();
     cr.save()?;
     rounded_rect(cr, x, y + 0.5, w, h, SOURCE_RADIUS);
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
     cr.fill()?;
     rounded_rect(cr, x, y, w, h, SOURCE_RADIUS);
-    p.accent.set(cr);
+    theme.accent_fill().set(cr);
     cr.fill_preserve()?;
     let g = cairo::LinearGradient::new(0.0, y, 0.0, y + h);
     g.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.20);
@@ -698,11 +774,14 @@ pub fn draw_dashed_divider(
 ) -> Result<(), cairo::Error> {
     cr.save()?;
     color.set(cr);
-    cr.set_line_width(1.0);
+    let pixel = physical_pixel(cr);
+    let x = pixel_center(x, pixel);
+    let dash = (3.0 / pixel).round() * pixel;
+    cr.set_line_width(pixel);
     cr.set_line_cap(cairo::LineCap::Butt);
-    cr.set_dash(&[3.0, 3.0], 0.0);
-    cr.move_to(x.floor() + 0.5, y0);
-    cr.line_to(x.floor() + 0.5, y1);
+    cr.set_dash(&[dash, dash], 0.0);
+    cr.move_to(x, (y0 / pixel).round() * pixel);
+    cr.line_to(x, (y1 / pixel).round() * pixel);
     cr.stroke()?;
     cr.restore()
 }
@@ -718,7 +797,8 @@ pub fn glass_surface<W: IsA<Widget>>(
     bg.add_css_class("glass-bg");
     bg.set_can_target(false);
     let theme = Rc::clone(theme);
-    bg.set_draw_func(move |_, cr, w, h| {
+    bg.set_draw_func(move |area, cr, w, h| {
+        set_surface_scale(area, cr);
         let _ = draw_glass_panel(cr, f64::from(w), f64::from(h), radius, theme.get());
     });
     overlay.set_child(Some(&bg));
@@ -794,12 +874,11 @@ mod tests {
     }
 
     #[test]
-    fn asymmetric_radii_are_kshv_concentric_and_fit_the_rect() {
-        assert_eq!(CAPSULE_LEFT_RADIUS, SOURCE_RADIUS + CAPSULE_INSET);
-        assert_eq!(CAPSULE_LEFT_RADIUS, 15.0);
+    fn pill_uses_the_glass_radius_and_fits_the_rect() {
+        assert_eq!(CAPSULE_LEFT_RADIUS, 14.0);
         let [(outer, outer_r), (main, main_r)] = pill_geometry(420.0, 44.0, EAR_WIDTH);
         assert_eq!(outer_r, (EAR_LEFT_RADIUS, outer.3 * 0.5));
-        assert_eq!(main_r, (15.0, main.3 * 0.5));
+        assert_eq!(main_r, (14.0, main.3 * 0.5));
         assert_eq!(main.0 - outer.0, EAR_WIDTH);
         assert_eq!(main.0 + main.2, outer.0 + outer.2);
         assert_eq!(fit_radii(100.0, 44.0, 15.0, 99.0), (15.0, 22.0));

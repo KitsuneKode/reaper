@@ -39,27 +39,19 @@ const SCREEN_SHARE: f64 = 0.82;
 const PAD: f64 = 12.0;
 const TOOLBAR_H: f64 = 46.0;
 const TOPBAR_H: f64 = 44.0;
-const WELL_RADIUS: f64 = 12.0;
+const WELL_RADIUS: f64 = 10.0;
 const HISTORY_CAP: usize = 200;
 /// Arrow-key nudges of one mark that follow each other this closely are one undo step.
 const NUDGE_BURST: Duration = Duration::from_millis(500);
 
-/// The Apple system palette the toolbar offers, in order (keys 1–5).
+/// The mark colours the toolbar offers, in shortcut order.
 pub const SWATCHES: [(&str, Rgba); 5] = [
     ("Red", Rgba::rgb8(0xff, 0x45, 0x3a, 1.0)),
     ("Yellow", Rgba::rgb8(0xff, 0xd6, 0x0a, 1.0)),
-    ("Blue", Rgba::rgb8(0x0a, 0x84, 0xff, 1.0)),
+    ("Indigo", glass::DARK_ACCENT),
     ("Green", Rgba::rgb8(0x30, 0xd1, 0x58, 1.0)),
     ("White", Rgba::rgb8(0xff, 0xff, 0xff, 1.0)),
 ];
-
-/// The system blue the selection frame and its handles are drawn in.
-fn selection_ink(theme: GlassTheme) -> Rgba {
-    match theme {
-        GlassTheme::Dark => Rgba::rgb8(0x0a, 0x84, 0xff, 1.0),
-        GlassTheme::Light => Rgba::rgb8(0x00, 0x7a, 0xff, 1.0),
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -201,29 +193,22 @@ impl Redact {
     }
 }
 
-/// The four label faces the Text tool offers.
+/// The three label faces the Text tool offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextFont {
     #[default]
     Sans,
     Display,
     Mono,
-    Serif,
 }
 
 impl TextFont {
-    pub const ALL: [TextFont; 4] = [
-        TextFont::Sans,
-        TextFont::Display,
-        TextFont::Mono,
-        TextFont::Serif,
-    ];
+    pub const ALL: [TextFont; 3] = [TextFont::Sans, TextFont::Display, TextFont::Mono];
 
     pub fn family(self) -> &'static str {
         match self {
             Self::Sans | Self::Display => "Geist, Inter, Adwaita Sans, sans-serif",
             Self::Mono => "Geist Mono, JetBrains Mono, Fira Code, Adwaita Mono, monospace",
-            Self::Serif => "Instrument Serif, Georgia, FreeSerif, Noto Serif, serif",
         }
     }
 
@@ -237,7 +222,6 @@ impl TextFont {
             Self::Sans => "Sans",
             Self::Display => "Bold",
             Self::Mono => "Mono",
-            Self::Serif => "Serif",
         }
     }
 
@@ -245,14 +229,6 @@ impl TextFont {
         match self {
             Self::Sans | Self::Mono => pango::Weight::Semibold,
             Self::Display => pango::Weight::Heavy,
-            Self::Serif => pango::Weight::Normal,
-        }
-    }
-
-    pub fn style(self) -> pango::Style {
-        match self {
-            Self::Serif => pango::Style::Italic,
-            _ => pango::Style::Normal,
         }
     }
 
@@ -260,7 +236,7 @@ impl TextFont {
         match self {
             Self::Sans => -0.01,
             Self::Display => -0.025,
-            Self::Mono | Self::Serif => 0.0,
+            Self::Mono => 0.0,
         }
     }
 
@@ -268,7 +244,6 @@ impl TextFont {
         let mut d = pango::FontDescription::new();
         d.set_family(self.family());
         d.set_weight(self.weight());
-        d.set_style(self.style());
         d.set_absolute_size(px * f64::from(pango::SCALE));
         d
     }
@@ -278,7 +253,6 @@ impl TextFont {
             Self::Sans => "qa-font-sans",
             Self::Display => "qa-font-display",
             Self::Mono => "qa-font-mono",
-            Self::Serif => "qa-font-serif",
         }
     }
 }
@@ -3121,7 +3095,7 @@ impl Editor {
         let (x0, y0) = self.to_screen(f, (b.x, b.y));
         let (x1, y1) = self.to_screen(f, (b.x + b.w, b.y + b.h));
         let pad = 4.0;
-        let c = selection_ink(self.theme());
+        let c = self.theme().accent();
         cr.save()?;
         if !(selected && matches!(mark.shape, Shape::Arrow { .. })) {
             glass::rounded_rect(
@@ -3561,7 +3535,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
         "G · Add a studio gradient backdrop, rounded corners and a shadow on export",
     );
     let ocr_btn = chip(
-        "OCR",
+        "Copy text",
         "Copy the text in this shot (redactions stay redacted)",
     );
     let pin_btn = chip("Pin", "Save and float it above every window");
@@ -3570,7 +3544,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
         top.append(b);
     }
     let save_btn = icon_chip(Icon::Save, "Save", "qa-save");
-    crate::attach_custom_tooltip(&save_btn, "Save", "Ctrl+S · keeps it in Recent Captures");
+    crate::attach_custom_tooltip(&save_btn, "Save", "Ctrl+S · keeps it in Recent captures");
     let copy_btn = icon_chip(Icon::Copy, "Copy", "qa-copy");
     crate::attach_custom_tooltip(&copy_btn, "Copy", "Enter · Ctrl+C · full resolution");
     top.append(&save_btn);
@@ -4657,9 +4631,11 @@ mod tests {
         let mut out = flatten(&img, &snap)?;
         let argb = |p: u32| ((p >> 24) as u8, (p >> 16) as u8, (p >> 8) as u8, p as u8);
         let (a, r, g, b) = argb(pixel(&mut out, 200, 150));
-        assert!(
-            a == 255 && b > 240 && r < 30 && g > 110,
-            "arrow shaft {r},{g},{b}"
+        let ink = glass::DARK_ACCENT;
+        let channel = |value: f64| (value * 255.0).round() as u8;
+        assert_eq!(
+            (a, r, g, b),
+            (255, channel(ink.r), channel(ink.g), channel(ink.b))
         );
         let (a, _, _, _) = argb(pixel(&mut out, 350, 150));
         assert_eq!(a, 255, "arrow head near the tip");
@@ -5420,18 +5396,6 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_frame_follows_the_theme_blue() {
-        assert_eq!(
-            selection_ink(GlassTheme::Dark),
-            Rgba::rgb8(0x0a, 0x84, 0xff, 1.0)
-        );
-        assert_eq!(
-            selection_ink(GlassTheme::Light),
-            Rgba::rgb8(0x00, 0x7a, 0xff, 1.0)
-        );
-    }
-
-    #[test]
     fn every_placed_mark_is_hit_on_its_ink_and_missed_beside_it() {
         let marks = board();
         let unit = unit_for(400, 300);
@@ -5528,14 +5492,14 @@ mod tests {
             }
         ));
         assert!(
-            !h.restyle(0, Restyle::Font(TextFont::Serif)),
+            !h.restyle(0, Restyle::Font(TextFont::Mono)),
             "only labels have a face"
         );
-        assert!(h.restyle(1, Restyle::Font(TextFont::Serif)));
+        assert!(h.restyle(1, Restyle::Font(TextFont::Mono)));
         assert!(h.restyle(1, Restyle::Pill(false)));
         assert_eq!(
             h.current().marks[1].shape,
-            label((170.0, 40.0), "hi", TextFont::Serif, false)
+            label((170.0, 40.0), "hi", TextFont::Mono, false)
         );
 
         assert!(h.retext(1, "  hello\nworld \n"));
@@ -5725,7 +5689,7 @@ mod tests {
     }
 
     #[test]
-    fn the_four_faces_are_distinct_pango_stacks_and_measure_exactly() -> Res {
+    fn the_label_faces_are_distinct_pango_stacks_and_measure_exactly() -> Res {
         let widths: Vec<f64> = TextFont::ALL
             .iter()
             .map(|f| measure_text("Ship it 42", *f, 26.0).0)
@@ -5736,7 +5700,6 @@ mod tests {
             }
         }
         assert!(TextFont::Display.weight() > TextFont::Sans.weight());
-        assert_eq!(TextFont::Serif.style(), pango::Style::Italic);
         assert!(TextFont::Mono.family().contains("monospace"));
         assert_eq!(TextFont::Sans.primary(), "Geist");
         let one = measure_text("Ag", TextFont::Sans, 26.0).1;

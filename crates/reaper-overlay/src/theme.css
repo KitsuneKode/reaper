@@ -127,7 +127,7 @@ window.reaper-window.theme-light.background {
 }
 
 .reaper-window button.pill-btn:focus-visible {
-  box-shadow: inset 0 0 0 2px rgba(10, 132, 255, 0.70);
+  box-shadow: inset 0 0 0 2px @reaper_dark_primary_line;
 }
 
 .reaper-window button.pill-btn.is-muted {
@@ -163,7 +163,7 @@ window.reaper-window.theme-light.background {
 }
 
 .theme-light button.pill-btn:focus-visible {
-  box-shadow: inset 0 0 0 2px rgba(0, 122, 255, 0.55);
+  box-shadow: inset 0 0 0 2px @reaper_light_primary_line;
 }
 
 .theme-light button.pill-btn.is-muted {
@@ -207,12 +207,12 @@ window.reaper-window.theme-light.background {
 /* ( ● Record ) — the capsule itself is painted in Cairo */
 .reaper-window button.pill-cta {
   min-height: 34px;
-  border-radius: 17px;
+  border-radius: 14px;
   color: rgba(255, 255, 255, 0.96);
 }
 
 .reaper-window button.pill-cta:focus-visible {
-  box-shadow: inset 0 0 0 2px rgba(10, 132, 255, 0.70);
+  box-shadow: inset 0 0 0 2px @reaper_dark_primary_line;
 }
 
 .reaper-window button.pill-cta:disabled {
@@ -224,7 +224,7 @@ window.reaper-window.theme-light.background {
 }
 
 .theme-light button.pill-cta:focus-visible {
-  box-shadow: inset 0 0 0 2px rgba(0, 122, 255, 0.55);
+  box-shadow: inset 0 0 0 2px @reaper_light_primary_line;
 }
 
 .pill-cta-row {
@@ -233,7 +233,7 @@ window.reaper-window.theme-light.background {
 
 .pill-cta-label {
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
   letter-spacing: -0.01em;
 }
 
@@ -241,15 +241,51 @@ window.reaper-window.theme-light.background {
 .pill-live-dot {
   min-width: 8px;
   min-height: 8px;
-  border-radius: 4px;
+  border-radius: 6px;
+  background-color: @reaper_dark_danger;
+}
+
+.theme-light .pill-rec-dot,
+.theme-light .pill-live-dot {
   background-color: @reaper_light_danger;
 }
 
+@keyframes reaper-recording-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.48; }
+}
+
+.pill-live-dot {
+  animation: reaper-recording-pulse 1.4s ease-in-out infinite;
+}
+
 .pill-live-dot.is-paused {
-  background-color: #ff9f0a;
+  animation: none;
+  background-color: @reaper_dark_warn;
+}
+
+.theme-light .pill-live-dot.is-paused {
+  background-color: @reaper_light_warn;
+}
+
+.pill-live-dot.is-saving {
+  animation: none;
+  opacity: 0.48;
+}
+
+.pill-live-dot.is-saving.is-paused {
+  background-color: @reaper_dark_danger;
+}
+
+.theme-light .pill-live-dot.is-saving.is-paused {
+  background-color: @reaper_light_danger;
 }
 
 .pill-stop-icon {
+  color: @reaper_dark_danger;
+}
+
+.theme-light .pill-stop-icon {
   color: @reaper_light_danger;
 }
 
@@ -304,8 +340,8 @@ popover.pill-popover > contents {
 }
 
 .pop-heading {
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
   letter-spacing: 0.06em;
   color: rgba(255, 255, 255, 0.50);
   padding: 5px 8px 3px 8px;
@@ -326,7 +362,7 @@ popover.pill-popover > contents {
 }
 
 .reaper-window button.pop-item {
-  border-radius: 9px;
+  border-radius: 8px;
   padding: 6px 8px;
   font-size: 12px;
   color: rgba(255, 255, 255, 0.90);
@@ -340,9 +376,9 @@ popover.pill-popover > contents {
 }
 
 .reaper-window button.pop-item.is-selected {
-  background-color: rgba(10, 132, 255, 0.22);
+  background-color: @reaper_dark_primary_soft;
   color: #ffffff;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .theme-light button.pop-item {
@@ -356,12 +392,12 @@ popover.pill-popover > contents {
 }
 
 .theme-light button.pop-item.is-selected {
-  background-color: rgba(0, 122, 255, 0.12);
+  background-color: @reaper_light_primary_soft;
   color: #050505;
 }
 
 .pop-item-sub {
-  font-size: 10px;
+  font-size: 11px;
   color: rgba(255, 255, 255, 0.50);
 }
 
@@ -371,7 +407,7 @@ popover.pill-popover > contents {
 
 .pop-check {
   color: @reaper_dark_primary_hover;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .theme-light .pop-check {
@@ -455,7 +491,7 @@ tooltip.background {
 
 .reaper-tip-title {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   color: rgba(255, 255, 255, 0.96);
 }
 
@@ -517,10 +553,10 @@ tooltip.background {
 .reaper-window button.shot-action {
   background-color: rgba(255, 255, 255, 0.13);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 9px;
+  border-radius: 8px;
   padding: 5px 9px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   color: rgba(255, 255, 255, 0.95);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   transition: background-color 120ms ease-out;
@@ -572,7 +608,7 @@ tooltip.background {
 
 .tray-title {
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .tray-subtitle {
@@ -711,15 +747,15 @@ tooltip.background {
   margin: 5px;
   padding: 1px 6px;
   border-radius: 6px;
-  font-size: 9px;
-  font-weight: 700;
+  font-size: 11px;
+  font-weight: 500;
   letter-spacing: 0.04em;
   color: #ffffff;
   background-color: rgba(10, 11, 14, 0.78);
 }
 
 .pin-stamp {
-  font-weight: 600;
+  font-weight: 500;
   letter-spacing: 0;
   font-feature-settings: "tnum";
 }
@@ -728,7 +764,7 @@ tooltip.background {
   margin: 4px;
   min-width: 24px;
   min-height: 24px;
-  border-radius: 7px;
+  border-radius: 8px;
   background-color: rgba(10, 11, 14, 0.78);
   color: #ffffff;
   opacity: 0;
@@ -748,14 +784,14 @@ tooltip.background {
   padding: 3px 10px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   color: #ffffff;
-  background-color: rgba(10, 132, 255, 0.94);
+  background-color: @reaper_dark_primary_fill;
   transition: opacity 180ms ease-out;
 }
 
 .theme-light .pin-flash {
-  background-color: rgba(0, 122, 255, 0.94);
+  background-color: @reaper_light_primary_fill;
 }
 
 .pin-ring {
@@ -772,7 +808,7 @@ tooltip.background {
   padding: 1px 7px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 500;
   color: #ffffff;
   background-color: @reaper_dark_primary;
 }
@@ -787,7 +823,7 @@ tooltip.background {
 }
 
 .qa-canvas {
-  border-radius: 12px;
+  border-radius: 14px;
 }
 
 .qa-toolbar {
@@ -814,13 +850,13 @@ tooltip.background {
 }
 
 .reaper-window button.qa-swatch:focus-visible {
-  box-shadow: inset 0 0 0 2px rgba(10, 132, 255, 0.70);
+  box-shadow: inset 0 0 0 2px @reaper_dark_primary_line;
 }
 
 .reaper-window button.pill-btn.qa-size {
   font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 500;
   min-width: 30px;
 }
 
@@ -876,7 +912,7 @@ tooltip.background {
 }
 
 .qa-text-pop textview:focus-within {
-  border-color: rgba(10, 132, 255, 0.80);
+  border-color: @reaper_dark_primary_line;
 }
 
 .theme-light .qa-text-pop textview {
@@ -890,11 +926,11 @@ tooltip.background {
 .shot-selection-badge {
   background-color: rgba(16, 16, 20, 0.90);
   border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 9px;
+  border-radius: 8px;
   padding: 4px 10px;
   font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   font-feature-settings: "tnum";
   color: rgba(255, 255, 255, 0.96);
 }
@@ -907,7 +943,7 @@ tooltip.background {
 
 .qa-title {
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
   color: rgba(255, 255, 255, 0.94);
   letter-spacing: -0.01em;
 }
@@ -928,7 +964,7 @@ tooltip.background {
 }
 
 .reaper-window button.qa-cancel:hover {
-  background-color: rgba(255, 69, 58, 0.88);
+  background-color: @reaper_dark_danger;
   border-color: transparent;
   color: #ffffff;
 }
@@ -974,7 +1010,7 @@ tooltip.background {
   padding: 0 6px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   color: rgba(255, 255, 255, 0.86);
 }
 
@@ -995,7 +1031,7 @@ tooltip.background {
 .qa-zoom-label {
   font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   font-feature-settings: "tnum";
   color: rgba(255, 255, 255, 0.86);
   padding: 0 6px;
@@ -1022,7 +1058,7 @@ tooltip.background {
   padding: 0 9px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   color: rgba(255, 255, 255, 0.78);
 }
 
@@ -1047,26 +1083,19 @@ tooltip.background {
 
 .reaper-window button.qa-font.qa-font-sans {
   font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
-  font-weight: 600;
+  font-weight: 500;
   letter-spacing: -0.1px;
 }
 
 .reaper-window button.qa-font.qa-font-display {
   font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
-  font-weight: 800;
+  font-weight: 500;
   letter-spacing: -0.3px;
 }
 
 .reaper-window button.qa-font.qa-font-mono {
   font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
-  font-weight: 600;
-}
-
-.reaper-window button.qa-font.qa-font-serif {
-  font-family: "Instrument Serif", Georgia, FreeSerif, "Noto Serif", serif;
-  font-style: italic;
-  font-weight: 400;
-  font-size: 12px;
+  font-weight: 500;
 }
 
 .qa-resize {
@@ -1098,15 +1127,15 @@ tooltip.background {
   min-height: 22px;
   margin: 7px;
   border-radius: 999px;
-  background-color: rgba(248, 249, 252, 0.94);
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  color: #111216;
+  background-color: @reaper_dark_elevated;
+  border: 1px solid @reaper_dark_line_strong;
+  color: @reaper_dark_ink_1;
   transition: background-color 120ms ease-out;
 }
 
 .reaper-window button.ct-corner:hover {
-  background-color: #ffffff;
-  color: #000000;
+  background-color: @reaper_dark_well_hover;
+  color: @reaper_dark_ink_1;
 }
 
 .reaper-window button.ct-pill {
@@ -1114,26 +1143,42 @@ tooltip.background {
   min-width: 52px;
   padding: 0 14px;
   border-radius: 999px;
-  background-color: rgba(248, 249, 252, 0.94);
-  border: 1px solid rgba(0, 0, 0, 0.10);
-  color: #111216;
+  background-color: @reaper_dark_elevated;
+  border: 1px solid @reaper_dark_line_strong;
+  color: @reaper_dark_ink_1;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   transition: background-color 120ms ease-out;
 }
 
 .reaper-window button.ct-pill:hover {
-  background-color: #ffffff;
-  color: #000000;
+  background-color: @reaper_dark_well_hover;
+  color: @reaper_dark_ink_1;
+}
+
+.reaper-window.theme-light button.ct-corner,
+.reaper-window.theme-light button.ct-pill {
+  background-color: @reaper_light_elevated;
+  border-color: @reaper_light_line_strong;
+  color: @reaper_light_ink_1;
+}
+
+.reaper-window.theme-light button.ct-corner:hover,
+.reaper-window.theme-light button.ct-pill:hover {
+  background-color: @reaper_light_well_hover;
+}
+
+.theme-light .ct-flash {
+  background-color: @reaper_light_primary_fill;
 }
 
 .ct-flash {
   padding: 4px 12px;
   border-radius: 999px;
-  background-color: rgba(10, 132, 255, 0.94);
+  background-color: @reaper_dark_primary_fill;
   color: #ffffff;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   opacity: 0;
   transition: opacity 140ms ease-out;
 }
@@ -1150,7 +1195,7 @@ tooltip.background {
 .count-number {
   font-family: "Geist", "Inter", "Adwaita Sans", sans-serif;
   font-size: 54px;
-  font-weight: 700;
+  font-weight: 500;
   font-feature-settings: "tnum";
   color: #ffffff;
 }
@@ -1167,4 +1212,11 @@ tooltip.background {
 
 .theme-light .count-trail {
   color: rgba(10, 12, 16, 0.64);
+}
+
+.reduce-motion,
+.reduce-motion * {
+  transition-duration: 0s;
+  animation-duration: 0s;
+  animation-iteration-count: 1;
 }
