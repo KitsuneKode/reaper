@@ -8,7 +8,8 @@ import {
 } from "react";
 import { chapterTitleAt, formatTimecode } from "../../lib/spring";
 import { drawVideoComposite, outputGeometry } from "../composite";
-import { HOVER_W } from "./constants";
+import { HOVER_GAP, HOVER_W } from "./constants";
+import { type FilmSprite, spriteTileAt, spriteTileRect } from "./media";
 import { createSeekQueue, type SeekQueue } from "./seekQueue";
 import { clampTimelineZoom, wheelZoomAnchor, zoomToFit } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
@@ -115,23 +116,25 @@ export function useTrackLayout(player: VideoPlayer) {
   return { tracksRef, trackWidth, tlZoom, setTimelineZoom, fitTimelineTo, msAtClientX };
 }
 
-export function useTimelineHover(player: VideoPlayer, msAtClientX: (clientX: number) => number) {
+export function useTimelineHover(
+  player: VideoPlayer,
+  msAtClientX: (clientX: number) => number,
+  filmstrip: FilmSprite | null,
+) {
   const { projectRef, webcamVideoRef } = player;
   const panelRef = useRef<HTMLElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timeRef = useRef<HTMLSpanElement>(null);
   const titleRef = useRef<HTMLSpanElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const spriteRef = useRef(filmstrip);
   const rafRef = useRef(0);
   const msRef = useRef(0);
 
-  const draw = useCallback(() => {
-    rafRef.current = 0;
+  const sizeCanvas = useCallback(() => {
     const c = canvasRef.current;
-    if (!c) return;
-    const p = projectRef.current;
-    const g = outputGeometry(p);
+    if (!c) return null;
+    const g = outputGeometry(projectRef.current);
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.round((HOVER_W - 8) * dpr);
     const h = Math.round((w * g.outH) / g.outW);
@@ -141,14 +144,23 @@ export function useTimelineHover(player: VideoPlayer, msAtClientX: (clientX: num
       c.style.width = `${HOVER_W - 8}px`;
       c.style.height = `${Math.round(h / dpr)}px`;
     }
-    const hv = videoRef.current;
-    const target = msRef.current / 1000;
-    if (hv && !p.demo_mode && Math.abs(hv.currentTime - target) > 0.05) {
-      hv.currentTime = target;
-      return;
-    }
-    drawVideoComposite(c, p, msRef.current, { video: hv, webcam: webcamVideoRef.current });
-  }, [projectRef, webcamVideoRef]);
+    return c;
+  }, [projectRef]);
+
+  const draw = useCallback(() => {
+    rafRef.current = 0;
+    const c = sizeCanvas();
+    if (!c) return;
+    const p = projectRef.current;
+    const sprite = spriteRef.current;
+    const still = sprite
+      ? {
+          source: sprite.image,
+          region: spriteTileRect(sprite, spriteTileAt(sprite, msRef.current)),
+        }
+      : null;
+    drawVideoComposite(c, p, msRef.current, { still, webcam: webcamVideoRef.current });
+  }, [projectRef, sizeCanvas, webcamVideoRef]);
 
   useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
 
@@ -164,24 +176,27 @@ export function useTimelineHover(player: VideoPlayer, msAtClientX: (clientX: num
       const pr = panel.getBoundingClientRect();
       const ms = msAtClientX(clientX);
       msRef.current = ms;
-      const left = Math.max(6, Math.min(pr.width - HOVER_W - 6, clientX - pr.left - HOVER_W / 2));
-      card.style.transform = `translate3d(${left}px,0,0)`;
+      const left = Math.max(pr.left + 6, Math.min(pr.right - HOVER_W - 6, clientX - HOVER_W / 2));
+      sizeCanvas();
+      const top = Math.max(6, pr.top - card.offsetHeight - HOVER_GAP);
+      card.style.transform = `translate3d(${left}px,${top}px,0)`;
       card.classList.add("is-visible");
       if (timeRef.current) timeRef.current.textContent = formatTimecode(ms);
       if (titleRef.current)
         titleRef.current.textContent = chapterTitleAt(ms, projectRef.current.chapters, []) ?? "";
       schedule();
     },
-    [msAtClientX, projectRef, schedule],
+    [msAtClientX, projectRef, schedule, sizeCanvas],
   );
 
   const hide = useCallback(() => cardRef.current?.classList.remove("is-visible"), []);
 
-  const onVideoSeeked = useCallback(() => {
+  useEffect(() => {
+    spriteRef.current = filmstrip;
     if (cardRef.current?.classList.contains("is-visible")) schedule();
-  }, [schedule]);
+  }, [filmstrip, schedule]);
 
-  return { panelRef, cardRef, canvasRef, timeRef, titleRef, videoRef, show, hide, onVideoSeeked };
+  return { panelRef, cardRef, canvasRef, timeRef, titleRef, show, hide };
 }
 
 type TrackPointer = ReactPointerEvent<HTMLDivElement>;

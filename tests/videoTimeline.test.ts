@@ -9,7 +9,6 @@ import {
   detectQuietSpans,
   filmTiles,
   filmTileWidth,
-  filmTimes,
   groupDenseRanges,
   isTrimDirty,
   nextSpeed,
@@ -76,22 +75,16 @@ describe("waveform and filmstrip", () => {
     expect(w?.d.startsWith("M0.6")).toBe(true);
   });
 
-  test("film tiles cover the track and tolerate missing frames", () => {
-    expect(filmTiles(500, 100, [])).toEqual([null, null, null, null, null]);
-    const tiles = filmTiles(300, 100, ["a", "b", "c"]);
-    expect(tiles).toEqual(["a", "b", "c"]);
-    expect(filmTiles(0, 0, ["a"]).length).toBe(1);
+  test("film tiles cover the track, each showing the frame at its centre", () => {
+    expect(filmTiles(500, 100, 10_000, null)).toEqual([null, null, null, null, null]);
+    expect(filmTiles(300, 100, 3000, (ms) => ms)).toEqual([500, 1500, 2500]);
+    expect(filmTiles(0, 0, 1000, () => 0).length).toBe(1);
   });
 
   test("tile width clamps extreme aspect ratios", () => {
     expect(filmTileWidth(1920, 1080)).toBe(Math.round(52 * (1920 / 1080)));
     expect(filmTileWidth(10, 10_000)).toBe(24);
     expect(filmTileWidth(100_000, 10)).toBe(208);
-  });
-
-  test("film times are centred in equal slices", () => {
-    expect(filmTimes(1000, 4)).toEqual([125, 375, 625, 875]);
-    expect(filmTimes(0, 2)).toEqual([0.25, 0.75]);
   });
 });
 

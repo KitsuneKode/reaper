@@ -1000,6 +1000,22 @@ fn project_peaks_json(vp: &VideoProject, media: &Path) -> Option<String> {
     generated.and_then(|path| read_confined_peaks(&path, media))
 }
 
+/// The take's filmstrip sprite and grid as the studio reads it: 200 with the grid, 503
+/// while it is being made (the studio asks again), 200 null when the take has no video.
+fn project_filmstrip_response(vp: &VideoProject, media: &Path) -> (u16, String) {
+    match reaper_core::filmstrip::ensure(vp, media) {
+        Ok(f) => (
+            200,
+            serde_json::to_string(&f).unwrap_or_else(|_| "null".into()),
+        ),
+        Err(reaper_core::filmstrip::FilmstripError::Busy) => (
+            503,
+            serde_json::json!({"error": "The filmstrip is still being made."}).to_string(),
+        ),
+        Err(reaper_core::filmstrip::FilmstripError::Unavailable) => (200, "null".into()),
+    }
+}
+
 fn wpctl_volume(target: &str) -> (f64, bool) {
     let Ok(out) = reaper_core::capture::pdeathsig_command("wpctl")
         .args(["get-volume", target])
@@ -1181,7 +1197,10 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
         {
             RequestLane::Heavy
         }
-        Method::Get if path.starts_with("/api/projects/") && path.ends_with("/peaks") => {
+        Method::Get
+            if path.starts_with("/api/projects/")
+                && (path.ends_with("/peaks") || path.ends_with("/filmstrip")) =>
+        {
             RequestLane::Heavy
         }
         _ => RequestLane::Control,
@@ -3098,6 +3117,19 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                     project_peaks_json(&vp, &media_dir()).unwrap_or_else(|| "null".into()),
                     origin_ref,
                 ),
+                Ok(_) => json_response(200, "null".into(), origin_ref),
+                Err(e) => json_response(404, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+            }
+        }
+        (Method::Get, p) if p.starts_with("/api/projects/") && p.ends_with("/filmstrip") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/filmstrip");
+            match load_project(&projects_dir(), id) {
+                Ok(ReaperProject::Video(vp)) => {
+                    let (status, body) = project_filmstrip_response(&vp, &media_dir());
+                    json_response(status, body, origin_ref)
+                }
                 Ok(_) => json_response(200, "null".into(), origin_ref),
                 Err(e) => json_response(404, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
             }
@@ -5021,6 +5053,25 @@ mod tests {
         assert_eq!(
             request_lane(&Method::Get, "/api/projects/vid_a/captions.srt"),
             RequestLane::Control
+        );
+    }
+
+    #[test]
+    fn a_filmstrip_is_made_on_the_heavy_lane_and_a_take_without_video_gets_null() {
+        let base = scratch("reaper-filmstrip-test");
+        let media = base.0.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let none = peaks_fixture("vid_f", &base.0.join("missing.mp4"), None);
+        assert_eq!(
+            project_filmstrip_response(&none, &media),
+            (200, "null".into())
+        );
+        let traversal = peaks_fixture("../vid", &base.0.join("missing.mp4"), None);
+        assert_eq!(project_filmstrip_response(&traversal, &media).1, "null");
+        assert_eq!(
+            request_lane(&Method::Get, "/api/projects/vid_f/filmstrip"),
+            RequestLane::Heavy,
+            "a filmstrip pass must not tie up a control worker"
         );
     }
 

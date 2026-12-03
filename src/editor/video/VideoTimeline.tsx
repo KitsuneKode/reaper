@@ -25,6 +25,7 @@ import { useVoiceOver, useVoiceOverPlayback } from "./useVoiceOver";
 import { migrateTakes } from "./voiceover";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
+import type { FilmSprite } from "./media";
 
 const FOCUS_TRIES = 8;
 
@@ -44,8 +45,7 @@ interface VideoTimelineProps {
   edits: VideoEdits;
   tasks: VideoTasks;
   peaks: number[] | null;
-  frames: string[];
-  videoSrc: string | null;
+  filmstrip: FilmSprite | null;
   onFlushSave?: FlushSave;
   /** Set to the voice-over's start/stop, for the V key. */
   voiceToggle?: RefObject<(() => void) | null>;
@@ -70,8 +70,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   edits,
   tasks,
   peaks,
-  frames,
-  videoSrc,
+  filmstrip,
   onFlushSave,
   voiceToggle,
   onUndo,
@@ -128,7 +127,7 @@ export const VideoTimeline = memo(function VideoTimeline({
     },
     [fitTimelineTo, tracksRef],
   );
-  const hover = useTimelineHover(player, layout.msAtClientX);
+  const hover = useTimelineHover(player, layout.msAtClientX, filmstrip);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
   const [dragTrim, setDragTrim] = useState<VideoTrimRange | null>(null);
   const [snapMs, setSnapMs] = useState<number | null>(null);
@@ -196,18 +195,6 @@ export const VideoTimeline = memo(function VideoTimeline({
 
   return (
     <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline" data-space-plays>
-      {videoSrc && (
-        <video
-          ref={hover.videoRef}
-          src={videoSrc}
-          crossOrigin="anonymous"
-          className="hidden"
-          muted
-          playsInline
-          preload="auto"
-          onSeeked={hover.onVideoSeeked}
-        />
-      )}
       <div ref={hover.cardRef} className="tl-hover" style={{ width: HOVER_W }} aria-hidden="true">
         <canvas ref={hover.canvasRef} />
         <div className="tl-hover-meta">
@@ -266,7 +253,7 @@ export const VideoTimeline = memo(function VideoTimeline({
               height={project.height}
               trim={trim}
               geo={geo}
-              frames={frames}
+              filmstrip={filmstrip}
               switches={view.monitorSwitches}
               handlers={trimHandlers}
               dragConfig={dragConfig}

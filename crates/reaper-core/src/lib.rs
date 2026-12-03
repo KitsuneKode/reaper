@@ -4,6 +4,7 @@ pub mod cameras;
 pub mod capture;
 pub mod cursor_paint;
 pub mod export;
+pub mod filmstrip;
 pub mod format;
 pub mod hypr;
 pub mod preview;

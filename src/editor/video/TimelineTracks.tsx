@@ -37,7 +37,8 @@ import {
   takesInGroup,
   trimTakeEdge,
 } from "./voiceover";
-import { TL_ZOOM_MAX, WAVE_H } from "./constants";
+import { TL_ZOOM_MAX, VIDEO_TRACK_H, WAVE_H } from "./constants";
+import { type FilmSprite, spriteTileAt, spriteTileStyle } from "./media";
 import {
   type BlockDragMode,
   buildRuler,
@@ -307,12 +308,14 @@ export const TimelineRuler = memo(function TimelineRuler({
 
 function FilmStrip({
   tiles,
+  sprite,
   tileW,
   prefix,
   className,
   style,
 }: {
-  tiles: (string | null)[];
+  tiles: (number | null)[];
+  sprite: FilmSprite | null;
   tileW: number;
   prefix: string;
   className: string;
@@ -320,11 +323,14 @@ function FilmStrip({
 }) {
   return (
     <div className={className} style={style} aria-hidden="true">
-      {tiles.map((src, i) => (
+      {tiles.map((tile, i) => (
         <span
           key={`${prefix}-${Math.round((i / Math.max(1, tiles.length)) * 10000)}`}
           className="ve-film-tile"
-          style={{ width: tileW, backgroundImage: src ? `url(${src})` : undefined }}
+          style={{
+            width: tileW,
+            ...(sprite && tile !== null ? spriteTileStyle(sprite, tile, tileW, VIDEO_TRACK_H) : {}),
+          }}
         />
       ))}
     </div>
@@ -429,7 +435,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   height,
   trim,
   geo,
-  frames,
+  filmstrip,
   switches,
   handlers,
   dragConfig,
@@ -440,7 +446,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   height: number;
   trim: VideoTrimRange;
   geo: TrackGeometry;
-  frames: string[];
+  filmstrip: FilmSprite | null;
   switches: MonitorSwitch[];
   handlers: TrimHandlers;
   dragConfig: RangeDragConfig;
@@ -449,13 +455,29 @@ export const VideoTrackRow = memo(function VideoTrackRow({
 }) {
   const { totalDur, trackWidth, trimStartPx, trimWidthPx } = geo;
   const tileW = filmTileWidth(width, height);
-  const tiles = useMemo(() => filmTiles(trackWidth, tileW, frames), [trackWidth, tileW, frames]);
+  const tiles = useMemo(
+    () =>
+      filmTiles(
+        trackWidth,
+        tileW,
+        totalDur,
+        filmstrip ? (ms) => spriteTileAt(filmstrip, ms) : null,
+      ),
+    [trackWidth, tileW, totalDur, filmstrip],
+  );
   return (
     <div className="ve-track ve-track-video" role="group" aria-label="Video track">
-      <FilmStrip tiles={tiles} tileW={tileW} prefix="ghost" className="ve-film is-ghost" />
+      <FilmStrip
+        tiles={tiles}
+        sprite={filmstrip}
+        tileW={tileW}
+        prefix="ghost"
+        className="ve-film is-ghost"
+      />
       <div className="ve-clip" style={{ left: trimStartPx, width: trimWidthPx }}>
         <FilmStrip
           tiles={tiles}
+          sprite={filmstrip}
           tileW={tileW}
           prefix="clip"
           className="ve-film"

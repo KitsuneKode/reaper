@@ -124,7 +124,7 @@ export function VideoEditor({
     },
     [projectRef, updateProject],
   );
-  const { frames, peaks } = assets;
+  const { filmstrip, peaks } = assets;
   const inspectorContext = useMemo(
     () => ({
       project,
@@ -134,7 +134,7 @@ export function VideoEditor({
       player,
       camera,
       tasks,
-      frames,
+      filmstrip,
       format,
       onFormat,
       safeArea,
@@ -148,7 +148,7 @@ export function VideoEditor({
       player,
       camera,
       tasks,
-      frames,
+      filmstrip,
       format,
       onFormat,
       safeArea,
@@ -238,8 +238,7 @@ export function VideoEditor({
           edits={edits}
           tasks={tasks}
           peaks={peaks}
-          frames={frames}
-          videoSrc={sources.videoSrc}
+          filmstrip={filmstrip}
           onFlushSave={onFlushSave}
           voiceToggle={voiceToggle}
           onUndo={history.undo}
