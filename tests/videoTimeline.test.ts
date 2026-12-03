@@ -3,8 +3,10 @@ import {
   aimViewportStyle,
   buildRuler,
   buildWave,
+  clampRangeDrag,
   clampTimelineZoom,
   cutsTotalMs,
+  detectQuietSpans,
   filmTiles,
   filmTileWidth,
   filmTimes,
@@ -14,10 +16,12 @@ import {
   peakIn,
   rulerLabel,
   silenceSummary,
+  snapTargetsOf,
   tickStep,
   timelineZoomLabel,
   trimmedDurationMs,
 } from "../src/editor/video/timeline";
+import { createDemoVideoProject } from "../src/lib/presets";
 import type { VideoTrimRange } from "../src/lib/types";
 
 const trim = (over: Partial<VideoTrimRange> = {}): VideoTrimRange => ({
@@ -187,5 +191,40 @@ describe("aim viewport", () => {
       geo,
     );
     expect(style.width).toBe("80%");
+  });
+});
+
+describe("quiet spans and range drags", () => {
+  const quietMiddle = [
+    ...Array.from({ length: 10 }, () => 0.4),
+    ...Array.from({ length: 20 }, () => 0.01),
+    ...Array.from({ length: 10 }, () => 0.5),
+  ];
+
+  test("an existing cut only hides the part of a quiet span it covers", () => {
+    expect(detectQuietSpans(quietMiddle, 4_000, trim({ end_ms: 4_000 }))).toEqual([[1_000, 3_000]]);
+    expect(
+      detectQuietSpans(quietMiddle, 4_000, trim({ end_ms: 4_000, cuts: [[1_000, 2_000]] })),
+    ).toEqual([[2_000, 3_000]]);
+    expect(
+      detectQuietSpans(quietMiddle, 4_000, trim({ end_ms: 4_000, cuts: [[1_100, 2_900]] })),
+    ).toEqual([]);
+    expect(detectQuietSpans(quietMiddle, 4_000, trim({ start_ms: 2_600, end_ms: 4_000 }))).toEqual(
+      [],
+    );
+  });
+
+  test("a block longer than its bounds stays inside them", () => {
+    const moved = clampRangeDrag("move", 0, 9_000, 500, 400, 1_000, 4_000, [], 0);
+    expect(moved.start).toBe(1_000);
+    expect(moved.end).toBe(4_000);
+  });
+
+  test("snap targets include block ends and the live playhead", () => {
+    const p = createDemoVideoProject();
+    const targets = snapTargetsOf(p, 1_234.4);
+    expect(targets).toContain(1_234);
+    for (const z of p.zooms) expect(targets).toContain(z.end_ms);
+    expect(targets).toEqual(targets.toSorted((a, b) => a - b));
   });
 });

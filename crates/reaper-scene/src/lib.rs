@@ -64,6 +64,102 @@ pub struct EvaluatedFrame {
     pub ripple_progress: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct TransitionFx {
+    pub scene_alpha: f64,
+    pub zoom_boost: f64,
+    pub dip_black: f64,
+}
+
+impl Default for TransitionFx {
+    fn default() -> Self {
+        Self {
+            scene_alpha: 1.0,
+            zoom_boost: 1.0,
+            dip_black: 0.0,
+        }
+    }
+}
+
+fn smoothstep01(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub fn evaluate_transition(
+    edl: &EditDecisionList,
+    source_t_ms: f64,
+    transition: &str,
+) -> TransitionFx {
+    let segs = &edl.segments_ms;
+    if segs.is_empty() || transition == "cut" || transition.is_empty() {
+        return TransitionFx::default();
+    }
+    let first_start = segs[0].0 as f64;
+    let last_end = segs[segs.len() - 1].1 as f64;
+    let total_span = (last_end - first_start).max(0.0);
+
+    let outer_fade = match transition {
+        "fade" | "dissolve" => (total_span * 0.18).min(360.0),
+        "zoom-punch" => (total_span * 0.12).min(160.0),
+        _ => 0.0,
+    };
+    let mut scene_alpha = if outer_fade > 10.0 {
+        let edge = (source_t_ms - first_start).min(last_end - source_t_ms);
+        (edge / outer_fade).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut zoom_boost = 1.0;
+    let mut dip_black = 0.0;
+
+    if segs.len() > 1 {
+        let half_window: f64 = match transition {
+            "fade" => 160.0,
+            "dissolve" => 200.0,
+            "zoom-punch" => 180.0,
+            _ => 0.0,
+        };
+        if half_window > 0.0 {
+            let mut best_strength = 0.0f64;
+            for pair in segs.windows(2) {
+                let left = pair[0];
+                let right = pair[1];
+                let left_len = left.1.saturating_sub(left.0) as f64;
+                let right_len = right.1.saturating_sub(right.0) as f64;
+                let w_left = half_window.min(left_len * 0.35);
+                let w_right = half_window.min(right_len * 0.35);
+                if source_t_ms >= left.0 as f64 && source_t_ms <= left.1 as f64 && w_left > 1.0 {
+                    let dist = (left.1 as f64 - source_t_ms).max(0.0);
+                    if dist < w_left {
+                        best_strength = best_strength.max(smoothstep01(1.0 - dist / w_left));
+                    }
+                }
+                if source_t_ms >= right.0 as f64 && source_t_ms <= right.1 as f64 && w_right > 1.0 {
+                    let dist = (source_t_ms - right.0 as f64).max(0.0);
+                    if dist < w_right {
+                        best_strength = best_strength.max(smoothstep01(1.0 - dist / w_right));
+                    }
+                }
+            }
+            if best_strength > 0.0 {
+                match transition {
+                    "fade" => dip_black = best_strength * 0.96,
+                    "dissolve" => scene_alpha *= 1.0 - best_strength * 0.78,
+                    "zoom-punch" => zoom_boost = 1.0 + best_strength * 0.14,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    TransitionFx {
+        scene_alpha,
+        zoom_boost,
+        dip_black,
+    }
+}
+
 /// Authoritative Edit Decision List mapping output timeline <-> source media timeline.
 /// Guarantees zero drift between video compositor, audio engine, and preview scrubber.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -705,6 +801,22 @@ mod tests {
         overlap: OverlapCase,
         cursor: CursorCase,
         speed_ramps: RampCase,
+        transitions: Vec<TransitionCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct TransitionProbe {
+        transition: String,
+        t_ms: f64,
+        scene_alpha: f64,
+        zoom_boost: f64,
+        dip_black: f64,
+    }
+
+    #[derive(Deserialize)]
+    struct TransitionCase {
+        trim: RampTrim,
+        probes: Vec<TransitionProbe>,
     }
 
     #[derive(Deserialize)]
@@ -815,6 +927,38 @@ mod tests {
             }
             for p in &curve.probes {
                 assert_zoom(&curve.easing, &zooms, p);
+            }
+        }
+    }
+
+    #[test]
+    fn transitions_match_golden_fixture_with_typescript_parity() {
+        let cases = fixture().transitions;
+        assert!(!cases.is_empty());
+        for case in &cases {
+            let t = &case.trim;
+            let edl = EditDecisionList::build_with_ramps(
+                t.start_ms,
+                t.end_ms,
+                &t.cuts,
+                t.speed,
+                &t.speed_ramps,
+            );
+            for p in &case.probes {
+                let fx = evaluate_transition(&edl, p.t_ms, &p.transition);
+                let label = format!("{} at {}", p.transition, p.t_ms);
+                assert!(
+                    (fx.scene_alpha - p.scene_alpha).abs() < EXACT,
+                    "{label} alpha {fx:?}"
+                );
+                assert!(
+                    (fx.zoom_boost - p.zoom_boost).abs() < EXACT,
+                    "{label} zoom {fx:?}"
+                );
+                assert!(
+                    (fx.dip_black - p.dip_black).abs() < EXACT,
+                    "{label} dip {fx:?}"
+                );
             }
         }
     }
@@ -949,5 +1093,26 @@ mod tests {
         assert_eq!(edl.speed_at_source_ms(3_000.0), 4.0);
         assert_eq!(edl.speed_at_source_ms(9_000.0), 2.0);
         assert_eq!(edl.speed_at_source_ms(500.0), 1.0);
+    }
+
+    #[test]
+    fn evaluate_transition_handles_cut_fade_dissolve_and_zoom_punch() {
+        let edl = EditDecisionList::build(0, 10_000, &[[4_000, 5_000]], 1.0);
+        assert_eq!(
+            evaluate_transition(&edl, 4_000.0, "cut"),
+            TransitionFx::default()
+        );
+        let fade_cut = evaluate_transition(&edl, 3_999.0, "fade");
+        assert!(fade_cut.dip_black > 0.9);
+        assert_eq!(fade_cut.zoom_boost, 1.0);
+        let fade_mid = evaluate_transition(&edl, 2_000.0, "fade");
+        assert_eq!(fade_mid.dip_black, 0.0);
+        assert_eq!(fade_mid.scene_alpha, 1.0);
+        let dissolve_cut = evaluate_transition(&edl, 5_001.0, "dissolve");
+        assert!(dissolve_cut.scene_alpha < 0.3);
+        let punch_cut = evaluate_transition(&edl, 4_000.0, "zoom-punch");
+        assert!(punch_cut.zoom_boost > 1.13);
+        let punch_start = evaluate_transition(&edl, 0.0, "zoom-punch");
+        assert_eq!(punch_start.scene_alpha, 0.0);
     }
 }

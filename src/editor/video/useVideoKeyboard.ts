@@ -25,6 +25,9 @@ export interface VideoKeyActions {
   setTrimPoint: (side: "in" | "out") => void;
   cutAtPlayhead: () => void;
   addZoomAtPlayhead: () => void;
+  addSpeedRampAtPlayhead: () => void;
+  addCaptionAtPlayhead: () => void;
+  jumpMarker: (dir: -1 | 1) => void;
   deleteSelectedZoom: () => boolean;
   escape: () => void;
 }
@@ -45,6 +48,10 @@ const COMMANDS: Partial<Record<string, Command>> = {
   KeyO: (_e, a) => a.setTrimPoint("out"),
   KeyS: (_e, a) => a.cutAtPlayhead(),
   KeyZ: (_e, a) => a.addZoomAtPlayhead(),
+  KeyR: (_e, a) => a.addSpeedRampAtPlayhead(),
+  KeyC: (_e, a) => a.addCaptionAtPlayhead(),
+  BracketLeft: (_e, a) => a.jumpMarker(-1),
+  BracketRight: (_e, a) => a.jumpMarker(1),
   KeyM: (_e, a) => a.toggleMute(),
   KeyF: (_e, a) => a.toggleFullscreen(),
 };
@@ -64,7 +71,7 @@ function handleHistoryKey(e: KeyboardEvent, a: VideoKeyActions): boolean {
 }
 
 const ARROW_OWNERS =
-  '[role="radiogroup"], [role="tablist"], [role="slider"], [role="menu"], [role="listbox"], [data-slot="toggle-group"]';
+  '[role="radiogroup"], [role="tablist"], [role="slider"], [role="menu"], [role="listbox"], [data-slot="toggle-group"], [data-arrow-keys]';
 
 export function ownsArrowKeys(target: EventTarget | null): boolean {
   return Boolean((target as HTMLElement | null)?.closest?.(ARROW_OWNERS));

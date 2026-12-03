@@ -1,13 +1,31 @@
-import { Captions, FolderOpen, Music, Plus, Trash2, Wand2, X } from "lucide-react";
+import { Captions, Download, FolderOpen, Music, Plus, Trash2, Wand2, X } from "lucide-react";
 import { type FormEvent, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { SliderField, SwitchRow } from "../../../components/fields";
+import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
 import { Hint } from "../../../components/hint";
 import { pickAudioFile } from "../../../lib/bridge";
 import { fileName } from "../../../lib/files";
 import { formatTimecode } from "../../../lib/spring";
+import {
+  type CaptionPosition,
+  type CaptionPreset,
+  DEFAULT_CAPTION_STYLE,
+} from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+
+const CAPTION_POSITIONS: { value: CaptionPosition; label: string }[] = [
+  { value: "bottom", label: "Bottom" },
+  { value: "center", label: "Center" },
+  { value: "top", label: "Top" },
+];
+
+const CAPTION_PRESETS: { value: CaptionPreset; label: string }[] = [
+  { value: "pill", label: "Pill" },
+  { value: "karaoke", label: "Karaoke" },
+  { value: "outline", label: "Outline" },
+  { value: "minimal", label: "Minimal" },
+];
 
 const percent = (v: number) => `${Math.round(v * 100)}%`;
 const CAPTION_PREVIEW = 12;
@@ -258,6 +276,7 @@ function retimeWords(start: number, end: number, text: string) {
 
 function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   const cues = project.captions ?? [];
+  const capStyle = project.caption_style ?? DEFAULT_CAPTION_STYLE;
   const [showAll, setShowAll] = useState(false);
   const pendingFocus = useRef<string | null>(null);
   const visible = showAll ? cues : cues.slice(0, CAPTION_PREVIEW);
@@ -298,6 +317,37 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
         hint="Burned-in word-highlighted Geist captions"
         checked={Boolean(project.show_captions)}
         onChange={(v) => edits.updateProject({ show_captions: v })}
+      />
+      <div className="sfield">
+        <span className="sfield-label">Style</span>
+        <SegmentedControl<CaptionPreset>
+          label="Caption style"
+          full
+          size="sm"
+          value={capStyle.preset}
+          onChange={(preset) => edits.updateCaptionStyle({ preset })}
+          options={CAPTION_PRESETS}
+        />
+      </div>
+      <div className="sfield">
+        <span className="sfield-label">Position</span>
+        <SegmentedControl<CaptionPosition>
+          label="Caption position"
+          full
+          size="sm"
+          value={capStyle.position}
+          onChange={(position) => edits.updateCaptionStyle({ position })}
+          options={CAPTION_POSITIONS}
+        />
+      </div>
+      <SliderField
+        label="Text size"
+        min={0.75}
+        max={1.5}
+        step={0.05}
+        value={capStyle.font_scale}
+        onChange={(font_scale) => edits.updateCaptionStyle({ font_scale })}
+        format={percent}
       />
       <Button
         variant="secondary"
@@ -375,6 +425,28 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
           </Button>
         )}
       </div>
+      {cues.length > 0 && (
+        <div className="flex gap-1.5">
+          <Button
+            variant="secondary"
+            size="sm"
+            className="flex-1"
+            onClick={() => tasks.exportSubtitles("srt")}
+          >
+            <Download data-icon="inline-start" strokeWidth={1.75} />
+            Export .srt
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            className="flex-1"
+            onClick={() => tasks.exportSubtitles("vtt")}
+          >
+            <Download data-icon="inline-start" strokeWidth={1.75} />
+            Export .vtt
+          </Button>
+        </div>
+      )}
     </InspectorGroup>
   );
 }

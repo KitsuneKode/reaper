@@ -21,9 +21,11 @@ depends=(
 )
 makedepends=('cargo' 'bun')
 optdepends=(
-  'grim: fallback screenshot backend when ext_image_copy_capture_v1 is unavailable'
+  'grim: fallback screenshot backend and scroll-capture frame grabbing'
   'slurp: region selector for CLI captures'
   'hyprland: window geometry, rounded corners, and cursor telemetry'
+  'awww: live wallpaper import for Studio backdrops'
+  'whisper.cpp: local speech-to-text backend for auto-captions'
 )
 
 source=()

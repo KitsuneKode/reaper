@@ -2,9 +2,12 @@ import { useCallback, useMemo, useRef } from "react";
 import { formatTimecode } from "../../lib/spring";
 import {
   type AudioMixConfig,
+  type CaptionStyle,
   DEFAULT_AUDIO_MIX,
+  DEFAULT_CAPTION_STYLE,
   DEFAULT_WEBCAM,
   type FrameStyle,
+  type SpeedRamp,
   type VideoProject,
   type VideoTrimRange,
   type WebcamConfig,
@@ -14,10 +17,13 @@ import {
   applyVideoPatch,
   cutsWithPauseAt,
   insertZoom,
+  retimeCue,
   trimAtPlayhead,
   trimEdgeAt,
+  uniqueCuts,
   zoomAtPlayhead,
 } from "./projectEdits";
+import { markerStopsOf } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
 import type { ZoomSelection } from "./useZoomSelection";
 
@@ -65,19 +71,163 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
     renderAt(playheadRef.current);
   }, [endPreview, playheadRef, renderAt]);
 
-  const addZoomAtPlayhead = useCallback(() => {
+  const addZoomAt = useCallback(
+    (ms: number) => {
+      const p = projectRef.current;
+      const zoom = zoomAtPlayhead(ms, p.trim, `zoom-${Date.now()}`);
+      if (!zoom) {
+        flashOsd("Too close to the end");
+        return;
+      }
+      updateProject({ zooms: insertZoom(p.zooms, zoom) });
+      setSelectedId(zoom.id);
+      onFocusMotion();
+      setAimMode(true);
+      flashOsd("Zoom added");
+    },
+    [flashOsd, onFocusMotion, projectRef, setAimMode, setSelectedId, updateProject],
+  );
+
+  const addZoomAtPlayhead = useCallback(
+    () => addZoomAt(playheadRef.current),
+    [addZoomAt, playheadRef],
+  );
+
+  const updateZoomRange = useCallback(
+    (id: string, start_ms: number, end_ms: number) => {
+      const next = projectRef.current.zooms
+        .map((z) => (z.id === id ? { ...z, start_ms, end_ms } : z))
+        .toSorted((a, b) => a.start_ms - b.start_ms);
+      updateProject({ zooms: next });
+    },
+    [projectRef, updateProject],
+  );
+
+  const cutSpan = useCallback(
+    (startMs: number, endMs: number) => {
+      const trim = projectRef.current.trim;
+      const a = Math.max(trim.start_ms, Math.round(startMs));
+      const b = Math.min(trim.end_ms, Math.round(endMs));
+      if (b - a < 200) return;
+      updateProject({ trim: { ...trim, cuts: uniqueCuts([...trim.cuts, [a, b]]) } });
+      flashOsd("Pause cut");
+    },
+    [flashOsd, projectRef, updateProject],
+  );
+
+  const addSpeedRampAtPlayhead = useCallback(
+    (speed = 2) => {
+      const trim = projectRef.current.trim;
+      const start = Math.max(trim.start_ms, Math.round(playheadRef.current));
+      const end = Math.min(trim.end_ms, start + 3000);
+      if (end <= start + 250) {
+        flashOsd("Too close to the end");
+        return;
+      }
+      const ramps = trim.speed_ramps ?? [];
+      const next: SpeedRamp = { id: `ramp-${Date.now()}`, start_ms: start, end_ms: end, speed };
+      updateProject({
+        trim: {
+          ...trim,
+          speed_ramps: [...ramps, next].toSorted((a, b) => a.start_ms - b.start_ms),
+        },
+      });
+      flashOsd(`${speed}× speed ramp added`);
+    },
+    [flashOsd, playheadRef, projectRef, updateProject],
+  );
+
+  const updateSpeedRamp = useCallback(
+    (id: string, patch: Partial<SpeedRamp>) => {
+      const trim = projectRef.current.trim;
+      const ramps: SpeedRamp[] = [];
+      for (const r of trim.speed_ramps ?? []) {
+        ramps.push(r.id === id ? { ...r, ...patch } : r);
+      }
+      ramps.sort((a, b) => a.start_ms - b.start_ms);
+      updateProject({ trim: { ...trim, speed_ramps: ramps } });
+    },
+    [projectRef, updateProject],
+  );
+
+  const removeSpeedRamp = useCallback(
+    (id: string) => {
+      const trim = projectRef.current.trim;
+      updateProject({
+        trim: { ...trim, speed_ramps: (trim.speed_ramps ?? []).filter((r) => r.id !== id) },
+      });
+      flashOsd("Speed ramp removed");
+    },
+    [flashOsd, projectRef, updateProject],
+  );
+
+  const addCaptionAtPlayhead = useCallback(() => {
     const p = projectRef.current;
-    const zoom = zoomAtPlayhead(playheadRef.current, p.trim, `zoom-${Date.now()}`);
-    if (!zoom) {
-      flashOsd("Too close to the end");
+    const cues = p.captions ?? [];
+    const start = Math.max(p.trim.start_ms, Math.round(playheadRef.current));
+    const nextStart = cues.find((c) => c.start_ms > start)?.start_ms ?? p.trim.end_ms;
+    const end = Math.min(p.trim.end_ms, nextStart, start + 2000);
+    const inside = cues.some((c) => start >= c.start_ms && start < c.end_ms);
+    if (inside || end <= start + 120) {
+      flashOsd("No room for caption here");
       return;
     }
-    updateProject({ zooms: insertZoom(p.zooms, zoom) });
-    setSelectedId(zoom.id);
-    onFocusMotion();
-    setAimMode(true);
-    flashOsd("Zoom added");
-  }, [flashOsd, onFocusMotion, playheadRef, projectRef, setAimMode, setSelectedId, updateProject]);
+    const id = `cap-${Date.now().toString(36)}`;
+    updateProject({
+      show_captions: true,
+      captions: [
+        ...cues,
+        { id, start_ms: start, end_ms: end, text: "New caption", words: [] },
+      ].toSorted((a, b) => a.start_ms - b.start_ms),
+    });
+    flashOsd("Caption added");
+  }, [flashOsd, playheadRef, projectRef, updateProject]);
+
+  const updateCaptionRange = useCallback(
+    (id: string, start_ms: number, end_ms: number) => {
+      const cues = (projectRef.current.captions ?? [])
+        .map((c) => (c.id === id ? retimeCue(c, start_ms, end_ms) : c))
+        .toSorted((a, b) => a.start_ms - b.start_ms);
+      updateProject({ captions: cues });
+    },
+    [projectRef, updateProject],
+  );
+
+  const updateCaptionStyle = useCallback(
+    (patch: Partial<CaptionStyle>) => {
+      updateProject({
+        caption_style: { ...(projectRef.current.caption_style ?? DEFAULT_CAPTION_STYLE), ...patch },
+      });
+    },
+    [projectRef, updateProject],
+  );
+
+  const updateWebcamKeyframeRange = useCallback(
+    (id: string, start_ms: number, end_ms: number) => {
+      const wc = projectRef.current.webcam ?? DEFAULT_WEBCAM;
+      const keyframes = [];
+      for (const kf of wc.keyframes ?? []) {
+        keyframes.push(kf.id === id ? { ...kf, start_ms, end_ms } : kf);
+      }
+      keyframes.sort((a, b) => a.start_ms - b.start_ms);
+      updateProject({ webcam: { ...wc, keyframes } });
+    },
+    [projectRef, updateProject],
+  );
+
+  const jumpMarker = useCallback(
+    (dir: -1 | 1) => {
+      const stops = markerStopsOf(projectRef.current);
+      if (stops.length === 0) return;
+      const cur = playheadRef.current;
+      const target =
+        dir > 0 ? stops.find((t) => t > cur + 20) : stops.toReversed().find((t) => t < cur - 20);
+      if (target === undefined) return;
+      seekTo(target);
+      flashOsd(`${dir > 0 ? "Next" : "Prev"} · ${formatTimecode(target)}`);
+    },
+    [flashOsd, playheadRef, projectRef, seekTo],
+  );
 
   const cutAtPlayhead = useCallback(() => {
     const p = projectRef.current;
@@ -230,8 +380,19 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
   return useMemo(
     () => ({
       updateProject,
+      addZoomAt,
       addZoomAtPlayhead,
+      updateZoomRange,
       cutAtPlayhead,
+      cutSpan,
+      addSpeedRampAtPlayhead,
+      updateSpeedRamp,
+      removeSpeedRamp,
+      addCaptionAtPlayhead,
+      updateCaptionRange,
+      updateCaptionStyle,
+      updateWebcamKeyframeRange,
+      jumpMarker,
       deleteSelectedZoom,
       setTrimPoint,
       applyTrimEdge,
@@ -251,8 +412,19 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
     }),
     [
       updateProject,
+      addZoomAt,
       addZoomAtPlayhead,
+      updateZoomRange,
       cutAtPlayhead,
+      cutSpan,
+      addSpeedRampAtPlayhead,
+      updateSpeedRamp,
+      removeSpeedRamp,
+      addCaptionAtPlayhead,
+      updateCaptionRange,
+      updateCaptionStyle,
+      updateWebcamKeyframeRange,
+      jumpMarker,
       deleteSelectedZoom,
       setTrimPoint,
       applyTrimEdge,

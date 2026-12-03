@@ -3,6 +3,7 @@ import {
   cursorClickScaleAndOpacity,
   editSegments,
   evaluateCamera,
+  evaluateTransitionAt,
   evaluateZoomAt,
   outputDurationMs,
   skipCutAt,
@@ -57,6 +58,19 @@ describe("scene-golden parity vectors", () => {
     const overlap = golden.overlap.zooms as ZoomKeyframe[];
     for (const probe of golden.overlap.probes) expectZoom(overlap, probe);
     expect(evaluateZoomAt(5500, overlap)).toEqual({ scale: ZOOM_MAX_SCALE, cx: 1, cy: 0 });
+  });
+
+  test("cut, fade, dissolve and zoom-punch transitions match golden fixture", () => {
+    expect(golden.transitions.length).toBeGreaterThan(0);
+    for (const c of golden.transitions) {
+      const trim = c.trim as VideoTrimRange;
+      for (const p of c.probes) {
+        const fx = evaluateTransitionAt(p.t_ms, trim, p.transition);
+        expect(fx.sceneAlpha).toBeCloseTo(p.scene_alpha, EXACT);
+        expect(fx.zoomBoost).toBeCloseTo(p.zoom_boost, EXACT);
+        expect(fx.dipBlack).toBeCloseTo(p.dip_black, EXACT);
+      }
+    }
   });
 
   test("cursor click scale and idle opacity match golden fixture", () => {

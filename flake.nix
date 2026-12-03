@@ -77,6 +77,7 @@
                 --prefix PATH : "$out/bin:${pkgs.lib.makeBinPath (with pkgs; [
                   ffmpeg-full
                   gpu-screen-recorder
+                  pipewire
                   wl-clipboard
                   tesseract
                   curl

@@ -3,9 +3,11 @@ import {
   BROWSER_BAR_RATIO,
   browserBarHeight,
   browserChromeFor,
+  frameTiltAt,
   outputGeometry,
   resolveCanvasSize,
   staticLayerKey,
+  untiltPoint,
 } from "../src/editor/composite";
 import type { BackdropConfig, FrameStyle } from "../src/lib/types";
 
@@ -141,5 +143,40 @@ describe("staticLayerKey", () => {
       staticLayerKey({ ...project, frame: frame({ aspect: "1:1" }) }, 960, 540),
     ];
     for (const v of variants) expect(v).not.toBe(key);
+  });
+});
+
+describe("3D tilt preview hit-testing", () => {
+  const project = { width: 1920, height: 1080, frame: frame({ padding: 40, tilt: 0.8 }) };
+  const geo = outputGeometry(project);
+
+  test("no tilt keeps pointer maths flat", () => {
+    expect(frameTiltAt({ frame: frame() }, geo, { scale: 1, centerX: 0.5, centerY: 0.5 })).toBe(
+      null,
+    );
+    expect(untiltPoint(null, 12, 34)).toEqual({ x: 12, y: 34 });
+  });
+
+  test("a click on the tilted frame maps back to the flat frame point it shows", () => {
+    for (const cam of [
+      { scale: 1, centerX: 0.5, centerY: 0.5 },
+      { scale: 2.2, centerX: 0.9, centerY: 0.1 },
+    ]) {
+      const t = frameTiltAt(project, geo, cam);
+      expect(t).not.toBe(null);
+      if (!t) continue;
+      for (const [x, y] of [
+        [geo.frameX, geo.frameY],
+        [geo.frameX + geo.frameW, geo.frameY + geo.frameH],
+        [geo.frameX + geo.frameW * 0.3, geo.frameY + geo.frameH * 0.8],
+      ] as const) {
+        const dx = x - t.cx;
+        const dy = y - t.cy;
+        const shown = { x: t.cx + t.a * dx + t.c * dy, y: t.cy + t.b * dx + t.d * dy };
+        const back = untiltPoint(t, shown.x, shown.y);
+        expect(back.x).toBeCloseTo(x, 6);
+        expect(back.y).toBeCloseTo(y, 6);
+      }
+    }
   });
 });

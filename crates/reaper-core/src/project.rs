@@ -286,6 +286,113 @@ pub struct CaptionCue {
     pub words: Vec<CaptionWord>,
 }
 
+fn default_caption_position() -> String {
+    "bottom".into()
+}
+
+fn default_caption_preset() -> String {
+    "pill".into()
+}
+
+fn default_caption_font_scale() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CaptionStyle {
+    #[serde(default = "default_caption_position")]
+    pub position: String,
+    #[serde(default = "default_caption_preset")]
+    pub preset: String,
+    #[serde(default = "default_caption_font_scale")]
+    pub font_scale: f64,
+}
+
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        Self {
+            position: default_caption_position(),
+            preset: default_caption_preset(),
+            font_scale: default_caption_font_scale(),
+        }
+    }
+}
+
+fn format_subtitle_ts(ms: u64, decimal_sep: char) -> String {
+    let total_s = ms / 1000;
+    let rem_ms = ms % 1000;
+    let hours = total_s / 3600;
+    let mins = (total_s % 3600) / 60;
+    let secs = total_s % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}{decimal_sep}{rem_ms:03}")
+}
+
+fn subtitle_cue_text(raw: &str) -> String {
+    raw.replace('\r', "")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("-->", "->")
+}
+
+fn mapped_caption_entries(
+    cues: &[CaptionCue],
+    edl: &reaper_audio::EditDecisionList,
+) -> Vec<(u64, u64, String)> {
+    let mut out = Vec::new();
+    for cue in cues {
+        let text = subtitle_cue_text(&cue.text);
+        if text.is_empty() || cue.end_ms <= cue.start_ms {
+            continue;
+        }
+        let s = edl.source_to_output_ms(cue.start_ms as f64).round() as u64;
+        let e = edl.source_to_output_ms(cue.end_ms as f64).round() as u64;
+        if e <= s {
+            continue;
+        }
+        out.push((s, e, text));
+    }
+    out.sort_by_key(|&(s, e, _)| (s, e));
+    out
+}
+
+pub fn export_captions_srt(cues: &[CaptionCue], edl: &reaper_audio::EditDecisionList) -> String {
+    let entries = mapped_caption_entries(cues, edl);
+    let mut out = String::new();
+    for (idx, (start_ms, end_ms, text)) in entries.into_iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_subtitle_ts(start_ms, ','),
+            format_subtitle_ts(end_ms, ','),
+            text
+        ));
+    }
+    out
+}
+
+fn escape_vtt_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub fn export_captions_vtt(cues: &[CaptionCue], edl: &reaper_audio::EditDecisionList) -> String {
+    let entries = mapped_caption_entries(cues, edl);
+    let mut out = String::from("WEBVTT\n\n");
+    for (start_ms, end_ms, text) in entries {
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_subtitle_ts(start_ms, '.'),
+            format_subtitle_ts(end_ms, '.'),
+            escape_vtt_text(&text)
+        ));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChapterMarker {
     pub t_ms: u64,
@@ -341,6 +448,8 @@ pub struct VideoProject {
     pub captions: Vec<CaptionCue>,
     #[serde(default)]
     pub show_captions: bool,
+    #[serde(default)]
+    pub caption_style: CaptionStyle,
     #[serde(default)]
     pub webcam: WebcamConfig,
     #[serde(default)]
@@ -766,6 +875,10 @@ pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
         match proj {
             ReaperProject::Video(v) => {
                 remove_owned_media_path(&mdir, &v.video_path);
+                remove_owned_media_path(
+                    &mdir,
+                    &mdir.join(format!("{safe}.peaks.json")).to_string_lossy(),
+                );
                 for p in [
                     v.proxy_path.as_deref(),
                     v.peaks_path.as_deref(),
@@ -1107,5 +1220,102 @@ mod tests {
         assert!(!tmp.join("shot-del-1.reaper.json").exists());
         assert!(!snap.exists());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn export_captions_srt_and_vtt_map_through_edl_cuts_and_ramps() {
+        let edl = reaper_audio::EditDecisionList::build_with_ramps(
+            1_000,
+            10_000,
+            &[[3_000, 4_000]],
+            1.0,
+            &[SpeedRamp {
+                id: "r1".into(),
+                start_ms: 4_000,
+                end_ms: 8_000,
+                speed: 2.0,
+            }],
+        );
+        let cues = vec![
+            CaptionCue {
+                id: "c1".into(),
+                start_ms: 1_500,
+                end_ms: 2_500,
+                text: "Hello world".into(),
+                words: vec![],
+            },
+            CaptionCue {
+                id: "c-cut".into(),
+                start_ms: 3_100,
+                end_ms: 3_900,
+                text: "Removed pause".into(),
+                words: vec![],
+            },
+            CaptionCue {
+                id: "c2".into(),
+                start_ms: 4_000,
+                end_ms: 6_000,
+                text: "Fast section".into(),
+                words: vec![],
+            },
+        ];
+        let srt = export_captions_srt(&cues, &edl);
+        assert!(srt.contains("1\n00:00:00,500 --> 00:00:01,500\nHello world\n"));
+        assert!(!srt.contains("Removed pause"));
+        assert!(srt.contains("2\n00:00:02,000 --> 00:00:03,000\nFast section\n"));
+
+        let vtt = export_captions_vtt(&cues, &edl);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:00.500 --> 00:00:01.500\nHello world\n"));
+        assert!(vtt.contains("00:00:02.000 --> 00:00:03.000\nFast section\n"));
+    }
+
+    fn cue(id: &str, start_ms: u64, end_ms: u64, text: &str) -> CaptionCue {
+        CaptionCue {
+            id: id.into(),
+            start_ms,
+            end_ms,
+            text: text.into(),
+            words: vec![],
+        }
+    }
+
+    #[test]
+    fn export_captions_keep_cues_parseable_ordered_and_escaped() {
+        let edl = reaper_audio::EditDecisionList::build_with_ramps(0, 10_000, &[], 1.0, &[]);
+        let cues = vec![
+            cue("late", 5_000, 6_000, "Second <b>&</b>"),
+            cue("early", 1_000, 2_000, "First\r\n\n\n  line two  "),
+            cue("arrow", 3_000, 4_000, "a --> b"),
+            cue("blank", 7_000, 8_000, " \n "),
+            cue("zero", 8_000, 8_000, "zero length"),
+        ];
+        let srt = export_captions_srt(&cues, &edl);
+        assert!(srt.starts_with("1\n00:00:01,000 --> 00:00:02,000\nFirst\nline two\n\n2\n"));
+        assert!(srt.contains("2\n00:00:03,000 --> 00:00:04,000\na -> b\n\n"));
+        assert!(srt.contains("3\n00:00:05,000 --> 00:00:06,000\nSecond <b>&</b>\n\n"));
+        assert!(!srt.contains("zero length"));
+        assert_eq!(srt.matches(" --> ").count(), 3);
+
+        let vtt = export_captions_vtt(&cues, &edl);
+        assert!(vtt.contains("Second &lt;b&gt;&amp;&lt;/b&gt;\n"));
+        assert!(!vtt.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn export_captions_drop_cues_inside_cuts_and_clip_cues_spanning_them() {
+        let edl = reaper_audio::EditDecisionList::build_with_ramps(
+            0,
+            10_000,
+            &[[2_000, 4_000]],
+            1.0,
+            &[],
+        );
+        let cues = vec![
+            cue("inside", 2_200, 3_800, "gone"),
+            cue("span", 1_500, 4_500, "spans the cut"),
+        ];
+        let srt = export_captions_srt(&cues, &edl);
+        assert_eq!(srt, "1\n00:00:01,500 --> 00:00:02,500\nspans the cut\n\n");
     }
 }
