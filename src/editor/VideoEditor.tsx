@@ -179,6 +179,9 @@ export function VideoEditor({
     setTrimPoint: edits.setTrimPoint,
     cutAtPlayhead: edits.cutAtPlayhead,
     addZoomAtPlayhead: edits.addZoomAtPlayhead,
+    addSpeedRampAtPlayhead: edits.addSpeedRampAtPlayhead,
+    addCaptionAtPlayhead: edits.addCaptionAtPlayhead,
+    jumpMarker: edits.jumpMarker,
     deleteSelectedZoom: edits.deleteSelectedZoom,
     escape: edits.escape,
   });

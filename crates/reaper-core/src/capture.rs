@@ -4,8 +4,8 @@ use crate::hypr::{
 };
 use crate::project::{
     exports_dir, media_dir, new_id, now_iso, projects_dir, save_project, save_project_cas,
-    write_file_durable, BackdropConfig, FrameStyle, MonitorSwitch, MonitorTrack, ReaperProject,
-    ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
+    write_file_durable, BackdropConfig, CaptionStyle, FrameStyle, MonitorSwitch, MonitorTrack,
+    ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
 use crate::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
 use serde::{Deserialize, Serialize};
@@ -179,6 +179,51 @@ struct TimedCursorSample {
     clicked: bool,
     button: Option<String>,
     monitor: Option<String>,
+    shape: Option<String>,
+}
+
+pub fn normalize_cursor_shape(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" | "arrow" | "left_ptr" => Some("default"),
+        "pointer" | "hand" | "hand2" | "grab" | "grabbing" => Some("pointer"),
+        "ibeam" | "text" | "xterm" => Some("ibeam"),
+        "dot" | "ring" | "spotlight" => Some("dot"),
+        _ => None,
+    }
+}
+
+pub fn infer_cursor_shape(window_class: &str, clicked: bool) -> &'static str {
+    const TEXT_APPS: &[&str] = &[
+        "kitty",
+        "alacritty",
+        "ghostty",
+        "foot",
+        "footclient",
+        "wezterm",
+        "konsole",
+        "terminal",
+        "xterm",
+        "code",
+        "codium",
+        "vscodium",
+        "cursor",
+        "zed",
+        "neovide",
+        "obsidian",
+        "kate",
+        "sublime",
+    ];
+    let cls = window_class.trim().to_ascii_lowercase();
+    let is_text_app = cls
+        .split(['.', '-', '_', ' '])
+        .any(|token| TEXT_APPS.contains(&token));
+    if is_text_app {
+        "ibeam"
+    } else if clicked {
+        "pointer"
+    } else {
+        "default"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -824,6 +869,7 @@ fn spawn_hypr_event_listener(
     samples: Arc<Mutex<Vec<TimedCursorSample>>>,
     keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
     monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
+    cursor_shape_state: Arc<Mutex<Option<String>>>,
 ) {
     let Some(sock_path) = hypr_socket2_path() else {
         return;
@@ -872,6 +918,25 @@ fn spawn_hypr_event_listener(
                             }
                             continue;
                         }
+                        if let Some(win_info) = trimmed.strip_prefix("activewindow>>") {
+                            let win_class = win_info.split(',').next().unwrap_or("");
+                            let inferred = infer_cursor_shape(win_class, false);
+                            if let Ok(mut cur) = cursor_shape_state.lock() {
+                                *cur = Some(inferred.to_string());
+                            }
+                            continue;
+                        }
+                        let cursor_payload = trimmed
+                            .strip_prefix("custom>>reapercursor:")
+                            .or_else(|| trimmed.strip_prefix("reapercursor>>"));
+                        if let Some(raw_shape) = cursor_payload {
+                            if let Some(norm) = normalize_cursor_shape(raw_shape) {
+                                if let Ok(mut cur) = cursor_shape_state.lock() {
+                                    *cur = Some(norm.to_string());
+                                }
+                            }
+                            continue;
+                        }
                         let click_payload = trimmed
                             .strip_prefix("custom>>reaperclick:")
                             .or_else(|| trimmed.strip_prefix("reaperclick>>"));
@@ -907,6 +972,18 @@ fn spawn_hypr_event_listener(
                                 }
                                 let nx = ((px - bx) / bw).clamp(0.0, 1.0);
                                 let ny = ((py - by) / bh).clamp(0.0, 1.0);
+                                let shape = cursor_shape_state
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .map(|s| {
+                                        if s == "ibeam" {
+                                            s
+                                        } else {
+                                            "pointer".to_string()
+                                        }
+                                    })
+                                    .or_else(|| Some("pointer".to_string()));
                                 if let Ok(mut list) = samples.lock() {
                                     list.push(TimedCursorSample {
                                         realtime_us: now_realtime_us(),
@@ -916,6 +993,7 @@ fn spawn_hypr_event_listener(
                                         clicked: true,
                                         button: Some(button),
                                         monitor: active_mon,
+                                        shape,
                                     });
                                 }
                             }
@@ -1100,6 +1178,7 @@ fn recover_orphaned_recordings_in(
             cursor_style: "default".into(),
             captions: Vec::new(),
             show_captions: false,
+            caption_style: CaptionStyle::default(),
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -1622,10 +1701,14 @@ impl RecorderController {
         }
 
         if opts.track_cursor {
+            let initial_shape =
+                active_window().map(|w| infer_cursor_shape(&w.class, false).to_string());
+            let cursor_shape_state = Arc::new(Mutex::new(initial_shape));
             let stop_c = Arc::clone(&stop_flag);
             let paused_c = Arc::clone(&paused_flag);
             let paused_tot_c = Arc::clone(&paused_total_ms);
             let samples_c = Arc::clone(&samples);
+            let shape_c = Arc::clone(&cursor_shape_state);
             let bounds = logical_bounds;
             let tracked_c = tracked_monitors.clone();
             let primary_c = primary_monitor_name.clone();
@@ -1668,6 +1751,7 @@ impl RecorderController {
                                 last_emitted_pos = Some((nx, ny));
                                 last_emitted_monitor = active_mon.clone();
                                 last_emitted_at = Some(Instant::now());
+                                let shape = shape_c.lock().ok().and_then(|g| g.clone());
                                 if let Ok(mut list) = samples_c.lock() {
                                     list.push(TimedCursorSample {
                                         realtime_us: now_realtime_us(),
@@ -1681,6 +1765,7 @@ impl RecorderController {
                                             None
                                         },
                                         monitor: active_mon,
+                                        shape,
                                     });
                                 }
                             }
@@ -1700,6 +1785,7 @@ impl RecorderController {
                 Arc::clone(&samples),
                 Arc::clone(&keystrokes),
                 Arc::clone(&monitor_switches),
+                Arc::clone(&cursor_shape_state),
             );
         }
 
@@ -1796,6 +1882,9 @@ impl RecorderController {
             .clamp(0.0, 1.0);
         let ny = ((py - rec.logical_bounds.y as f64) / rec.logical_bounds.height.max(1) as f64)
             .clamp(0.0, 1.0);
+        let click_shape = active_window()
+            .map(|w| infer_cursor_shape(&w.class, true).to_string())
+            .or_else(|| Some("pointer".into()));
         if let Ok(mut list) = rec.samples.lock() {
             list.push(TimedCursorSample {
                 realtime_us: now_realtime_us(),
@@ -1805,6 +1894,7 @@ impl RecorderController {
                 clicked: true,
                 button: Some(button.unwrap_or_else(|| "left".into())),
                 monitor: rec.primary_monitor_name.clone(),
+                shape: click_shape,
             });
         }
         Ok(())
@@ -1894,7 +1984,7 @@ impl RecorderController {
                     clicked: s.clicked,
                     button: s.button,
                     monitor: s.monitor,
-                    shape: None,
+                    shape: s.shape,
                 }
             })
             .collect();
@@ -2026,6 +2116,7 @@ impl RecorderController {
             cursor_style: "default".into(),
             captions: Vec::new(),
             show_captions: false,
+            caption_style: CaptionStyle::default(),
             webcam,
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -2457,7 +2548,11 @@ fn generate_poster_frame(video_path: &Path, project_id: &str) -> Option<PathBuf>
     (ok && poster_path.exists()).then_some(poster_path)
 }
 
-fn generate_audio_peaks(video_path: &Path, project_id: &str, buckets: usize) -> Option<PathBuf> {
+pub fn generate_audio_peaks(
+    video_path: &Path,
+    project_id: &str,
+    buckets: usize,
+) -> Option<PathBuf> {
     let mut child = Command::new("ffmpeg")
         .args(["-loglevel", "error", "-i"])
         .arg(video_path)
@@ -2666,6 +2761,45 @@ pub fn read_png_dimensions(path: &Path) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_shapes_normalize_and_infer_from_whole_class_tokens() {
+        assert_eq!(normalize_cursor_shape(" Left_Ptr "), Some("default"));
+        assert_eq!(normalize_cursor_shape("hand2"), Some("pointer"));
+        assert_eq!(normalize_cursor_shape("XTERM"), Some("ibeam"));
+        assert_eq!(normalize_cursor_shape("spotlight"), Some("dot"));
+        assert_eq!(normalize_cursor_shape("wait"), None);
+        assert_eq!(normalize_cursor_shape(""), None);
+
+        for class in [
+            "kitty",
+            "Alacritty",
+            "com.mitchellh.ghostty",
+            "footclient",
+            "org.wezfurlong.wezterm",
+            "org.kde.konsole",
+            "Code",
+            "code-oss",
+            "VSCodium",
+            "Cursor",
+            "dev.zed.Zed",
+            "sublime_text",
+            "org.gnome.Terminal",
+        ] {
+            assert_eq!(infer_cursor_shape(class, false), "ibeam", "{class}");
+            assert_eq!(infer_cursor_shape(class, true), "ibeam", "{class}");
+        }
+        for class in [
+            "firefox",
+            "xcode-like-viewer",
+            "footage-player",
+            "",
+            "kdenlive",
+        ] {
+            assert_eq!(infer_cursor_shape(class, false), "default", "{class}");
+            assert_eq!(infer_cursor_shape(class, true), "pointer", "{class}");
+        }
+    }
 
     #[test]
     fn portal_only_builds_portal_args_for_any_requested_source() -> Result<(), String> {

@@ -1,6 +1,6 @@
 use crate::project::{
-    BackdropConfig, CaptionCue, CaptionWord, ChapterMarker, FrameStyle, SpeedRamp, VideoProject,
-    WebcamConfig,
+    BackdropConfig, CaptionCue, CaptionStyle, CaptionWord, ChapterMarker, FrameStyle, SpeedRamp,
+    VideoProject, WebcamConfig,
 };
 use crate::telemetry::ZoomKeyframe;
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,8 @@ pub struct AgentVideoPatch {
     pub speed_ramps: Option<Vec<SpeedRamp>>,
     pub captions: Option<Vec<CaptionCue>>,
     pub show_captions: Option<bool>,
+    #[serde(default)]
+    pub caption_style: Option<CaptionStyle>,
 }
 
 const FILLER_WORDS: &[&str] = &["um", "uh", "uhh", "umm", "erm", "hmm", "ah", "ahh"];
@@ -354,6 +356,9 @@ pub fn apply_agent_patch(project: &mut VideoProject, patch: AgentVideoPatch) {
     }
     if let Some(sc) = patch.show_captions {
         project.show_captions = sc;
+    }
+    if let Some(style) = patch.caption_style {
+        project.caption_style = style;
     }
 }
 
@@ -668,6 +673,7 @@ mod tests {
             cursor_style: "default".into(),
             captions: vec![],
             show_captions: false,
+            caption_style: CaptionStyle::default(),
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,

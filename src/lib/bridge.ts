@@ -137,11 +137,19 @@ export async function fetchCameras(): Promise<CameraInventory> {
   }
 }
 
-export async function fetchProjectPeaks(projectId: string): Promise<number[] | null> {
+const PEAKS_BUSY_RETRIES = 2;
+const PEAKS_BUSY_WAIT_MS = 1000;
+
+export async function fetchProjectPeaks(
+  projectId: string,
+  retries = PEAKS_BUSY_RETRIES,
+): Promise<number[] | null> {
   try {
     return await httpJson<number[] | null>(`/api/projects/${encodeURIComponent(projectId)}/peaks`);
-  } catch {
-    return null;
+  } catch (err) {
+    if (retries <= 0 || !(err instanceof BridgeHttpError) || err.status !== 503) return null;
+    await new Promise((resolve) => window.setTimeout(resolve, PEAKS_BUSY_WAIT_MS));
+    return fetchProjectPeaks(projectId, retries - 1);
   }
 }
 

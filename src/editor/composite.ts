@@ -22,13 +22,14 @@ import {
   computeWebcamBubbleScale,
   cursorStyleAt,
   evaluateCamera,
+  evaluateTransitionAt,
   gradientVector,
-  transitionOpacityAt,
   webcamLayoutAt,
 } from "../lib/spring";
 import {
   type BackdropConfig,
   type CursorStyle,
+  DEFAULT_CAPTION_STYLE,
   DEFAULT_WEBCAM,
   type FrameAspect,
   type VideoProject,
@@ -220,6 +221,42 @@ function getHalftoneTile(): HTMLCanvasElement | null {
 
 const backdropImages = new Map<string, { img: HTMLImageElement; ready: boolean }>();
 const backdropListeners = new Set<() => void>();
+const blurredBackdrops = new Map<string, Surface>();
+
+const BLURRED_BACKDROP_CAP = 3;
+
+function getBlurredBackdrop(
+  url: string,
+  img: HTMLImageElement,
+  w: number,
+  h: number,
+  blurPx: number,
+): Surface | null {
+  const cw = Math.max(2, Math.round(w));
+  const ch = Math.max(2, Math.round(h));
+  const key = `${url}|${cw}x${ch}|${blurPx}`;
+  const existing = blurredBackdrops.get(key);
+  if (existing) {
+    blurredBackdrops.delete(key);
+    blurredBackdrops.set(key, existing);
+    return existing;
+  }
+  const surface = createSurface(cw, ch);
+  const sctx = surface ? surfaceContext(surface) : null;
+  if (!surface || !sctx || !("filter" in sctx)) return null;
+  const scale = Math.max(cw / img.naturalWidth, ch / img.naturalHeight);
+  const dw = img.naturalWidth * scale;
+  const dh = img.naturalHeight * scale;
+  sctx.filter = `blur(${blurPx}px)`;
+  sctx.drawImage(img, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+  while (blurredBackdrops.size >= BLURRED_BACKDROP_CAP) {
+    const oldest = blurredBackdrops.keys().next().value;
+    if (oldest === undefined) break;
+    blurredBackdrops.delete(oldest);
+  }
+  blurredBackdrops.set(key, surface);
+  return surface;
+}
 
 export function onBackdropImageReady(listener: () => void): () => void {
   backdropListeners.add(listener);
@@ -256,16 +293,27 @@ export function paintBackdrop(ctx: Ctx2D, w: number, h: number, b: BackdropConfi
   if (b.kind === "image") {
     const img = getBackdropImage(b.image_path);
     if (img) {
-      const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
-      const dw = img.naturalWidth * scale;
-      const dh = img.naturalHeight * scale;
-      ctx.save();
       const blurPx = Math.round(Math.max(0, Math.min(1, b.image_blur ?? 0)) * 28);
-      if (blurPx > 0 && "filter" in ctx) {
-        ctx.filter = `blur(${blurPx}px)`;
+      const url = mediaUrl(b.image_path) ?? "";
+      const m = ctx.getTransform();
+      const px = Math.max(0.05, Math.hypot(m.a, m.b));
+      const cachedBlur =
+        blurPx > 0
+          ? getBlurredBackdrop(url, img, w * px, h * px, Math.max(1, Math.round(blurPx * px)))
+          : null;
+      if (cachedBlur) {
+        ctx.drawImage(cachedBlur, 0, 0, w, h);
+      } else {
+        const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+        const dw = img.naturalWidth * scale;
+        const dh = img.naturalHeight * scale;
+        ctx.save();
+        if (blurPx > 0 && "filter" in ctx) {
+          ctx.filter = `blur(${blurPx}px)`;
+        }
+        ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+        ctx.restore();
       }
-      ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-      ctx.restore();
     } else {
       ctx.fillStyle = b.color_a || "#18181B";
       ctx.fillRect(0, 0, w, h);
@@ -543,6 +591,53 @@ export interface CompositeOptions {
   watermark?: boolean;
 }
 
+export interface TiltAffine {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  cx: number;
+  cy: number;
+}
+
+export function frameTiltAt(
+  project: Pick<VideoProject, "frame">,
+  geo: OutputGeometry,
+  cam: { scale: number; centerX: number; centerY: number },
+): TiltAffine | null {
+  const tilt = Math.max(0, Math.min(1, project.frame.tilt ?? 0));
+  if (tilt <= 0.001) return null;
+  const lift = Math.min(1.5, Math.max(0, cam.scale - 1));
+  const focusOffX = (cam.centerX - 0.5) * lift;
+  const focusOffY = (cam.centerY - 0.5) * lift;
+  return {
+    a: 1 - tilt * 0.025,
+    b: tilt * (-0.022 * focusOffX),
+    c: tilt * (0.018 - 0.02 * focusOffY),
+    d: 1 - tilt * 0.032,
+    cx: geo.frameX + geo.frameW / 2,
+    cy: geo.frameY + geo.frameH / 2,
+  };
+}
+
+function applyTilt(ctx: Ctx2D, t: TiltAffine) {
+  ctx.translate(t.cx, t.cy);
+  ctx.transform(t.a, t.b, t.c, t.d, 0, 0);
+  ctx.translate(-t.cx, -t.cy);
+}
+
+export function untiltPoint(t: TiltAffine | null, x: number, y: number): { x: number; y: number } {
+  if (!t) return { x, y };
+  const det = t.a * t.d - t.b * t.c;
+  if (Math.abs(det) < 1e-9) return { x, y };
+  const dx = x - t.cx;
+  const dy = y - t.cy;
+  return {
+    x: t.cx + (t.d * dx - t.c * dy) / det,
+    y: t.cy + (-t.b * dx + t.a * dy) / det,
+  };
+}
+
 export function drawVideoComposite(
   canvas: HTMLCanvasElement,
   project: VideoProject,
@@ -561,18 +656,42 @@ export function drawVideoComposite(
   const samples = project.telemetry?.samples ?? [];
   const keys = project.telemetry?.keystrokes ?? [];
   const cam = evaluateCamera(tMs, project.zooms, samples, keys, project.smooth_cursor);
-  const alpha = transitionOpacityAt(
-    tMs,
-    project.trim.start_ms,
-    project.trim.end_ms,
-    project.transition,
-  );
+  const tr = evaluateTransitionAt(tMs, project.trim, project.transition);
+  const alpha = tr.sceneAlpha;
+  const tiltAffine = frameTiltAt(project, geo, cam);
+  const tilt = tiltAffine ? Math.max(0, Math.min(1, project.frame.tilt ?? 0)) : 0;
   const radius = Math.max(0, Math.min(project.frame.radius, W / 2, H / 2));
 
-  if (alpha < 0.999 || !blitStaticLayer(canvas, ctx, project, geo, k, radius))
-    paintStaticLayer(ctx, project, geo, k, radius, alpha);
+  if (alpha < 0.999 || tilt > 0.001 || !blitStaticLayer(canvas, ctx, project, geo, k, radius)) {
+    if (tilt > 0.001) {
+      paintBackdrop(ctx, outW, outH, project.backdrop);
+    } else {
+      paintStaticLayer(ctx, project, geo, k, radius, alpha);
+    }
+  }
 
   ctx.save();
+  if (tiltAffine) {
+    applyTilt(ctx, tiltAffine);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (project.frame.shadow > 0) {
+      ctx.shadowColor = `rgba(0,0,0,${0.18 + project.frame.shadow * 0.5})`;
+      ctx.shadowBlur = project.frame.shadow * 64 * k;
+      ctx.shadowOffsetY = project.frame.shadow * 22 * k;
+    }
+    ctx.beginPath();
+    ctx.roundRect(fx, fy - barH, W, H + barH, radius);
+    ctx.fillStyle = "#000";
+    ctx.fill();
+    ctx.restore();
+    if (barH > 0) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      drawBrowserBar(ctx, fx, fy - barH, W, barH, radius, browserChromeFor(project.backdrop), k);
+      ctx.restore();
+    }
+  }
   ctx.globalAlpha = alpha;
   ctx.beginPath();
   ctx.roundRect(fx, fy, W, H, barH > 0 ? [0, 0, radius, radius] : radius);
@@ -592,7 +711,7 @@ export function drawVideoComposite(
           geo.view,
         )
       : [0, 0, 1, 1];
-  const s = Math.max(1, cam.scale);
+  const s = Math.max(1, cam.scale * tr.zoomBoost);
   const halfW = W / (2 * s);
   const halfH = H / (2 * s);
   const focusX = Math.max(halfW, Math.min(W - halfW, ((cam.centerX - u0) / vw) * W));
@@ -651,6 +770,18 @@ export function drawVideoComposite(
     }
   }
   ctx.restore();
+
+  if (tiltAffine) {
+    ctx.save();
+    applyTilt(ctx, tiltAffine);
+    ctx.globalAlpha = alpha * 0.16 * tilt;
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.lineWidth = Math.max(1, 1.4 / k);
+    ctx.beginPath();
+    ctx.roundRect(fx, fy - barH, W, H + barH, radius);
+    ctx.stroke();
+    ctx.restore();
+  }
 
   const wc = project.webcam ?? DEFAULT_WEBCAM;
   if (wc.enabled) {
@@ -720,6 +851,14 @@ export function drawVideoComposite(
     }
   }
 
+  if (tr.dipBlack > 0.001) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, tr.dipBlack));
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.restore();
+  }
+
   const safe = geo.safeActive ? geo.safe : null;
   const mark = options.watermark ? markRect(outW, outH, geo.safe, project.webcam) : null;
   let hudBottomPad = 0;
@@ -758,8 +897,14 @@ export function drawVideoComposite(
   if (project.show_captions) {
     const cap = activeCaptionAt(tMs, project.captions);
     if (cap && cap.alpha > 0.005) {
+      const style = project.caption_style ?? DEFAULT_CAPTION_STYLE;
+      const fontScale = Math.max(0.75, Math.min(1.5, style.font_scale ?? 1));
       const unit = H / 1080;
-      const fs = Math.max(1, Math.round(28 * unit));
+      const fs = Math.max(1, Math.round(28 * unit * fontScale));
+      const preset = style.preset ?? "pill";
+      const isOutline = preset === "outline";
+      const isMinimal = preset === "minimal";
+      const isKaraoke = preset === "karaoke";
       ctx.save();
       ctx.globalAlpha = alpha * cap.alpha;
       ctx.font = `650 ${fs}px "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif`;
@@ -772,10 +917,14 @@ export function drawVideoComposite(
       const laid = layCaptionWords(ctx, words, limit);
       const textW = laid.at(-1)?.x1 ?? 0;
       const boxW = Math.min(maxBoxW, Math.ceil(textW + padX * 2));
-      const boxH = Math.ceil(fs * 2.15);
+      const boxH = Math.ceil(fs * (isMinimal ? 1.85 : 2.15));
       const placed = placeInSafe(
         fx + (W - boxW) / 2,
-        fy + H - boxH - 40 * unit - hudBottomPad,
+        style.position === "top"
+          ? fy + 36 * unit
+          : style.position === "center"
+            ? fy + (H - boxH) / 2
+            : fy + H - boxH - 40 * unit - hudBottomPad,
         boxW,
         boxH,
         safe,
@@ -784,32 +933,64 @@ export function drawVideoComposite(
       );
       const bx = placed.x;
       const by = liftClearOf({ x: placed.x, y: placed.y, w: boxW, h: boxH }, mark, 12 * unit).y;
-      ctx.fillStyle = "rgba(10,11,15,0.86)";
-      ctx.beginPath();
-      ctx.roundRect(bx, by, boxW, boxH, Math.min(fs * 0.62, boxH / 2));
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.16)";
-      ctx.lineWidth = Math.max(1, unit);
-      ctx.stroke();
+      if (!isOutline) {
+        ctx.fillStyle = isMinimal
+          ? "rgba(10,11,15,0.68)"
+          : isKaraoke
+            ? "rgba(8,8,12,0.90)"
+            : "rgba(10,11,15,0.86)";
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, boxH, Math.min(fs * (isMinimal ? 0.36 : 0.62), boxH / 2));
+        ctx.fill();
+        ctx.strokeStyle = isMinimal
+          ? "rgba(255,255,255,0.10)"
+          : isKaraoke
+            ? "rgba(255,255,255,0.18)"
+            : "rgba(255,255,255,0.16)";
+        ctx.lineWidth = Math.max(1, unit);
+        ctx.stroke();
+      }
       const left = bx + (boxW - textW) / 2;
       const midY = by + boxH / 2 + 1;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       for (const word of laid) {
         const active = word.index === cap.activeWord;
-        if (active) {
-          ctx.fillStyle = "rgba(10,132,255,0.92)";
-          ctx.beginPath();
-          ctx.roundRect(
-            left + word.x0 - fs * 0.26,
-            by + boxH / 2 - fs * 0.72,
-            word.x1 - word.x0 + fs * 0.52,
-            fs * 1.44,
-            fs * 0.34,
-          );
-          ctx.fill();
+        if (active && !isOutline) {
+          if (isMinimal) {
+            ctx.fillStyle = "rgba(255,255,255,0.92)";
+            ctx.fillRect(
+              left + word.x0,
+              midY + fs * 0.56,
+              word.x1 - word.x0,
+              Math.max(2, fs * 0.1),
+            );
+          } else {
+            ctx.fillStyle = isKaraoke ? "rgba(245,158,11,0.94)" : "rgba(10,132,255,0.92)";
+            ctx.beginPath();
+            ctx.roundRect(
+              left + word.x0 - fs * 0.26,
+              by + boxH / 2 - fs * 0.72,
+              word.x1 - word.x0 + fs * 0.52,
+              fs * 1.44,
+              fs * 0.34,
+            );
+            ctx.fill();
+          }
         }
-        ctx.fillStyle = active ? "#FFFFFF" : "#ECEEF4";
+        if (isOutline) {
+          ctx.lineWidth = Math.max(2, fs * 0.14);
+          ctx.strokeStyle = "rgba(0,0,0,0.85)";
+          ctx.lineJoin = "round";
+          ctx.strokeText(word.text, left + word.x0, midY);
+        }
+        ctx.fillStyle = active
+          ? isKaraoke
+            ? "#09090B"
+            : isOutline
+              ? "#38BDF8"
+              : "#FFFFFF"
+          : "#ECEEF4";
         ctx.fillText(word.text, left + word.x0, midY);
       }
       ctx.restore();

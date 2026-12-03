@@ -1,5 +1,5 @@
 import { editSegments } from "../../lib/spring";
-import type { VideoTrimRange, ZoomKeyframe } from "../../lib/types";
+import type { VideoProject, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
 import { FILM_FRAMES, FILM_TRACK_H, SPEEDS, TL_ZOOM_MAX, TL_ZOOM_MIN, WAVE_H } from "./constants";
 
@@ -176,33 +176,169 @@ export function aimViewportStyle(zoom: ZoomKeyframe, geo: OutputGeometry) {
   };
 }
 
-export type ZoomDragMode = "move" | "start" | "end";
+/** Shortest zoom the range editor allows, in milliseconds. */
+export const MIN_ZOOM_MS = 400;
 
-export const MIN_ZOOM_MS = 300;
-
-export interface ZoomBounds {
-  start: number;
-  end: number;
+function subtractCuts(
+  start: number,
+  end: number,
+  cuts: readonly (readonly [number, number])[],
+): [number, number][] {
+  const pieces: [number, number][] = [];
+  let cursor = start;
+  for (const [ca, cb] of cuts.toSorted((x, y) => x[0] - y[0])) {
+    if (cb <= cursor || ca >= end) continue;
+    if (ca > cursor) pieces.push([cursor, ca]);
+    cursor = Math.max(cursor, cb);
+  }
+  if (cursor < end) pieces.push([cursor, end]);
+  return pieces;
 }
 
-export function dragZoomRange(
-  zoom: Pick<ZoomKeyframe, "start_ms" | "end_ms">,
-  mode: ZoomDragMode,
+export function detectQuietSpans(
+  peaks: number[] | null,
+  totalDur: number,
+  trim: Pick<VideoTrimRange, "start_ms" | "end_ms" | "cuts">,
+  threshold = 0.055,
+  minSpanMs = 650,
+): [number, number][] {
+  if (!peaks || peaks.length < 8 || totalDur <= minSpanMs) return [];
+  const bucketMs = totalDur / peaks.length;
+  const spans: [number, number][] = [];
+  let runStart = -1;
+  const flush = (endIdx: number) => {
+    if (runStart < 0) return;
+    const s = Math.max(trim.start_ms, Math.round(runStart * bucketMs));
+    const e = Math.min(trim.end_ms, Math.round(endIdx * bucketMs));
+    runStart = -1;
+    for (const piece of subtractCuts(s, e, trim.cuts)) {
+      if (piece[1] - piece[0] >= minSpanMs) spans.push(piece);
+    }
+  };
+  for (let i = 0; i < peaks.length; i++) {
+    if ((peaks[i] ?? 0) < threshold) {
+      if (runStart < 0) runStart = i;
+    } else {
+      flush(i);
+    }
+  }
+  flush(peaks.length);
+  return spans.slice(0, 24);
+}
+
+export function snapTimeMs(
+  ms: number,
+  targets: readonly number[],
+  thresholdMs: number,
+): { ms: number; snappedTo: number | null } {
+  let best: number | null = null;
+  let bestDist = thresholdMs;
+  for (const t of targets) {
+    const d = Math.abs(t - ms);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = t;
+    }
+  }
+  return best !== null ? { ms: best, snappedTo: best } : { ms, snappedTo: null };
+}
+
+export type BlockDragMode = "move" | "start" | "end";
+
+export function clampRangeDrag(
+  mode: BlockDragMode,
+  origStart: number,
+  origEnd: number,
   deltaMs: number,
-  bounds: ZoomBounds,
-): { start_ms: number; end_ms: number } {
-  const lo = Math.max(0, bounds.start);
-  const hi = Math.max(lo + MIN_ZOOM_MS, bounds.end);
-  const len = Math.min(hi - lo, Math.max(MIN_ZOOM_MS, zoom.end_ms - zoom.start_ms));
-  const d = Math.round(deltaMs);
+  minDur: number,
+  boundStart: number,
+  boundEnd: number,
+  snapTargets: readonly number[],
+  snapThresholdMs: number,
+): { start: number; end: number; snapMs: number | null } {
+  const dur = Math.min(
+    Math.max(minDur, origEnd - origStart),
+    Math.max(minDur, boundEnd - boundStart),
+  );
   if (mode === "move") {
-    const start = Math.min(Math.max(lo, zoom.start_ms + d), hi - len);
-    return { start_ms: start, end_ms: start + len };
+    const rawStart = Math.max(boundStart, Math.min(boundEnd - dur, origStart + deltaMs));
+    const sSnap = snapTimeMs(rawStart, snapTargets, snapThresholdMs);
+    if (sSnap.snappedTo !== null && sSnap.ms + dur <= boundEnd && sSnap.ms >= boundStart) {
+      return {
+        start: Math.round(sSnap.ms),
+        end: Math.round(sSnap.ms + dur),
+        snapMs: sSnap.snappedTo,
+      };
+    }
+    const eSnap = snapTimeMs(rawStart + dur, snapTargets, snapThresholdMs);
+    if (eSnap.snappedTo !== null && eSnap.ms - dur >= boundStart && eSnap.ms <= boundEnd) {
+      return {
+        start: Math.round(eSnap.ms - dur),
+        end: Math.round(eSnap.ms),
+        snapMs: eSnap.snappedTo,
+      };
+    }
+    return { start: Math.round(rawStart), end: Math.round(rawStart + dur), snapMs: null };
   }
   if (mode === "start") {
-    const start = Math.min(Math.max(lo, zoom.start_ms + d), zoom.end_ms - MIN_ZOOM_MS);
-    return { start_ms: start, end_ms: zoom.end_ms };
+    const raw = Math.max(boundStart, Math.min(origEnd - minDur, origStart + deltaMs));
+    const snapped = snapTimeMs(raw, snapTargets, snapThresholdMs);
+    const start = Math.max(boundStart, Math.min(origEnd - minDur, Math.round(snapped.ms)));
+    return { start, end: origEnd, snapMs: snapped.snappedTo };
   }
-  const end = Math.max(Math.min(hi, zoom.end_ms + d), zoom.start_ms + MIN_ZOOM_MS);
-  return { start_ms: zoom.start_ms, end_ms: end };
+  const raw = Math.min(boundEnd, Math.max(origStart + minDur, origEnd + deltaMs));
+  const snapped = snapTimeMs(raw, snapTargets, snapThresholdMs);
+  const end = Math.min(boundEnd, Math.max(origStart + minDur, Math.round(snapped.ms)));
+  return { start: origStart, end, snapMs: snapped.snappedTo };
+}
+
+export const NUDGE_MS = 100;
+export const NUDGE_FAST_MS = 1000;
+
+/**
+ * Arrow-key edit of a timeline range: ←/→ move it, Shift makes the step a second, Alt moves
+ * only the end and Ctrl/⌘ only the start. Null for any other key.
+ */
+export function nudgeRange(
+  key: { key: string; shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean },
+  start: number,
+  end: number,
+  minDur: number,
+  boundStart: number,
+  boundEnd: number,
+): { start: number; end: number } | null {
+  if (key.key !== "ArrowLeft" && key.key !== "ArrowRight") return null;
+  const step = (key.key === "ArrowLeft" ? -1 : 1) * (key.shiftKey ? NUDGE_FAST_MS : NUDGE_MS);
+  const mode: BlockDragMode = key.altKey ? "end" : key.ctrlKey || key.metaKey ? "start" : "move";
+  const res = clampRangeDrag(mode, start, end, step, minDur, boundStart, boundEnd, [], 0);
+  return { start: res.start, end: res.end };
+}
+
+export function markerStopsOf(project: VideoProject): number[] {
+  const pts = new Set<number>([project.trim.start_ms, project.trim.end_ms]);
+  for (const [a, b] of project.trim.cuts) {
+    pts.add(a);
+    pts.add(b);
+  }
+  for (const r of project.trim.speed_ramps ?? []) {
+    pts.add(r.start_ms);
+    pts.add(r.end_ms);
+  }
+  for (const z of project.zooms) pts.add(z.start_ms);
+  for (const ch of project.chapters ?? []) pts.add(ch.t_ms);
+  for (const c of project.captions ?? []) pts.add(c.start_ms);
+  for (const kf of project.webcam?.keyframes ?? []) pts.add(kf.start_ms);
+  return [...pts]
+    .filter((v) => v >= project.trim.start_ms && v <= project.trim.end_ms)
+    .toSorted((a, b) => a - b);
+}
+
+export function snapTargetsOf(project: VideoProject, playheadMs: number): number[] {
+  const pts = new Set<number>(markerStopsOf(project));
+  for (const z of project.zooms) pts.add(z.end_ms);
+  for (const r of project.trim.speed_ramps ?? []) pts.add(r.end_ms);
+  for (const c of project.captions ?? []) pts.add(c.end_ms);
+  for (const kf of project.webcam?.keyframes ?? []) pts.add(kf.end_ms);
+  pts.add(Math.round(playheadMs));
+  return [...pts].toSorted((a, b) => a - b);
 }

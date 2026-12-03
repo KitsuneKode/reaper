@@ -23,9 +23,10 @@ pub use export::{
 };
 pub use hypr::{HyprClient, HyprMonitor, Rect};
 pub use project::{
-    owned_media_path, AnnotationItem, BackdropConfig, CaptionCue, CaptionWord, ChapterMarker,
-    FrameStyle, ProjectKind, ProjectSummary, ReaperProject, ScreenshotProject, SpeedRamp,
-    VideoProject, VideoTrimRange, WebcamConfig, WebcamKeyframe,
+    export_captions_srt, export_captions_vtt, owned_media_path, AnnotationItem, BackdropConfig,
+    CaptionCue, CaptionStyle, CaptionWord, ChapterMarker, FrameStyle, ProjectKind, ProjectSummary,
+    ReaperProject, ScreenshotProject, SpeedRamp, VideoProject, VideoTrimRange, WebcamConfig,
+    WebcamKeyframe,
 };
 pub use scroll::{find_vertical_overlap, stitch_png_files, stitch_vertical_frames, RgbaImage};
 pub use telemetry::{

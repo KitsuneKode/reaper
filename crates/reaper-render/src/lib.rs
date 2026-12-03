@@ -3,7 +3,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use reaper_core::{
     format,
-    project::{CaptionCue, WebcamConfig},
+    project::{CaptionCue, CaptionStyle, WebcamConfig},
     telemetry::KeystrokeEvent,
 };
 use reaper_scene::critically_damped_progress;
@@ -146,10 +146,12 @@ pub struct FrameRenderParams<'a> {
     pub ripple_progress: Option<f32>,
     pub frame_index: u32,
     pub scene_alpha: f32,
+    pub dip_black: f32,
     pub source_t_ms: f64,
     pub webcam: Option<WebcamFrame<'a>>,
     pub hud: Option<ActiveKeystroke<'a>>,
     pub caption: Option<ActiveCaption<'a>>,
+    pub caption_style: Option<&'a CaptionStyle>,
     /// Crop of the recording the frame shows, `[left, top, width, height]` in 0..1; the
     /// camera, cursor and velocities above are relative to this crop.
     pub view_rect: [f32; 4],
@@ -398,7 +400,9 @@ fn place_in_safe(
     let Some([sx, sy, sw, sh]) = safe else {
         return (x, y);
     };
-    let y = y.min(sy + sh - h - 12.0 * unit - room);
+    let y = y
+        .min(sy + sh - h - 12.0 * unit - room)
+        .max(sy + 12.0 * unit);
     let x = x.max(sx).min((sx + sw - w).max(sx));
     (x, y)
 }
@@ -486,6 +490,7 @@ fn rasterize_caption_pill(
     active_word: Option<usize>,
     font_px: u32,
     max_width: u32,
+    preset: &str,
 ) -> Result<(u32, u32, Vec<u8>)> {
     const GEIST: &[u8] = include_bytes!("../../../assets/fonts/Geist.ttf");
     static CAP_FONT: OnceLock<Result<FontRef<'static>, InvalidFont>> = OnceLock::new();
@@ -551,35 +556,70 @@ fn rasterize_caption_pill(
     }
 
     let total_text_w = laid.last().map_or(0.0, |w| w.x1);
+    let is_outline = preset == "outline";
+    let is_minimal = preset == "minimal";
+    let is_karaoke = preset == "karaoke";
     let width = ((total_text_w + pad_x * 2.0).ceil() as u32).clamp(1, max_width);
-    let height = ((size * 2.15).ceil() as u32).max(2);
+    let height = ((size * if is_minimal { 1.85 } else { 2.15 }).ceil() as u32).max(2);
     let cx = width as f32 * 0.5;
     let cy = height as f32 * 0.5;
-    let radius = (size * 0.62).min(cx.min(cy));
+    let radius = (size * if is_minimal { 0.36 } else { 0.62 }).min(cx.min(cy));
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
 
-    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = (i % width as usize) as f32 + 0.5;
-        let y = (i / width as usize) as f32 + 0.5;
-        let dx = ((x - cx).abs() - (cx - radius)).max(0.0);
-        let dy = ((y - cy).abs() - (cy - radius)).max(0.0);
-        let dist = dx.hypot(dy) - radius;
-        let coverage = (0.5 - dist).clamp(0.0, 1.0);
-        let fill = coverage * 0.86;
-        let border = (coverage - (-0.5 - dist).clamp(0.0, 1.0)) * 0.16;
-        for (dst, channel) in pixel.iter_mut().zip([10.0, 11.0, 15.0, 255.0]) {
-            *dst = (channel * fill * (1.0 - border) + 255.0 * border).round() as u8;
+    if !is_outline {
+        let (bg_rgb, bg_alpha, border_alpha) = if is_minimal {
+            ([10.0, 11.0, 15.0], 0.68, 0.10)
+        } else if is_karaoke {
+            ([8.0, 8.0, 12.0], 0.90, 0.18)
+        } else {
+            ([10.0, 11.0, 15.0], 0.86, 0.16)
+        };
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (i % width as usize) as f32 + 0.5;
+            let y = (i / width as usize) as f32 + 0.5;
+            let dx = ((x - cx).abs() - (cx - radius)).max(0.0);
+            let dy = ((y - cy).abs() - (cy - radius)).max(0.0);
+            let dist = dx.hypot(dy) - radius;
+            let coverage = (0.5 - dist).clamp(0.0, 1.0);
+            let fill = coverage * bg_alpha;
+            let border = (coverage - (-0.5 - dist).clamp(0.0, 1.0)) * border_alpha;
+            for (dst, channel) in pixel
+                .iter_mut()
+                .zip([bg_rgb[0], bg_rgb[1], bg_rgb[2], 255.0])
+            {
+                *dst = (channel * fill * (1.0 - border) + 255.0 * border).round() as u8;
+            }
         }
     }
 
     let left = (width as f32 - total_text_w) * 0.5;
     let baseline = cy + 1.0 + (scale.ascent() + scale.descent()) * 0.5;
 
-    // Draw subtle iOS-blue highlight capsule behind the active spoken word
+    // Active-word highlight badge (pill/karaoke) or crisp underline (minimal)
     for word in &laid {
-        if !word.highlighted {
+        if !word.highlighted || is_outline {
             continue;
         }
+        if is_minimal {
+            let ux0 = (left + word.x0).max(2.0).floor() as usize;
+            let ux1 = (left + word.x1).min(width as f32 - 2.0).ceil() as usize;
+            let uy0 = (baseline + size * 0.18).clamp(0.0, (height as f32 - 3.0).max(0.0)) as usize;
+            let uy1 = (uy0 + (size * 0.10).round().max(2.0) as usize).min(height as usize - 1);
+            for y in uy0..=uy1 {
+                for x in ux0..=ux1.min(width as usize - 1) {
+                    let off = (y * width as usize + x) * 4;
+                    if let Some(px) = pixels.get_mut(off..off + 4) {
+                        px.copy_from_slice(&[235, 235, 235, 235]);
+                    }
+                }
+            }
+            continue;
+        }
+        let badge_rgba = if is_karaoke {
+            [245.0, 158.0, 11.0, 255.0]
+        } else {
+            [10.0, 132.0, 255.0, 255.0]
+        };
         let hx0 = (left + word.x0 - size * 0.26).max(2.0);
         let hx1 = (left + word.x1 + size * 0.26).min(width as f32 - 2.0);
         let hy0 = (cy - size * 0.72).max(2.0);
@@ -594,13 +634,10 @@ fn rasterize_caption_pill(
                 let dx = ((x as f32 + 0.5 - hcx).abs() - (hrx - hr)).max(0.0);
                 let dy = ((y as f32 + 0.5 - hcy).abs() - (hry - hr)).max(0.0);
                 let dist = dx.hypot(dy) - hr;
-                let a = (0.5 - dist).clamp(0.0, 1.0) * 0.92;
+                let a = (0.5 - dist).clamp(0.0, 1.0) * 0.94;
                 if a > 0.001 {
                     let off = (y * width as usize + x) * 4;
-                    for (dst, channel) in pixels[off..off + 4]
-                        .iter_mut()
-                        .zip([10.0, 132.0, 255.0, 255.0])
-                    {
+                    for (dst, channel) in pixels[off..off + 4].iter_mut().zip(badge_rgba) {
                         *dst = (f32::from(*dst) * (1.0 - a) + channel * a).round() as u8;
                     }
                 }
@@ -610,7 +647,13 @@ fn rasterize_caption_pill(
 
     for word in laid {
         let ink = if word.highlighted {
-            [255.0, 255.0, 255.0, 255.0]
+            if is_karaoke {
+                [9.0, 9.0, 11.0, 255.0]
+            } else if is_outline {
+                [56.0, 189.0, 248.0, 255.0]
+            } else {
+                [255.0, 255.0, 255.0, 255.0]
+            }
         } else {
             [236.0, 238.0, 244.0, 255.0]
         };
@@ -620,6 +663,32 @@ fn rasterize_caption_pill(
                 continue;
             };
             let bounds = outline.px_bounds();
+            if is_outline {
+                let s_off = (size * 0.08).round().max(1.0) as i32;
+                outline.draw(|gx, gy, coverage| {
+                    let alpha = (coverage * 0.85).clamp(0.0, 1.0);
+                    for (dx, dy) in [
+                        (-s_off, 0),
+                        (s_off, 0),
+                        (0, -s_off),
+                        (0, s_off),
+                        (0, s_off + 1),
+                    ] {
+                        let px = bounds.min.x as i32 + gx as i32 + dx;
+                        let py = bounds.min.y as i32 + gy as i32 + dy;
+                        if (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
+                            let offset = (py as usize * width as usize + px as usize) * 4;
+                            for (dst, channel) in pixels[offset..offset + 4]
+                                .iter_mut()
+                                .zip([0.0, 0.0, 0.0, 255.0])
+                            {
+                                *dst = (f32::from(*dst) * (1.0 - alpha) + channel * alpha).round()
+                                    as u8;
+                            }
+                        }
+                    }
+                });
+            }
             outline.draw(|gx, gy, coverage| {
                 let px = bounds.min.x as i32 + gx as i32;
                 let py = bounds.min.y as i32 + gy as i32;
@@ -735,6 +804,7 @@ pub struct GpuCompositor {
     hud_font_px: u32,
     hud_cache: HashMap<String, wgpu::TextureView>,
     caption_font_px: u32,
+    caption_preset: String,
     caption_cache: HashMap<(String, Option<usize>), wgpu::TextureView>,
     watermark: Option<(wgpu::TextureView, [f32; 4])>,
 }
@@ -910,6 +980,7 @@ impl GpuCompositor {
             hud_font_px: 0,
             hud_cache: HashMap::new(),
             caption_font_px: 0,
+            caption_preset: String::new(),
             caption_cache: HashMap::new(),
             watermark: None,
             device,
@@ -1002,8 +1073,7 @@ impl GpuCompositor {
         let mut rect = [0.0; 4];
         let mut flags = [0.0; 4];
         let mut crop = [0.0; 4];
-        let mut wc_fx = [0.0; 4];
-        if let Some(camera) = webcam {
+        let wc_fx = if let Some(camera) = webcam {
             upload_frame(&self.device, &self.queue, &mut self.webcam, camera.image)?;
             let cfg = camera.config;
             let layout = webcam_layout_in(
@@ -1029,8 +1099,15 @@ impl GpuCompositor {
                 0.4,
                 layout.radius,
             ];
-            wc_fx = [layout.opacity, cfg.bg_blur.clamp(0.0, 1.0) as f32, 0.0, 0.0];
-        }
+            [
+                layout.opacity,
+                cfg.bg_blur.clamp(0.0, 1.0) as f32,
+                params.dip_black.clamp(0.0, 1.0),
+                0.0,
+            ]
+        } else {
+            [0.0, 0.0, params.dip_black.clamp(0.0, 1.0), 0.0]
+        };
         let pad = params.padding.max(0.0);
         let [fw, mut fh] = params.content_size.unwrap_or([
             (self.out_width as f32 - pad * 2.0).max(2.0),
@@ -1091,9 +1168,13 @@ impl GpuCompositor {
             }
         }
 
-        let cap_font_px = (28.0 * unit).round().max(1.0) as u32;
-        if cap_font_px != self.caption_font_px {
+        let default_cap_style = CaptionStyle::default();
+        let cap_style = params.caption_style.unwrap_or(&default_cap_style);
+        let cap_scale = cap_style.font_scale.clamp(0.75, 1.5) as f32;
+        let cap_font_px = (28.0 * unit * cap_scale).round().max(1.0) as u32;
+        if cap_font_px != self.caption_font_px || self.caption_preset != cap_style.preset {
             self.caption_font_px = cap_font_px;
+            self.caption_preset.clone_from(&cap_style.preset);
             self.caption_cache.clear();
         }
         let mut caption_view = &self.dummy;
@@ -1112,8 +1193,13 @@ impl GpuCompositor {
                     .safe_rect
                     .map_or(self.out_width, |s| s[2].max(64.0) as u32);
                 let max_cap_w = ((fw * 0.88).round() as u32).clamp(64, self.out_width.min(safe_w));
-                let (w, h, pixels) =
-                    rasterize_caption_pill(cap.cue, cap.active_word, cap_font_px, max_cap_w)?;
+                let (w, h, pixels) = rasterize_caption_pill(
+                    cap.cue,
+                    cap.active_word,
+                    cap_font_px,
+                    max_cap_w,
+                    &cap_style.preset,
+                )?;
                 let mut view = self.dummy.clone();
                 upload_frame(
                     &self.device,
@@ -1135,6 +1221,11 @@ impl GpuCompositor {
                 } else {
                     40.0 * unit
                 };
+                let cy = match cap_style.position.as_str() {
+                    "top" => fy + 36.0 * unit,
+                    "center" => fy + (fh - h) * 0.5,
+                    _ => fy + fh - h - bottom_offset,
+                };
                 caption_view = view;
                 let hud_room = if hud_alpha > 0.01 {
                     hud_rect[3] + 10.0 * unit
@@ -1143,7 +1234,7 @@ impl GpuCompositor {
                 };
                 let (x, y) = place_in_safe(
                     fx + (fw - w) * 0.5,
-                    fy + fh - h - bottom_offset,
+                    cy,
                     w,
                     h,
                     params.safe_rect,
@@ -1463,6 +1554,27 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
 
+    #[test]
+    fn safe_placement_keeps_items_off_both_platform_bars() {
+        let safe = Some([59.0, 211.0, 891.0, 1325.0]);
+        assert_eq!(
+            place_in_safe(400.0, 1800.0, 300.0, 80.0, safe, 0.0, 2.0).1,
+            1432.0
+        );
+        assert_eq!(
+            place_in_safe(400.0, 64.0, 300.0, 80.0, safe, 0.0, 2.0).1,
+            235.0
+        );
+        assert_eq!(
+            place_in_safe(0.0, 600.0, 300.0, 80.0, safe, 0.0, 2.0),
+            (59.0, 600.0)
+        );
+        assert_eq!(
+            place_in_safe(400.0, 64.0, 300.0, 80.0, None, 0.0, 2.0),
+            (400.0, 64.0)
+        );
+    }
+
     static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn gpu_lock() -> MutexGuard<'static, ()> {
@@ -1505,10 +1617,12 @@ mod tests {
             ripple_progress: Some(0.35),
             frame_index: 1,
             scene_alpha: 1.0,
+            dip_black: 0.0,
             source_t_ms: 0.0,
             webcam: None,
             hud: None,
             caption: None,
+            caption_style: None,
             view_rect: FULL_VIEW,
             pixel_scale: 1.0,
             safe_rect: None,
@@ -2138,6 +2252,43 @@ mod tests {
         assert!(fs.rect[2] > 1800.0 && fs.rect[3] > 1000.0);
         let hidden = webcam_layout_at(&cfg, 4_000.0, 1920.0, 1080.0, 1.0);
         assert!(hidden.opacity < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn caption_presets_rasterize_at_any_size_without_panicking() -> Result<()> {
+        let long = "x".repeat(400);
+        for text in [
+            "",
+            "   ",
+            "Hi",
+            long.as_str(),
+            "one two three four five six seven",
+        ] {
+            let cue = CaptionCue {
+                id: "c".into(),
+                start_ms: 0,
+                end_ms: 1_000,
+                text: text.into(),
+                words: vec![],
+            };
+            for preset in ["pill", "karaoke", "outline", "minimal", "unknown"] {
+                for font_px in [0, 1, 2, 3, 9, 28, 84] {
+                    for max_width in [1, 64, 2_000] {
+                        let (w, h, px) =
+                            rasterize_caption_pill(&cue, Some(0), font_px, max_width, preset)?;
+                        assert!(w >= 1 && w <= max_width.max(1) && h >= 2);
+                        assert_eq!(px.len(), w as usize * h as usize * 4);
+                        for rgba in px.as_chunks::<4>().0 {
+                            assert!(
+                                rgba[0] <= rgba[3] && rgba[1] <= rgba[3] && rgba[2] <= rgba[3],
+                                "{preset} pixel is not premultiplied: {rgba:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

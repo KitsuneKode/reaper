@@ -1,11 +1,19 @@
 use crate::format::{self, LayoutInput, Rect};
-use crate::project::{exports_dir, BackdropConfig, VideoProject};
+use crate::project::{
+    export_captions_srt, exports_dir, BackdropConfig, CaptionStyle, VideoProject,
+};
 use crate::telemetry::{TelemetrySidecar, ZoomKeyframe};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use uuid::Uuid;
+
+const CAPTION_FONT: &[u8] = include_bytes!("../../../assets/fonts/Geist.ttf");
+/// libass sizes a font by its Windows ascent plus descent, the GPU export by its em; Geist's
+/// is 1.35 em, so the same `FontSize` is that much larger in ASS.
+const GEIST_WIN_HEIGHT_PER_EM: f64 = 1.35;
 
 pub const EXPORT_CANCELLED: &str = "Export cancelled";
 
@@ -128,6 +136,11 @@ pub struct ExportAssets {
     pub frame_h: u32,
     pub pad: u32,
     pub webcam_rect: Rect,
+    pub captions_srt: Option<PathBuf>,
+    /// The bundled Geist the GPU export draws captions with, for libass.
+    pub caption_fonts: Option<PathBuf>,
+    /// Short-form safe area captions stay inside, when the format has one.
+    pub safe: Option<Rect>,
     /// The recording scaled so the follow crop is exactly the frame, and the per-frame
     /// crop offsets `sendcmd` feeds the `crop@follow` filter.
     pub follow: Option<FollowCrop>,
@@ -191,6 +204,7 @@ fn write_backdrop_ppm(
     radius: f64,
     shadow: f64,
     bg: &BackdropConfig,
+    base: Option<&[u8]>,
 ) -> Result<(), String> {
     let (frame_w, frame_h) = (frame.w, frame.h);
     let ca = parse_hex_rgb(&bg.color_a, [15, 23, 42]);
@@ -217,7 +231,13 @@ fn write_backdrop_ppm(
         let ny = (y as f64 / out_h.max(1) as f64) - 0.5;
         for x in 0..out_w {
             let nx = (x as f64 / out_w.max(1) as f64) - 0.5;
-            let mut rgb = if bg.kind == "solid" {
+            let base_px = base.and_then(|b| {
+                let i = (y as usize * out_w as usize + x as usize) * 3;
+                b.get(i..i + 3).map(|px| [px[0], px[1], px[2]])
+            });
+            let mut rgb = if let Some(px) = base_px {
+                px
+            } else if bg.kind == "solid" {
                 ca
             } else {
                 let t = ((nx * dx + ny * dy) + 0.5).clamp(0.0, 1.0);
@@ -278,6 +298,159 @@ fn write_rounded_mask_pgm(
     fs::write(path, buf).map_err(|e| format!("failed to write alpha mask: {e}"))
 }
 
+fn read_ppm_rgb(path: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
+    let header = format!("P6\n{w} {h}\n255\n");
+    let body = data.strip_prefix(header.as_bytes())?;
+    (body.len() == w as usize * h as usize * 3).then(|| body.to_vec())
+}
+
+pub fn ffmpeg_filter_value(raw: &str) -> String {
+    let mut option_level = String::with_capacity(raw.len() + 8);
+    for c in raw.chars() {
+        if matches!(c, '\\' | '\'' | ':') {
+            option_level.push('\\');
+        }
+        option_level.push(c);
+    }
+    let mut graph_level = String::with_capacity(option_level.len() + 8);
+    for c in option_level.chars() {
+        if matches!(c, '\\' | '\'' | '[' | ']' | ',' | ';') {
+            graph_level.push('\\');
+        }
+        graph_level.push(c);
+    }
+    graph_level
+}
+
+fn ffmpeg_has_filter(name: &str) -> bool {
+    static FILTERS: OnceLock<String> = OnceLock::new();
+    FILTERS
+        .get_or_init(|| {
+            crate::capture::pdeathsig_command("ffmpeg")
+                .args(["-hide_banner", "-filters"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        })
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(name))
+}
+
+/// Where burned captions sit in the fallback export, in output pixels: the same rules as
+/// the preview and the GPU export (frame-relative position, kept inside the short-form safe
+/// area, lifted clear of the mark).
+pub struct CaptionPlacement {
+    pub out_w: u32,
+    pub out_h: u32,
+    pub frame: Rect,
+    pub safe: Option<Rect>,
+    pub mark: Option<Rect>,
+}
+
+pub fn subtitle_force_style(style: &CaptionStyle, at: &CaptionPlacement) -> String {
+    const PLAY_RES_X: f64 = 384.0;
+    const PLAY_RES_Y: f64 = 288.0;
+    let out_w = f64::from(at.out_w.max(1));
+    let out_h = f64::from(at.out_h.max(1));
+    let frame = at.frame;
+    let unit = frame.h / 1080.0;
+    let to_play_x = |px: f64| (px / out_w * PLAY_RES_X).round().max(0.0);
+    let to_play = |px: f64| (px / out_h * PLAY_RES_Y).round().max(0.0);
+    let scale = style.font_scale.clamp(0.75, 1.5);
+    let font_px = (28.0 * unit * scale).round().max(1.0);
+    let font = (font_px * GEIST_WIN_HEIGHT_PER_EM / out_h * PLAY_RES_Y * 10.0).round() / 10.0;
+    let font = font.max(6.0);
+    let box_h = (font_px * 2.15).ceil();
+    let max_w = (frame.w * 0.88)
+        .min(at.safe.map_or(out_w, |s| s.w))
+        .max(64.0);
+    let span = Rect {
+        x: frame.x + (frame.w - max_w) * 0.5,
+        y: 0.0,
+        w: max_w,
+        h: 0.0,
+    };
+    let span = match at.safe {
+        Some(safe) => Rect {
+            x: span.x.max(safe.x).min((safe.right() - span.w).max(safe.x)),
+            ..span
+        },
+        None => span,
+    };
+    let mut y = match style.position.as_str() {
+        "top" => frame.y + 36.0 * unit,
+        "center" => frame.y + (frame.h - box_h) * 0.5,
+        _ => frame.bottom() - box_h - 40.0 * unit,
+    };
+    if let Some(safe) = at.safe {
+        y = y
+            .min(safe.bottom() - box_h - 12.0 * unit)
+            .max(safe.y + 12.0 * unit);
+    }
+    let y = format::lift_clear_of(
+        Rect {
+            y,
+            h: box_h,
+            ..span
+        },
+        at.mark,
+        12.0 * unit,
+    )
+    .y;
+    let text_inset = ((box_h - font_px * GEIST_WIN_HEIGHT_PER_EM) * 0.5).max(0.0);
+    let (alignment, margin_v) = if style.position == "top" {
+        (8, to_play(y + text_inset))
+    } else {
+        (2, to_play(out_h - y - box_h + text_inset))
+    };
+    let margin_l = to_play_x(span.x);
+    let margin_r = to_play_x(out_w - span.right());
+    let look = if style.preset == "outline" {
+        "BorderStyle=1,Outline=1.5,Shadow=0".to_string()
+    } else {
+        let alpha = if style.preset == "minimal" {
+            "52"
+        } else {
+            "24"
+        };
+        let pad = (text_inset / out_h * PLAY_RES_Y * 10.0).round() / 10.0;
+        format!("BorderStyle=3,Outline={pad},Shadow=0,BackColour=&H{alpha}0F0B0A")
+    };
+    format!(
+        "FontName=Geist,Bold=1,FontSize={font},Alignment={alignment},MarginV={margin_v},MarginL={margin_l},MarginR={margin_r},{look}"
+    )
+}
+
+/// Output-time windows `(start, cut, end)` in seconds around each cut where a fade dips
+/// to black or a dissolve shows the backdrop, the same half-windows as
+/// [`reaper_scene::evaluate_transition`] (eased there, linear here).
+pub fn cut_transition_windows(
+    edl: &reaper_audio::EditDecisionList,
+    transition: &str,
+) -> Vec<(f64, f64, f64)> {
+    let half: f64 = match transition {
+        "fade" => 160.0,
+        "dissolve" => 200.0,
+        _ => return Vec::new(),
+    };
+    edl.segments_ms
+        .windows(2)
+        .take(16)
+        .filter_map(|pair| {
+            let (left, right) = (pair[0], pair[1]);
+            let w_left = half.min(left.1.saturating_sub(left.0) as f64 * 0.35);
+            let w_right = half.min(right.1.saturating_sub(right.0) as f64 * 0.35);
+            let cut = edl.source_to_output_ms(left.1 as f64);
+            let a = edl.source_to_output_ms(left.1 as f64 - w_left.max(0.0));
+            let b = edl.source_to_output_ms(right.0 as f64 + w_right.max(0.0));
+            (b > a + 1.0).then_some((a / 1000.0, cut / 1000.0, b / 1000.0))
+        })
+        .collect()
+}
+
 pub fn kept_segments(start_ms: u64, end_ms: u64, cuts: &[[u64; 2]]) -> Vec<(f64, f64)> {
     let mut segs = vec![(start_ms, end_ms.max(start_ms + 250))];
     for &[c0, c1] in cuts {
@@ -306,7 +479,11 @@ pub fn kept_segments(start_ms: u64, end_ms: u64, cuts: &[[u64; 2]]) -> Vec<(f64,
 }
 
 pub fn build_atempo_chain(speed: f64) -> String {
-    let mut rem = speed.clamp(0.5, 4.0);
+    let mut rem = if speed.is_finite() {
+        speed.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
     let mut parts = Vec::new();
     while rem > 2.001 {
         parts.push("atempo=2.0".to_string());
@@ -336,27 +513,25 @@ pub fn map_source_s_to_output_s(src_s: f64, segments: &[(f64, f64)], speed: f64)
 
 pub fn build_zoom_expressions(
     zooms: &[ZoomKeyframe],
-    segments: &[(f64, f64)],
-    speed: f64,
+    edl: &reaper_audio::EditDecisionList,
 ) -> Option<(String, String, String)> {
-    if zooms.is_empty() || segments.is_empty() {
+    if zooms.is_empty() || edl.segments_ms.is_empty() {
         return None;
     }
-    let total_out_s: f64 = segments.iter().map(|(a, b)| (b - a).max(0.0)).sum::<f64>() / speed;
+    let total_out_s = edl.output_duration_ms as f64 / 1000.0;
     let mut z_expr = "1".to_string();
     let mut cx_expr = "0.5".to_string();
     let mut cy_expr = "0.5".to_string();
     let mut added = 0usize;
 
     for z in zooms.iter().take(16) {
-        let raw_s = z.start_ms as f64 / 1000.0;
-        let raw_e = z.end_ms as f64 / 1000.0;
-        let s = map_source_s_to_output_s(raw_s, segments, speed).unwrap_or(total_out_s);
-        let e = map_source_s_to_output_s(raw_e, segments, speed).unwrap_or(total_out_s);
+        let s = (edl.source_to_output_ms(z.start_ms as f64) / 1000.0).min(total_out_s);
+        let e = (edl.source_to_output_ms(z.end_ms as f64) / 1000.0).min(total_out_s);
         if e <= s + 0.1 {
             continue;
         }
         added += 1;
+        let speed = edl.speed_at_source_ms(z.start_ms as f64).max(0.25);
         let ramp = ((e - s) * 0.32).min(0.48 / speed).max(0.08);
         let scale = z.scale.clamp(1.05, 2.8);
         let tx = z.target_x.clamp(0.05, 0.95);
@@ -411,31 +586,17 @@ fn scene_zooms(zooms: &[ZoomKeyframe]) -> Vec<reaper_scene::SceneZoom> {
         .collect()
 }
 
-/// Output time (after cuts and speed) back to source seconds, the inverse of
-/// [`map_source_s_to_output_s`].
-pub fn map_output_s_to_source_s(out_s: f64, segments: &[(f64, f64)], speed: f64) -> f64 {
-    let mut kept = out_s.max(0.0) * speed;
-    for &(a, b) in segments {
-        let len = (b - a).max(0.0);
-        if kept <= len {
-            return a + kept;
-        }
-        kept -= len;
-    }
-    segments.last().map_or(0.0, |&(_, b)| b)
-}
-
 /// Per-frame offsets of the follow crop, as `sendcmd` lines for `crop@follow`. The same
 /// [`reaper_scene::ReframeTrack`] drives the preview and the GPU export.
 #[allow(clippy::too_many_arguments)]
 fn write_follow_commands(
     path: &Path,
     project: &VideoProject,
+    edl: &reaper_audio::EditDecisionList,
     view: (f64, f64),
     full: (u32, u32),
     frame: (u32, u32),
     fps: u32,
-    out_duration_s: f64,
 ) -> Result<(u32, u32), String> {
     let samples: Vec<reaper_scene::SceneCursorSample> = telemetry_of(project)
         .map(|t| {
@@ -459,12 +620,6 @@ fn write_follow_commands(
         cursor.samples(),
         view,
     );
-    let segments = kept_segments(
-        project.trim.start_ms,
-        project.trim.end_ms,
-        &project.trim.cuts,
-    );
-    let speed = project.trim.speed.clamp(0.5, 4.0);
     let offset = |t_ms: f64| {
         let [u0, v0, _, _] = track.view_rect(t_ms, view);
         let x = (u0 * f64::from(full.0))
@@ -475,13 +630,16 @@ fn write_follow_commands(
             .clamp(0.0, f64::from(full.1 - frame.1));
         (x as u32, y as u32)
     };
+    let out_duration_s = (edl.output_duration_ms as f64 / 1000.0).max(0.1);
     let frames = (out_duration_s * f64::from(fps)).ceil() as u64 + 1;
     let mut text = String::new();
     let mut last = None;
     let mut first = (0, 0);
     for n in 0..frames {
         let t = n as f64 / f64::from(fps);
-        let src_ms = map_output_s_to_source_s(t, &segments, speed) * 1000.0;
+        let src_ms = edl
+            .output_to_source_ms(t * 1000.0)
+            .unwrap_or(project.trim.end_ms as f64);
         let xy = offset(src_ms);
         if n == 0 {
             first = xy;
@@ -514,6 +672,51 @@ pub fn prepare_export_assets(
     let frame_mask_pgm = dir.join("frame_mask.pgm");
     let radius = project.frame.radius * layout.scale;
 
+    let mut image_backdrop: Option<Vec<u8>> = None;
+    if project.backdrop.kind == "image" {
+        if let Some(img_path) = project
+            .backdrop
+            .image_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_absolute() && Path::new(p).is_file())
+        {
+            let input = format!("file:{img_path}");
+            let blur_sigma = (project.backdrop.image_blur.clamp(0.0, 1.0) * 20.0).max(0.0);
+            let vf = if blur_sigma > 0.25 {
+                format!(
+                    "scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},gblur=sigma={blur_sigma:.1}"
+                )
+            } else {
+                format!(
+                    "scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
+                )
+            };
+            if let Ok(st) = crate::capture::pdeathsig_command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "image2",
+                    "-pattern_type",
+                    "none",
+                    "-i",
+                    &input,
+                    "-vf",
+                    &vf,
+                    "-frames:v",
+                    "1",
+                ])
+                .arg(&backdrop_ppm)
+                .status()
+            {
+                image_backdrop = st
+                    .success()
+                    .then(|| read_ppm_rgb(&backdrop_ppm, out_w, out_h))
+                    .flatten();
+            }
+        }
+    }
     write_backdrop_ppm(
         &backdrop_ppm,
         out_w,
@@ -523,6 +726,7 @@ pub fn prepare_export_assets(
         radius,
         project.frame.shadow,
         &project.backdrop,
+        image_backdrop.as_deref(),
     )?;
     write_rounded_mask_pgm(&frame_mask_pgm, frame_w, frame_h, radius, "rounded")?;
 
@@ -564,25 +768,25 @@ pub fn prepare_export_assets(
         None
     };
 
+    let edl = reaper_audio::EditDecisionList::build_with_ramps(
+        project.trim.start_ms,
+        project.trim.end_ms,
+        &project.trim.cuts,
+        project.trim.speed,
+        &project.trim.speed_ramps,
+    );
     let follow = if layout.view.0 < 1.0 - 1e-9 || layout.view.1 < 1.0 - 1e-9 {
         let full_w = to_even_px(f64::from(frame_w) / layout.view.0).max(f64::from(frame_w)) as u32;
         let full_h = to_even_px(f64::from(frame_h) / layout.view.1).max(f64::from(frame_h)) as u32;
         let commands = dir.join("follow.cmd");
-        let segments = kept_segments(
-            project.trim.start_ms,
-            project.trim.end_ms,
-            &project.trim.cuts,
-        );
-        let kept_s: f64 = segments.iter().map(|(a, b)| (b - a).max(0.05)).sum();
-        let out_duration_s = (kept_s.max(0.1) / project.trim.speed.clamp(0.5, 4.0)).max(0.1);
         let first = write_follow_commands(
             &commands,
             project,
+            &edl,
             layout.view,
             (full_w, full_h),
             (frame_w, frame_h),
             target_fps(opts),
-            out_duration_s,
         )?;
         Some(FollowCrop {
             full_w,
@@ -611,8 +815,28 @@ pub fn prepare_export_assets(
         None
     };
 
+    let captions_srt = if project.show_captions
+        && !project.captions.is_empty()
+        && ffmpeg_has_filter("subtitles")
+    {
+        let srt = export_captions_srt(&project.captions, &edl);
+        let path = dir.join("captions.srt");
+        (!srt.trim().is_empty() && fs::write(&path, srt).is_ok()).then_some(path)
+    } else {
+        None
+    };
+    let caption_fonts = captions_srt.as_ref().and_then(|_| {
+        let fonts = dir.join("fonts");
+        fs::create_dir_all(&fonts).ok()?;
+        fs::write(fonts.join("Geist.ttf"), CAPTION_FONT).ok()?;
+        Some(fonts)
+    });
+
     Ok(ExportAssets {
         dir,
+        captions_srt,
+        caption_fonts,
+        safe: format::safe_insets(project.format.as_deref()).map(|_| layout.safe),
         backdrop_ppm,
         frame_mask_pgm,
         webcam_mask_pgm,
@@ -659,23 +883,29 @@ fn build_export_args_with_encoder(
     mixed_audio: Option<&Path>,
     software_fallback: bool,
 ) -> Result<Vec<String>, String> {
-    let segments = kept_segments(
+    let edl = reaper_audio::EditDecisionList::build_with_ramps(
         project.trim.start_ms,
         project.trim.end_ms,
         &project.trim.cuts,
+        project.trim.speed,
+        &project.trim.speed_ramps,
     );
-    if segments.is_empty() {
+    let timed_segs: Vec<(f64, f64, f64)> = edl
+        .effective_timed_segments()
+        .into_iter()
+        .map(|(a, b, spd)| (a as f64 / 1000.0, b as f64 / 1000.0, spd))
+        .collect();
+    if timed_segs.is_empty() {
         return Err("all footage is cut; nothing left to export".into());
     }
-    let multi_seg = segments.len() > 1;
-    let single_start_s = segments[0].0;
-    let single_dur_s = (segments[0].1 - segments[0].0).max(0.05);
-    let kept_dur_s: f64 = segments.iter().map(|(a, b)| (b - a).max(0.05)).sum();
-    let duration_s = kept_dur_s.max(0.1);
-    let speed = project.trim.speed.clamp(0.5, 4.0);
+    let has_ramps = edl.has_variable_speed();
+    let multi_seg = timed_segs.len() > 1 || has_ramps;
+    let single_start_s = timed_segs[0].0;
+    let single_dur_s = (timed_segs[0].1 - timed_segs[0].0).max(0.05);
+    let speed = timed_segs[0].2;
     let target_fps = target_fps(opts);
 
-    let out_duration_s = (duration_s / speed).max(0.1);
+    let out_duration_s = (edl.output_duration_ms as f64 / 1000.0).max(0.1);
     let mut args = vec![
         "-y".into(),
         "-loop".into(),
@@ -735,15 +965,20 @@ fn build_export_args_with_encoder(
     let mut fc = Vec::new();
     let v_src_label = if multi_seg {
         let mut concat_in = String::new();
-        for (i, (a, b)) in segments.iter().enumerate() {
+        for (i, &(a, b, seg_speed)) in timed_segs.iter().enumerate() {
+            let pts_expr = if (seg_speed - 1.0).abs() > 0.01 {
+                format!("(PTS-STARTPTS)/{seg_speed:.4}")
+            } else {
+                "PTS-STARTPTS".into()
+            };
             fc.push(format!(
-                "[1:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS[vs{i}]"
+                "[1:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts={pts_expr}[vs{i}]"
             ));
             concat_in.push_str(&format!("[vs{i}]"));
         }
         fc.push(format!(
             "{concat_in}concat=n={}:v=1:a=0[vcut]",
-            segments.len()
+            timed_segs.len()
         ));
         "vcut"
     } else {
@@ -755,7 +990,7 @@ fn build_export_args_with_encoder(
         .as_ref()
         .map_or((assets.frame_w, assets.frame_h), |f| (f.full_w, f.full_h));
     let mut v_chain = vec![format!("scale={scaled_w}:{scaled_h}:flags=lanczos")];
-    if (speed - 1.0).abs() > 0.01 {
+    if !multi_seg && (speed - 1.0).abs() > 0.01 {
         v_chain.push(format!("setpts=(PTS-STARTPTS)/{speed:.4}"));
     } else {
         v_chain.push("setpts=PTS-STARTPTS".into());
@@ -781,7 +1016,7 @@ fn build_export_args_with_encoder(
         }
     }
 
-    if let Some((z_expr, cx_expr, cy_expr)) = build_zoom_expressions(&zooms, &segments, speed) {
+    if let Some((z_expr, cx_expr, cy_expr)) = build_zoom_expressions(&zooms, &edl) {
         v_chain.push(format!(
             "scale=w='trunc(iw*({z_expr})/2)*2':h='trunc(ih*({z_expr})/2)*2':eval=frame:flags=bicubic"
         ));
@@ -792,20 +1027,35 @@ fn build_export_args_with_encoder(
         ));
     }
 
-    if project.transition == "fade" || project.transition == "dissolve" {
-        let fade_d = (out_duration_s * 0.18).clamp(0.08, 0.35);
-        let fade_out_st = (out_duration_s - fade_d).max(0.0);
-        v_chain.push(format!(
-            "fade=t=in:st=0:d={fade_d:.3},fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}"
-        ));
-    }
+    let edge_fade_s = match project.transition.as_str() {
+        "fade" | "dissolve" => (out_duration_s * 0.18).clamp(0.08, 0.36),
+        "zoom-punch" => (out_duration_s * 0.12).clamp(0.08, 0.16),
+        _ => 0.0,
+    };
 
     v_chain.push("format=rgba".into());
     fc.push(format!("[{v_src_label}]{}[fg]", v_chain.join(",")));
     fc.push("[2:v]format=gray[mask]".into());
-    fc.push("[fg][mask]alphamerge[fg_round]".into());
+    if edge_fade_s > 0.0 {
+        let fade_out_st = (out_duration_s - edge_fade_s).max(0.0);
+        fc.push(format!(
+            "[fg][mask]alphamerge,fade=t=in:st=0:d={edge_fade_s:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={edge_fade_s:.3}:alpha=1[fg_round]"
+        ));
+    } else {
+        fc.push("[fg][mask]alphamerge[fg_round]".into());
+    }
+    let cut_windows = cut_transition_windows(&edl, &project.transition);
+    let dissolve_cuts = project.transition == "dissolve" && !cut_windows.is_empty();
+    let bg_split = if dissolve_cuts {
+        let extra: String = (0..cut_windows.len())
+            .map(|i| format!("[bgx{i}]"))
+            .collect();
+        format!(",split={}[bg]{extra}", cut_windows.len() + 1)
+    } else {
+        "[bg]".into()
+    };
     fc.push(format!(
-        "[0:v]format=rgba[bg];[bg][fg_round]overlay={x}:{y}:shortest=1[comp0]",
+        "[0:v]format=rgba{bg_split};[bg][fg_round]overlay={x}:{y}:shortest=1[comp0]",
         x = assets.frame_x,
         y = assets.frame_y,
     ));
@@ -818,18 +1068,23 @@ fn build_export_args_with_encoder(
         let flip = if project.webcam.mirror { "hflip," } else { "" };
         let wc_src = if multi_seg {
             let mut wcat = String::new();
-            for (i, (a, b)) in segments.iter().enumerate() {
+            for (i, &(a, b, seg_speed)) in timed_segs.iter().enumerate() {
+                let pts_expr = if (seg_speed - 1.0).abs() > 0.01 {
+                    format!("(PTS-STARTPTS)/{seg_speed:.4}")
+                } else {
+                    "PTS-STARTPTS".into()
+                };
                 fc.push(format!(
-                    "[3:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts=PTS-STARTPTS[ws{i}]"
+                    "[3:v]fps={target_fps},trim=start={a:.3}:end={b:.3},setpts={pts_expr}[ws{i}]"
                 ));
                 wcat.push_str(&format!("[ws{i}]"));
             }
-            fc.push(format!("{wcat}concat=n={}:v=1:a=0[wcut]", segments.len()));
+            fc.push(format!("{wcat}concat=n={}:v=1:a=0[wcut]", timed_segs.len()));
             "wcut"
         } else {
             "3:v"
         };
-        let w_pts = if (speed - 1.0).abs() > 0.01 {
+        let w_pts = if !multi_seg && (speed - 1.0).abs() > 0.01 {
             format!("setpts=(PTS-STARTPTS)/{speed:.4},")
         } else {
             "setpts=PTS-STARTPTS,".into()
@@ -846,9 +1101,62 @@ fn build_export_args_with_encoder(
     } else {
         "comp0"
     };
+    let mut cut_label = composed_label.to_string();
+    for (i, &(a, peak, b)) in cut_windows.iter().enumerate() {
+        let (layer, strength) = if dissolve_cuts {
+            (format!("[bgx{i}]format=rgba"), 0.78)
+        } else {
+            (
+                format!(
+                    "color=c=black:s={}x{}:r={target_fps}:d={out_duration_s:.3},format=rgba",
+                    assets.out_w, assets.out_h
+                ),
+                0.96,
+            )
+        };
+        fc.push(format!(
+            "{layer},fade=t=in:st={a:.3}:d={din:.3}:alpha=1,fade=t=out:st={peak:.3}:d={dout:.3}:alpha=1,colorchannelmixer=aa={strength}[cutl{i}];[{cut_label}][cutl{i}]overlay=0:0:enable='between(t,{a:.3},{b:.3})'[cutfx{i}]",
+            din = (peak - a).max(0.001),
+            dout = (b - peak).max(0.001),
+        ));
+        cut_label = format!("cutfx{i}");
+    }
+    let composed_label = cut_label.as_str();
+
+    let captioned_label = if let Some(srt) = assets.captions_srt.as_ref().filter(|p| p.is_file()) {
+        let style = subtitle_force_style(
+            &project.caption_style,
+            &CaptionPlacement {
+                out_w: assets.out_w,
+                out_h: assets.out_h,
+                frame: Rect {
+                    x: f64::from(assets.frame_x),
+                    y: f64::from(assets.frame_y),
+                    w: f64::from(assets.frame_w),
+                    h: f64::from(assets.frame_h),
+                },
+                safe: assets.safe,
+                mark: assets.watermark.as_ref().map(|(_, r)| *r),
+            },
+        );
+        let fonts = assets
+            .caption_fonts
+            .as_ref()
+            .map(|d| format!(":fontsdir={}", ffmpeg_filter_value(&d.to_string_lossy())))
+            .unwrap_or_default();
+        fc.push(format!(
+            "[{composed_label}]subtitles=filename={}{fonts}:force_style={}[comp_cap]",
+            ffmpeg_filter_value(&srt.to_string_lossy()),
+            ffmpeg_filter_value(&style)
+        ));
+        "comp_cap"
+    } else {
+        composed_label
+    };
+
     let final_v_label = if let Some((_, mark)) = &assets.watermark {
         fc.push(format!(
-            "[{watermark_input}:v]scale={w}:{h}:flags=lanczos,format=rgba[mark];[{composed_label}][mark]overlay={x}:{y}[marked]",
+            "[{watermark_input}:v]scale={w}:{h}:flags=lanczos,format=rgba[mark];[{captioned_label}][mark]overlay={x}:{y}[marked]",
             w = mark.w,
             h = mark.h,
             x = mark.x,
@@ -856,7 +1164,7 @@ fn build_export_args_with_encoder(
         ));
         "marked"
     } else {
-        composed_label
+        captioned_label
     };
 
     if opts.preset == ExportPreset::Gif {
@@ -874,26 +1182,27 @@ fn build_export_args_with_encoder(
             "[{index}:a:0]apad=whole_dur={out_duration_s:.6},atrim=end={out_duration_s:.6}[aout]"
         ));
     } else if map_audio {
-        let a_src = if multi_seg {
+        if multi_seg {
             let mut aconcat_in = String::new();
-            for (i, (a, b)) in segments.iter().enumerate() {
+            for (i, &(a, b, seg_speed)) in timed_segs.iter().enumerate() {
+                let tempo = if (seg_speed - 1.0).abs() > 0.01 {
+                    format!(",{}", build_atempo_chain(seg_speed))
+                } else {
+                    String::new()
+                };
                 fc.push(format!(
-                    "[1:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS[as{i}]"
+                    "[1:a]atrim=start={a:.3}:end={b:.3},asetpts=PTS-STARTPTS{tempo}[as{i}]"
                 ));
                 aconcat_in.push_str(&format!("[as{i}]"));
             }
             fc.push(format!(
-                "{aconcat_in}concat=n={}:v=0:a=1[acut]",
-                segments.len()
+                "{aconcat_in}concat=n={}:v=0:a=1[aout]",
+                timed_segs.len()
             ));
-            "acut"
+        } else if (speed - 1.0).abs() > 0.01 {
+            fc.push(format!("[1:a]{}[aout]", build_atempo_chain(speed)));
         } else {
-            "1:a"
-        };
-        if (speed - 1.0).abs() > 0.01 {
-            fc.push(format!("[{a_src}]{}[aout]", build_atempo_chain(speed)));
-        } else {
-            fc.push(format!("[{a_src}]acopy[aout]"));
+            fc.push("[1:a]acopy[aout]".into());
         }
     }
 
@@ -1381,7 +1690,7 @@ fn find_gpu_render_worker() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::{BackdropConfig, FrameStyle, VideoTrimRange, WebcamConfig};
+    use crate::project::{BackdropConfig, FrameStyle, SpeedRamp, VideoTrimRange, WebcamConfig};
     use crate::telemetry::EasingStyle;
 
     #[test]
@@ -1461,6 +1770,7 @@ mod tests {
             cursor_style: "default".into(),
             captions: vec![],
             show_captions: false,
+            caption_style: crate::project::CaptionStyle::default(),
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -1566,6 +1876,7 @@ mod tests {
             cursor_style: "default".into(),
             captions: vec![],
             show_captions: false,
+            caption_style: crate::project::CaptionStyle::default(),
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -1695,6 +2006,7 @@ mod tests {
             cursor_style: "default".into(),
             captions: vec![],
             show_captions: false,
+            caption_style: crate::project::CaptionStyle::default(),
             webcam: WebcamConfig::default(),
             audio_mix: reaper_audio::AudioMixConfig::default(),
             preview_audio_path: None,
@@ -1726,6 +2038,415 @@ mod tests {
         let meta = fs::metadata(&out_mp4).unwrap();
         assert!(meta.len() > 1000, "exported mp4 was unexpectedly tiny");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn fixture_project(video_path: &str) -> VideoProject {
+        VideoProject {
+            id: "vid-fixture".into(),
+            revision: 1,
+            title: "Fixture".into(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            video_path: video_path.into(),
+            proxy_path: None,
+            peaks_path: None,
+            poster_path: None,
+            webcam_path: None,
+            telemetry_path: None,
+            cursor_baked_in: false,
+            audio_tracks: vec![],
+            first_frame_mono_us: None,
+            width: 320,
+            height: 180,
+            fps: 30,
+            duration_ms: 3000,
+            backdrop: BackdropConfig::default(),
+            frame: FrameStyle {
+                padding: 24.0,
+                radius: 14.0,
+                shadow: 0.6,
+                ..FrameStyle::default()
+            },
+            trim: VideoTrimRange {
+                start_ms: 0,
+                end_ms: 3000,
+                cuts: vec![],
+                speed: 1.0,
+                speed_ramps: vec![],
+            },
+            zooms: vec![],
+            chapters: vec![],
+            transition: "cut".into(),
+            smooth_cursor: true,
+            click_ripples: true,
+            show_keystrokes: false,
+            cursor_scale: 1.0,
+            cursor_style: "default".into(),
+            captions: vec![],
+            show_captions: false,
+            caption_style: CaptionStyle::default(),
+            webcam: WebcamConfig::default(),
+            audio_mix: reaper_audio::AudioMixConfig::default(),
+            preview_audio_path: None,
+            monitor_tracks: vec![],
+            monitor_switches: vec![],
+            monitor_transition_ms: 320,
+            telemetry: None,
+            format: None,
+            watermark: None,
+        }
+    }
+
+    fn filter_complex(args: &[String]) -> &str {
+        args.iter()
+            .skip_while(|a| *a != "-filter_complex")
+            .nth(1)
+            .map_or("", String::as_str)
+    }
+
+    #[test]
+    fn filter_values_escape_both_ffmpeg_parser_levels() {
+        assert_eq!(ffmpeg_filter_value("/tmp/plain.srt"), "/tmp/plain.srt");
+        assert_eq!(ffmpeg_filter_value("/t/a:b"), "/t/a\\\\:b");
+        assert_eq!(ffmpeg_filter_value("/t/it's"), "/t/it\\\\\\'s");
+        assert_eq!(ffmpeg_filter_value("/t/[x],y;z"), "/t/\\[x\\]\\,y\\;z");
+        assert_eq!(ffmpeg_filter_value("a\\b"), "a\\\\\\\\b");
+    }
+
+    #[test]
+    fn ramped_cut_exports_keep_audio_and_zooms_on_the_output_clock() {
+        let mut proj = fixture_project("/tmp/in.mp4");
+        proj.trim = VideoTrimRange {
+            start_ms: 0,
+            end_ms: 10_000,
+            cuts: vec![[1_000, 2_000]],
+            speed: 1.0,
+            speed_ramps: vec![SpeedRamp {
+                id: "r".into(),
+                start_ms: 4_000,
+                end_ms: 8_000,
+                speed: 8.0,
+            }],
+        };
+        proj.zooms = vec![ZoomKeyframe {
+            id: "z".into(),
+            start_ms: 4_000,
+            end_ms: 8_000,
+            target_x: 0.5,
+            target_y: 0.5,
+            scale: 1.5,
+            easing: EasingStyle::Smooth,
+            auto: false,
+        }];
+        let opts = ExportOptions {
+            preset: ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
+        };
+        let assets = prepare_export_assets(&proj, &opts).unwrap();
+        let args = build_export_args_with_encoder(
+            &proj,
+            &opts,
+            Path::new("/tmp/out.mp4"),
+            &assets,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        let fc = filter_complex(&args);
+        assert!(fc.contains("atrim=start=4.000:end=8.000,asetpts=PTS-STARTPTS,atempo=2.0,atempo=2.0,atempo=2.0000[as"));
+        assert!(fc.contains("concat=n=4:v=0:a=1[aout]"));
+        assert!(!fc.contains("[acut]"));
+        assert!(fc.contains("between(t,3.000,3.500)"), "{fc}");
+        assert_eq!(
+            args.iter()
+                .skip_while(|a| *a != "-t")
+                .nth(1)
+                .map(String::as_str),
+            Some("5.500")
+        );
+        assert_eq!(build_atempo_chain(0.25), "atempo=0.5,atempo=0.5000");
+    }
+
+    #[test]
+    fn image_backdrops_keep_the_frame_shadow_and_refuse_protocol_paths() {
+        let tmp = std::env::temp_dir().join(format!("reaper-imgbd-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let png = tmp.join("wall.png");
+        let made = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0xF04040:s=64x64",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&png)
+            .status();
+        assert!(made.is_ok_and(|s| s.success()), "ffmpeg is required");
+        let mut proj = fixture_project("/tmp/in.mp4");
+        proj.backdrop.kind = "image".into();
+        proj.backdrop.image_path = Some(png.to_string_lossy().into_owned());
+        let opts = ExportOptions {
+            preset: ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
+        };
+        let assets = prepare_export_assets(&proj, &opts).unwrap();
+        let rgb = read_ppm_rgb(&assets.backdrop_ppm, assets.out_w, assets.out_h).unwrap();
+        let at = |x: u32, y: u32| {
+            let i = (y as usize * assets.out_w as usize + x as usize) * 3;
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        };
+        let corner = at(1, 1);
+        let under_frame = at(assets.out_w / 2, assets.out_h / 2);
+        assert!(
+            corner[0] > 200 && corner[1] < 100,
+            "image backdrop missing: {corner:?}"
+        );
+        assert!(
+            under_frame[0] < corner[0],
+            "frame shadow missing over image"
+        );
+
+        proj.backdrop.image_path = Some("concat:/etc/passwd".into());
+        let fallback = prepare_export_assets(&proj, &opts).unwrap();
+        assert!(read_ppm_rgb(&fallback.backdrop_ppm, fallback.out_w, fallback.out_h).is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn burned_captions_survive_hostile_temp_paths_ramps_and_cuts() {
+        if !ffmpeg_has_filter("subtitles") {
+            eprintln!("ffmpeg built without libass; burned captions are skipped by design");
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("reaper-cap-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("in.mp4");
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src)
+            .status();
+        assert!(gen.is_ok_and(|s| s.success()), "ffmpeg is required");
+        let mut proj = fixture_project(&src.to_string_lossy());
+        proj.transition = "fade".into();
+        proj.trim.cuts = vec![[800, 1_200]];
+        proj.trim.speed_ramps = vec![SpeedRamp {
+            id: "r".into(),
+            start_ms: 1_500,
+            end_ms: 2_500,
+            speed: 2.0,
+        }];
+        proj.show_captions = true;
+        proj.caption_style.position = "top".into();
+        proj.captions = vec![crate::project::CaptionCue {
+            id: "c".into(),
+            start_ms: 100,
+            end_ms: 2_800,
+            text: "it's [fine], really; 10:30".into(),
+            words: vec![],
+        }];
+        let opts = ExportOptions {
+            preset: ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
+        };
+        let mut assets = prepare_export_assets(&proj, &opts).unwrap();
+        let hostile = tmp.join("it's, [odd]; dir:x");
+        fs::create_dir_all(&hostile).unwrap();
+        let moved = hostile.join("captions.srt");
+        fs::copy(assets.captions_srt.as_ref().unwrap(), &moved).unwrap();
+        assets.captions_srt = Some(moved);
+        let out = tmp.join("out.mp4");
+        let args =
+            build_export_args_with_encoder(&proj, &opts, &out, &assets, true, None, true).unwrap();
+        assert!(filter_complex(&args).contains("force_style="));
+        let run = Command::new("ffmpeg").args(&args).output().unwrap();
+        assert!(
+            run.status.success(),
+            "captioned export failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&probe.stdout);
+        let durations: Vec<f64> = text
+            .lines()
+            .filter_map(|l| l.split(',').nth(1)?.parse().ok())
+            .collect();
+        assert_eq!(durations.len(), 2, "{text}");
+        for d in &durations {
+            assert!((d - 2.1).abs() < 0.12, "stream duration drifted: {text}");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cut_fades_and_dissolves_reach_the_fallback_filtergraph() {
+        let edl = reaper_audio::EditDecisionList::build(0, 3000, &[[1000, 1500]], 1.0);
+        assert!(cut_transition_windows(&edl, "cut").is_empty());
+        assert!(cut_transition_windows(&edl, "zoom-punch").is_empty());
+        let fade = cut_transition_windows(&edl, "fade");
+        assert_eq!(fade.len(), 1);
+        let (a, cut, b) = fade[0];
+        assert!((cut - 1.0).abs() < 1e-9);
+        assert!((cut - a - 0.16).abs() < 1e-9 && (b - cut - 0.16).abs() < 1e-9);
+        let short = reaper_audio::EditDecisionList::build(0, 3000, &[[200, 2900]], 1.0);
+        let (a, cut, b) = cut_transition_windows(&short, "dissolve")[0];
+        assert!(
+            (cut - a - 0.07).abs() < 1e-9,
+            "a short side shortens its half"
+        );
+        assert!((b - cut - 0.035).abs() < 1e-9);
+
+        let mut proj = fixture_project("/tmp/in.mp4");
+        proj.trim.cuts = vec![[1000, 1500]];
+        let opts = ExportOptions {
+            preset: ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: Some(false),
+        };
+        let assets = prepare_export_assets(&proj, &opts).unwrap();
+        let graph = |transition: &str, proj: &mut VideoProject| {
+            proj.transition = transition.into();
+            let args = build_export_args_with_encoder(
+                proj,
+                &opts,
+                Path::new("/tmp/out.mp4"),
+                &assets,
+                false,
+                None,
+                true,
+            )
+            .unwrap();
+            filter_complex(&args).to_string()
+        };
+        let plain = graph("cut", &mut proj);
+        assert!(!plain.contains("cutl0"), "{plain}");
+        let fade = graph("fade", &mut proj);
+        assert!(fade.contains("color=c=black"), "{fade}");
+        assert!(fade.contains("colorchannelmixer=aa=0.96[cutl0]"), "{fade}");
+        assert!(fade.contains("enable='between(t,0.840,1.160)'"), "{fade}");
+        let dissolve = graph("dissolve", &mut proj);
+        assert!(dissolve.contains("split=2[bg][bgx0]"), "{dissolve}");
+        assert!(
+            dissolve.contains("[bgx0]format=rgba,fade=t=in"),
+            "{dissolve}"
+        );
+    }
+
+    #[test]
+    fn fallback_captions_follow_the_layout_safe_area_and_mark() {
+        let style = |position: &str| CaptionStyle {
+            position: position.into(),
+            ..CaptionStyle::default()
+        };
+        let field = |s: &str, key: &str| -> f64 {
+            s.split(',')
+                .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+                .and_then(|v| v.parse().ok())
+                .expect("force_style carries the field")
+        };
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1080.0,
+            h: 1920.0,
+        };
+        let safe = Rect {
+            x: 59.0,
+            y: 211.0,
+            w: 891.0,
+            h: 1325.0,
+        };
+        let mark = Rect {
+            x: 706.0,
+            y: 1447.0,
+            w: 220.0,
+            h: 65.0,
+        };
+        let at = |safe: Option<Rect>, mark: Option<Rect>| CaptionPlacement {
+            out_w: 1080,
+            out_h: 1920,
+            frame: full,
+            safe,
+            mark,
+        };
+        let play_px = 1920.0 / 288.0;
+        let free = subtitle_force_style(&style("bottom"), &at(None, None));
+        let held = subtitle_force_style(&style("bottom"), &at(Some(safe), None));
+        let lifted = subtitle_force_style(&style("bottom"), &at(Some(safe), Some(mark)));
+        assert!(field(&held, "MarginV") > field(&free, "MarginV"));
+        assert!(
+            1920.0 - field(&held, "MarginV") * play_px <= safe.bottom(),
+            "{held}"
+        );
+        assert!(
+            1920.0 - field(&lifted, "MarginV") * play_px < mark.y,
+            "{lifted}"
+        );
+        assert!(field(&lifted, "MarginL") * 1080.0 / 384.0 >= safe.x - 3.0);
+
+        let top = subtitle_force_style(&style("top"), &at(Some(safe), Some(mark)));
+        assert!(top.contains("Alignment=8"), "{top}");
+        assert!(field(&top, "MarginV") * play_px >= safe.y, "{top}");
+        let top_free = subtitle_force_style(&style("top"), &at(None, None));
+        assert!(field(&top_free, "MarginV") < field(&top, "MarginV"));
     }
 
     #[test]

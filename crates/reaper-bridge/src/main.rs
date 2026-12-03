@@ -13,11 +13,11 @@ use reaper_core::export::{
     EXPORT_CANCELLED,
 };
 use reaper_core::project::{
-    data_dir, delete_project, exports_dir, list_projects_full, load_project,
-    load_project_telemetry, media_dir, new_id, now_iso, projects_dir, sanitize_filename,
-    save_project_cas, screenshots_dir, validate_project_id, write_file_durable, BackdropConfig,
-    ChapterMarker, FrameStyle, ReaperProject, SaveError, ScreenshotProject, VideoProject,
-    VideoTrimRange, WebcamConfig,
+    data_dir, delete_project, export_captions_srt, export_captions_vtt, exports_dir,
+    list_projects_full, load_project, load_project_telemetry, media_dir, new_id, now_iso,
+    projects_dir, sanitize_filename, save_project_cas, screenshots_dir, validate_project_id,
+    write_file_durable, BackdropConfig, CaptionStyle, ChapterMarker, FrameStyle, ReaperProject,
+    SaveError, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
 use reaper_core::scroll::stitch_png_files;
 use reaper_core::telemetry::ZoomKeyframe;
@@ -30,7 +30,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -586,34 +586,296 @@ fn copy_file_uri_to_clipboard(path: &Path, roots: &[PathBuf]) -> Result<(), Stri
     Ok(())
 }
 
-fn read_audio_level_snapshot() -> serde_json::Value {
-    let parse_wpctl = |target: &str| -> (f64, bool) {
-        let Ok(out) = reaper_core::capture::pdeathsig_command("wpctl")
-            .args(["get-volume", target])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return (0.0, true);
-        };
-        if !out.status.success() {
-            return (0.0, true);
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let muted = text.contains("[MUTED]");
-        let vol = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        (vol, muted)
+const MIC_METER_IDLE_MS: u64 = 2_500;
+const MIC_METER_STALL_MS: u64 = 1_500;
+const MIC_METER_RETRY_MS: u64 = 5_000;
+const MIC_METER_MIN_RUN_MS: u64 = 1_000;
+const MIC_METER_TICK: Duration = Duration::from_millis(200);
+const AUDIO_VOLUME_TTL: Duration = Duration::from_millis(750);
+
+#[derive(Clone, Copy)]
+struct AudioVolumes {
+    mic_volume: f64,
+    mic_muted: bool,
+    system_volume: f64,
+    system_muted: bool,
+}
+
+struct MicMeter {
+    program: &'static str,
+    level_bits: Arc<AtomicU32>,
+    peak_bits: Arc<AtomicU32>,
+    last_poll_ms: Arc<AtomicU64>,
+    retry_after_ms: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    volumes: Mutex<Option<(Instant, AudioVolumes)>>,
+}
+
+fn mic_block_levels(buf: &[u8], smooth_lvl: f32, smooth_pk: f32) -> (f32, f32) {
+    let mut sum_sq = 0.0f64;
+    let mut max_abs = 0.0f32;
+    let mut count = 0usize;
+    for chunk in buf.as_chunks::<2>().0 {
+        let s = f32::from(i16::from_le_bytes(*chunk)) / 32768.0;
+        max_abs = max_abs.max(s.abs());
+        sum_sq += f64::from(s) * f64::from(s);
+        count += 1;
+    }
+    let rms = if count > 0 {
+        (sum_sq / count as f64).sqrt() as f32
+    } else {
+        0.0
     };
-    let (mic_volume, mic_muted) = parse_wpctl("@DEFAULT_AUDIO_SOURCE@");
-    let (sys_volume, sys_muted) = parse_wpctl("@DEFAULT_AUDIO_SINK@");
+    let norm_lvl = (rms * 4.5).sqrt().clamp(0.0, 1.0);
+    let norm_pk = (max_abs * 2.2).sqrt().clamp(0.0, 1.0);
+    (
+        smooth_lvl * 0.45 + norm_lvl * 0.55,
+        norm_pk.max(smooth_pk * 0.78),
+    )
+}
+
+impl MicMeter {
+    fn new() -> Self {
+        Self::with_program("pw-cat")
+    }
+
+    fn with_program(program: &'static str) -> Self {
+        Self {
+            program,
+            level_bits: Arc::new(AtomicU32::new(0)),
+            peak_bits: Arc::new(AtomicU32::new(0)),
+            last_poll_ms: Arc::new(AtomicU64::new(0)),
+            retry_after_ms: Arc::new(AtomicU64::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+            volumes: Mutex::new(None),
+        }
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn ensure_started(&self) {
+        let now = Self::now_ms();
+        self.last_poll_ms.store(now, Ordering::Relaxed);
+        if now < self.retry_after_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let program = self.program;
+        let level_bits = Arc::clone(&self.level_bits);
+        let peak_bits = Arc::clone(&self.peak_bits);
+        let last_poll_ms = Arc::clone(&self.last_poll_ms);
+        let retry_after_ms = Arc::clone(&self.retry_after_ms);
+        let running = Arc::clone(&self.running);
+        let spawned = std::thread::Builder::new()
+            .name("mic-meter".into())
+            .spawn(move || {
+                let started = Self::now_ms();
+                Self::supervise(program, &level_bits, &peak_bits, &last_poll_ms);
+                let ended = Self::now_ms();
+                if ended.saturating_sub(started) < MIC_METER_MIN_RUN_MS {
+                    retry_after_ms.store(ended + MIC_METER_RETRY_MS, Ordering::Relaxed);
+                }
+                level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                running.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.running.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn supervise(
+        program: &str,
+        level_bits: &Arc<AtomicU32>,
+        peak_bits: &Arc<AtomicU32>,
+        last_poll_ms: &AtomicU64,
+    ) {
+        let Ok(mut child) = reaper_core::capture::pdeathsig_command(program)
+            .args([
+                "--record",
+                "--target",
+                "@DEFAULT_AUDIO_SOURCE@",
+                "--format",
+                "s16",
+                "--rate",
+                "8000",
+                "--channels",
+                "1",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let last_sample_ms = Arc::new(AtomicU64::new(Self::now_ms()));
+        let reader = child.stdout.take().and_then(|mut stdout| {
+            let level_bits = Arc::clone(level_bits);
+            let peak_bits = Arc::clone(peak_bits);
+            let last_sample_ms = Arc::clone(&last_sample_ms);
+            std::thread::Builder::new()
+                .name("mic-meter-read".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 800];
+                    let (mut lvl, mut pk) = (0.0f32, 0.0f32);
+                    while stdout.read_exact(&mut buf).is_ok() {
+                        (lvl, pk) = mic_block_levels(&buf, lvl, pk);
+                        level_bits.store(lvl.to_bits(), Ordering::Relaxed);
+                        peak_bits.store(pk.to_bits(), Ordering::Relaxed);
+                        last_sample_ms.store(Self::now_ms(), Ordering::Relaxed);
+                    }
+                })
+                .ok()
+        });
+        if let Some(reader) = reader.as_ref() {
+            loop {
+                std::thread::sleep(MIC_METER_TICK);
+                let now = Self::now_ms();
+                if reader.is_finished()
+                    || now.saturating_sub(last_poll_ms.load(Ordering::Relaxed)) > MIC_METER_IDLE_MS
+                    || now.saturating_sub(last_sample_ms.load(Ordering::Relaxed))
+                        > MIC_METER_STALL_MS
+                {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
+    }
+
+    fn read(&self, active: bool) -> (f32, f32, bool) {
+        if active {
+            self.ensure_started();
+        }
+        let is_live = self.running.load(Ordering::Relaxed);
+        let lvl = f32::from_bits(self.level_bits.load(Ordering::Relaxed));
+        let pk = f32::from_bits(self.peak_bits.load(Ordering::Relaxed));
+        (lvl, pk, is_live)
+    }
+
+    fn volumes(&self, probe: impl FnOnce() -> AudioVolumes) -> AudioVolumes {
+        let mut cached = self
+            .volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, v)) = *cached {
+            if at.elapsed() < AUDIO_VOLUME_TTL {
+                return v;
+            }
+        }
+        let v = probe();
+        *cached = Some((Instant::now(), v));
+        v
+    }
+}
+
+fn read_confined_peaks(path: &Path, media: &Path) -> Option<String> {
+    let canon_media = media.canonicalize().ok()?;
+    let canon = path.canonicalize().ok()?;
+    if !canon.starts_with(&canon_media) || !canon.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&canon).ok()?;
+    serde_json::from_str::<Vec<f64>>(&raw).ok()?;
+    Some(raw)
+}
+
+fn project_peaks_json(vp: &VideoProject, media: &Path) -> Option<String> {
+    static IN_FLIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let safe = validate_project_id(&vp.id).ok()?;
+    let derived = media.join(format!("{safe}.peaks.json"));
+    if let Some(raw) = vp
+        .peaks_path
+        .as_deref()
+        .and_then(|pp| read_confined_peaks(Path::new(pp), media))
+        .or_else(|| read_confined_peaks(&derived, media))
+    {
+        return Some(raw);
+    }
+    if !Path::new(&vp.video_path).is_file() {
+        return None;
+    }
+    {
+        let mut busy = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if busy.contains(&safe) {
+            return None;
+        }
+        busy.push(safe.clone());
+    }
+    let generated =
+        reaper_core::capture::generate_audio_peaks(Path::new(&vp.video_path), &safe, 600);
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|id| id != &safe);
+    generated.and_then(|path| read_confined_peaks(&path, media))
+}
+
+fn wpctl_volume(target: &str) -> (f64, bool) {
+    let Ok(out) = reaper_core::capture::pdeathsig_command("wpctl")
+        .args(["get-volume", target])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return (0.0, true);
+    };
+    if !out.status.success() {
+        return (0.0, true);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let muted = text.contains("[MUTED]");
+    let vol = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    (vol, muted)
+}
+
+fn read_audio_level_snapshot(meter: &MicMeter, want_live: bool) -> serde_json::Value {
+    let v = meter.volumes(|| {
+        let (mic_volume, mic_muted) = wpctl_volume("@DEFAULT_AUDIO_SOURCE@");
+        let (system_volume, system_muted) = wpctl_volume("@DEFAULT_AUDIO_SINK@");
+        AudioVolumes {
+            mic_volume,
+            mic_muted,
+            system_volume,
+            system_muted,
+        }
+    });
+    let (mic_level, mic_peak, live) = if v.mic_muted {
+        (0.0, 0.0, false)
+    } else {
+        meter.read(want_live)
+    };
     serde_json::json!({
-        "mic_volume": mic_volume,
-        "mic_muted": mic_muted,
-        "system_volume": sys_volume,
-        "system_muted": sys_muted,
+        "mic_level": mic_level,
+        "mic_peak": mic_peak,
+        "live": live,
+        "mic_volume": v.mic_volume,
+        "mic_muted": v.mic_muted,
+        "system_volume": v.system_volume,
+        "system_muted": v.system_muted,
     })
 }
 
@@ -700,6 +962,9 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
         {
             RequestLane::Heavy
         }
+        Method::Get if path.starts_with("/api/projects/") && path.ends_with("/peaks") => {
+            RequestLane::Heavy
+        }
         _ => RequestLane::Control,
     }
 }
@@ -762,6 +1027,9 @@ impl ExportTracker {
     fn update(&mut self, job: u64, progress: ExportProgress) {
         if self.active && self.job == job {
             self.seq = self.seq.saturating_add(1);
+            if progress.stage == "done" {
+                self.cancel = None;
+            }
             self.progress = Some(progress);
         }
     }
@@ -820,6 +1088,7 @@ struct BridgeState {
     open_state: Mutex<OpenState>,
     status_events: Mutex<StatusEvents>,
     export_tracker: Mutex<ExportTracker>,
+    mic_meter: MicMeter,
 }
 
 struct InFlight<'a>(&'a AtomicUsize);
@@ -1946,7 +2215,14 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         (Method::Get, "/api/windows") => json_ok(&state.ctrl.windows(), origin_ref),
         (Method::Get, "/api/cameras") => json_ok(&list_cameras(), origin_ref),
         (Method::Get, "/api/audio") => json_ok(&state.ctrl.audio_inventory(), origin_ref),
-        (Method::Get, "/api/audio/level") => json_ok(&read_audio_level_snapshot(), origin_ref),
+        (Method::Get, "/api/audio/level") => {
+            let want_live = req
+                .url()
+                .split_once('?')
+                .is_some_and(|(_, q)| q.split('&').any(|pair| pair == "live=1"))
+                || state.ctrl.status().recording;
+            json_ok(&read_audio_level_snapshot(&state.mic_meter, want_live), origin_ref)
+        }
         (Method::Get, "/api/wallpaper") => match detect_current_wallpaper() {
             Some(wp) => match import_backdrop_image_to_media(&wp) {
                 Ok(media_path) => json_ok(
@@ -2063,23 +2339,63 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         }
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
         (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
+        (Method::Get, p)
+            if p.starts_with("/api/projects/")
+                && (p.ends_with("/captions.srt") || p.ends_with("/captions.vtt")) =>
+        {
+            let vtt = p.ends_with(".vtt");
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches(if vtt { "/captions.vtt" } else { "/captions.srt" });
+            match validate_project_id(id).map(|safe| (load_project(&projects_dir(), &safe), safe)) {
+                Ok((Ok(ReaperProject::Video(vp)), safe)) => {
+                    let edl = reaper_audio::EditDecisionList::build_with_ramps(
+                        vp.trim.start_ms,
+                        vp.trim.end_ms,
+                        &vp.trim.cuts,
+                        vp.trim.speed,
+                        &vp.trim.speed_ramps,
+                    );
+                    let (body, mime, ext) = if vtt {
+                        (export_captions_vtt(&vp.captions, &edl), "text/vtt; charset=utf-8", "vtt")
+                    } else {
+                        (
+                            export_captions_srt(&vp.captions, &edl),
+                            "application/x-subrip; charset=utf-8",
+                            "srt",
+                        )
+                    };
+                    let mut r = Response::from_string(body).with_status_code(200);
+                    add_header_str(&mut r, b"Content-Type", mime.as_bytes());
+                    let disp = format!("attachment; filename=\"{safe}.{ext}\"");
+                    add_header_str(&mut r, b"Content-Disposition", disp.as_bytes());
+                    add_header_str(&mut r, b"X-Content-Type-Options", b"nosniff");
+                    add_header_str(&mut r, b"Cache-Control", b"no-store");
+                    add_cors_headers(&mut r, origin_ref);
+                    r
+                }
+                Ok((Ok(_), _)) => json_response(
+                    400,
+                    serde_json::json!({"error": "captions export requires a video project"})
+                        .to_string(),
+                    origin_ref,
+                ),
+                Ok((Err(e), _)) => {
+                    json_response(404, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref)
+                }
+                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+            }
+        }
         (Method::Get, p) if p.starts_with("/api/projects/") && p.ends_with("/peaks") => {
             let id = p
                 .trim_start_matches("/api/projects/")
                 .trim_end_matches("/peaks");
             match load_project(&projects_dir(), id) {
-                Ok(ReaperProject::Video(vp)) => {
-                    if let Some(raw) = vp
-                        .peaks_path
-                        .as_deref()
-                        .and_then(reaper_core::owned_media_path)
-                        .and_then(|pp| fs::read_to_string(pp).ok())
-                    {
-                        json_response(200, raw, origin_ref)
-                    } else {
-                        json_response(200, "null".into(), origin_ref)
-                    }
-                }
+                Ok(ReaperProject::Video(vp)) => json_response(
+                    200,
+                    project_peaks_json(&vp, &media_dir()).unwrap_or_else(|| "null".into()),
+                    origin_ref,
+                ),
                 Ok(_) => json_response(200, "null".into(), origin_ref),
                 Err(e) => json_response(404, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
             }
@@ -2546,6 +2862,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         cursor_style: "default".into(),
                         captions: Vec::new(),
                         show_captions: false,
+                        caption_style: CaptionStyle::default(),
                         webcam: spec.webcam.unwrap_or_default(),
                         audio_mix: reaper_audio::AudioMixConfig::default(),
                         preview_audio_path: None,
@@ -2724,6 +3041,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         open_state: Mutex::new(OpenState::default()),
         status_events: Mutex::new(StatusEvents::default()),
         export_tracker: Mutex::new(ExportTracker::default()),
+        mic_meter: MicMeter::new(),
     });
 
     {
@@ -2904,6 +3222,7 @@ mod tests {
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
             export_tracker: Mutex::new(ExportTracker::default()),
+            mic_meter: MicMeter::new(),
         }
     }
 
@@ -3192,6 +3511,7 @@ mod tests {
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
             export_tracker: Mutex::new(ExportTracker::default()),
+            mic_meter: MicMeter::new(),
             overlay: Arc::new(OverlayCapture::default()),
             recording_overlay: Mutex::new(None),
         };
@@ -3528,5 +3848,132 @@ mod tests {
             None
         );
         assert_eq!(wallpaper_from_query("DP-1: image: relative.png"), None);
+    }
+
+    fn peaks_fixture(id: &str, video: &Path, peaks_path: Option<&Path>) -> VideoProject {
+        let raw = serde_json::json!({
+            "id": id,
+            "title": "fixture",
+            "created_at": "2026-01-01T00:00:00Z",
+            "video_path": video,
+            "peaks_path": peaks_path,
+            "telemetry_path": null,
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "duration_ms": 1000,
+            "backdrop": BackdropConfig::default(),
+            "frame": FrameStyle::default(),
+            "trim": {"start_ms": 0, "end_ms": 1000, "cuts": []},
+            "zooms": [],
+            "smooth_cursor": true,
+            "click_ripples": true,
+            "show_keystrokes": false,
+            "cursor_scale": 1.0
+        });
+        serde_json::from_value(raw).unwrap()
+    }
+
+    #[test]
+    fn project_peaks_are_confined_to_media_and_never_rewrite_the_project() {
+        let base = scratch("reaper-peaks-test");
+        let media = base.0.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let outside = base.0.join("secret.json");
+        fs::write(&outside, "[0.5, 0.25]").unwrap();
+        let missing_video = base.0.join("missing.mp4");
+
+        let escaped = peaks_fixture("vid_a", &missing_video, Some(&outside));
+        assert_eq!(project_peaks_json(&escaped, &media), None);
+
+        fs::write(media.join("vid_a.peaks.json"), "[0.1, 0.9]").unwrap();
+        assert_eq!(
+            project_peaks_json(&escaped, &media).as_deref(),
+            Some("[0.1, 0.9]")
+        );
+
+        fs::write(media.join("vid_b.peaks.json"), "not json").unwrap();
+        let garbage = peaks_fixture("vid_b", &missing_video, None);
+        assert_eq!(project_peaks_json(&garbage, &media), None);
+
+        let traversal = peaks_fixture("../vid", &missing_video, None);
+        assert_eq!(project_peaks_json(&traversal, &media), None);
+
+        assert_eq!(
+            request_lane(&Method::Get, "/api/projects/vid_a/peaks"),
+            RequestLane::Heavy,
+            "on-demand peak decoding must not tie up a control worker"
+        );
+        assert_eq!(
+            request_lane(&Method::Get, "/api/projects/vid_a/captions.srt"),
+            RequestLane::Control
+        );
+    }
+
+    #[test]
+    fn mic_meter_levels_are_bounded_and_smoothed() {
+        let silence = [0u8; 800];
+        assert_eq!(mic_block_levels(&silence, 0.0, 0.0), (0.0, 0.0));
+        let loud: Vec<u8> = (0..400)
+            .flat_map(|i| (if i % 2 == 0 { i16::MAX } else { i16::MIN }).to_le_bytes())
+            .collect();
+        let (lvl, pk) = mic_block_levels(&loud, 0.0, 0.0);
+        assert!(lvl > 0.5 && lvl <= 1.0, "{lvl}");
+        assert!((pk - 1.0).abs() < 1e-6, "{pk}");
+        let (decay_lvl, decay_pk) = mic_block_levels(&silence, lvl, pk);
+        assert!(decay_lvl < lvl && decay_pk < pk && decay_pk > 0.0);
+    }
+
+    #[test]
+    fn mic_meter_backs_off_when_the_recorder_is_missing() {
+        let meter = MicMeter::with_program("reaper-test-no-such-pw-cat");
+        let (lvl, pk, _) = meter.read(true);
+        assert_eq!((lvl, pk), (0.0, 0.0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while meter.running.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !meter.running.load(Ordering::SeqCst),
+            "meter thread must exit"
+        );
+        assert!(meter.retry_after_ms.load(Ordering::Relaxed) > MicMeter::now_ms());
+        let (_, _, live) = meter.read(true);
+        assert!(!live, "a failing recorder is not respawned on every poll");
+        assert!(!meter.running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn audio_volume_probe_is_cached_between_rapid_polls() {
+        let meter = MicMeter::with_program("reaper-test-no-such-pw-cat");
+        let calls = std::cell::Cell::new(0);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            AudioVolumes {
+                mic_volume: 0.5,
+                mic_muted: false,
+                system_volume: 0.8,
+                system_muted: false,
+            }
+        };
+        for _ in 0..5 {
+            let v = meter.volumes(probe);
+            assert_eq!(v.mic_volume, 0.5);
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn export_cancel_closes_once_the_export_reports_done() {
+        let mut tracker = ExportTracker::default();
+        let (job, flag) = tracker.begin("fixture").unwrap();
+        tracker.update(job, progress(50));
+        assert_eq!(tracker.request_cancel(), Some(job));
+        flag.store(false, Ordering::Relaxed);
+        let mut done = progress(100);
+        done.stage = "done".into();
+        tracker.update(job, done);
+        assert_eq!(tracker.request_cancel(), None);
+        assert!(!flag.load(Ordering::Relaxed));
     }
 }
