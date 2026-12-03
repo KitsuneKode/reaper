@@ -1,0 +1,92 @@
+# Reaper handoff
+
+Everything an agent needs to pick up Reaper work without losing context.
+Written 2026-12-03. Read this, then `docs/DESIGN-BRIEF.md` and `docs/FORMATS.md`.
+
+## 1. What Reaper is
+
+A Linux/Hyprland screen recorder, screenshot tool and launch-video studio.
+
+| Part | Where | What |
+|---|---|---|
+| Capture | `crates/reaper-core/src/capture.rs` | gpu-screen-recorder per track (screen, mic, system), V4L2 webcam via ffmpeg, Hyprland cursor/click/key telemetry, crash recovery, orphan reclaim |
+| Projects | `crates/reaper-core/src/project.rs` | JSON projects with CAS revisions, `owned_media_path` / `confine_user_file` confinement |
+| Export | `crates/reaper-core/src/export.rs` | dispatch to the GPU renderer, ffmpeg fallback |
+| GPU render | `crates/reaper-render` | Vulkan (wgpu) compositor + NVENC, golden/parity tests |
+| Motion | `crates/reaper-scene` | springs, EDL/time maps, zoom camera, follow-reframe crop track |
+| Audio | `crates/reaper-audio` | RNNoise, EBU R128, multitrack mix, output-clock voice-over, music ducking |
+| Bridge | `crates/reaper-bridge` | 127.0.0.1 HTTP API + SSE, token + one-time code, lanes (control, heavy, media, events, upload) |
+| Overlay | `crates/reaper-overlay` | gtk4-layer-shell pill, freeze-frame screenshot, Quick Annotate, pins, toasts |
+| MCP | `crates/reaper-mcp` | stdio MCP for agents |
+| Studio | `src/` | React 19 + Vite + Tailwind 4, shadcn base-nova (Base UI) + Animate UI, Electron shell in `electron/` |
+| Kuwai glue | `~/Projects/rice` | hypr/kuwai/binds.lua (Super+K family, reaper_keys.lua telemetry), rules.lua, systemd/reaper-bridge.service |
+
+## 2. Branches and worktrees (all under `~/Projects/reaper/.worktrees/`)
+
+| Worktree | Branch | State |
+|---|---|---|
+| `integrate` | `integrate/redesign` | Everything done so far (redesign, voice-over, formats, watermark, perf, tours, crash fix). Source of truth until it lands. |
+| `landing` | `land/redesign-on-main` | Merging main `8ea5a3d` (transitions, captions, RangeBlock range editor, mic VU, scroll HUD) into `integrate`. When done, also merge `integrate/redesign` again to pick up `79b08f2` (mic-picker crash fix + error boundary) and this file. Then main fast-forwards to it. |
+| `backend-p0`, `redesign`, `formats`, `narration` | merged | Done; keep for history. |
+| `design-brief` | `docs/design-brief` | The brief; now also copied to `docs/DESIGN-BRIEF.md` here. |
+
+The main checkout `~/Projects/reaper` belongs to another agent (it may have uncommitted overlay files). Never edit it; never merge into it yourself unless your task says so.
+
+## 3. Rules that came from real failures
+
+- **The live desktop is the owner's.** Never launch the pill, overlay, Quick Annotate, a recording or the studio on it; never type, move the pointer or play media. Use headless Chrome (`playwright-core` in `node_modules`, `/usr/bin/google-chrome-stable`) against `bunx vite --port <free> --strictPort --host 127.0.0.1`. Any port except 1420 runs on sample data; `?data=worst|empty|one|huge` gives worst-case fixtures (dev only).
+- **Real save paths** go through an isolated bridge: `env HOME=$E/home XDG_RUNTIME_DIR=$E/run REAPER_DATA_DIR=$E/data REAPER_BRIDGE_PORT=<free> REAPER_DIST_DIR=$PWD/dist ./target/debug/reaper-bridge`, mint a code with `POST /api/auth/code` (token in `$E/run/reaper/bridge.token`), open `/?code=…`. Never the real data dir or port 1421.
+- **`/tmp` is near its per-user quota.** Put temp files, screenshots and `TMPDIR` under `~/.cache/<task>`.
+- **The gate is the bar:** `TMPDIR=~/.cache/<task>/tmp bin/reaper-gate` (cargo fmt/clippy/tests, bun test, tsc, oxfmt, oxlint with @shadcn/lint, token ratchet, React Doctor must be 100/100, shellcheck).
+- **Design tokens:** edit `tokens/design-tokens.json`, run `bun run tokens:gen`; never hardcode colours/sizes the tokens name; custom classes go in `src/styles/app.css` (or `@utility`) with contracts in `.oxlintrc.json`.
+- **Base UI menus:** labels must sit inside `DropdownMenuGroup`/`RadioGroup` (a label outside crashed the app once). The studio has an error boundary; still test every menu you add by opening it headlessly.
+- **Downloaded code is untrusted:** read it before using it; fetch through the T3 browser if a registry rate-limits curl.
+- Commit only on your own branch; small focused commits.
+
+## 4. Design language (already shipped)
+
+Raised keys (`key key-solid|soft|line|accent|danger`), indigo accent for state only, Geist + Geist Mono with weights 400/500, inset panels instead of dividers, no borders inside borders, Animate UI motion on every primitive (exits faster than entrances, transform/opacity, reduced motion respected), shadcn sidebar, dev worst-case data, tours and a `?` shortcut sheet driven by `src/lib/keymap.ts` and `src/lib/tours.ts`. Full detail: `docs/DESIGN-BRIEF.md` (Kobra raise shadows, Volkan palettes, Ruben Hume gradients, Oliur greys, fonts).
+
+## 5. Remaining work, in order
+
+1. **Land on main** (in progress, `landing` worktree).
+2. **Webcam sync.** The camera starts after the screen and drifts after pause: Reaper stores no camera start offset, preview and both exporters seek the camera on the screen clock, and pause SIGSTOPs a wall-clock CFR camera recorder (a 2 s pause stretched 4 s of footage to 6 s in a synthetic probe). Store the camera's first-frame timestamp and pause discontinuities in the project (versioned, migrate old projects), map screen time to camera PTS in preview (`useVideoPlayer.ts`), GPU export (`reaper-render`) and fallback (`export.rs`). Prove with flash + tone markers on synthetic media; late start and repeated pauses.
+3. **Fallback export parity.** Build one render plan (geometry, edit timing, overlays) used by both exporters. The fallback lacks: Follow-mode zoom tracking (centres instead), browser-bar chrome, cursor overlay, some captions/aspects. Route recoverable GPU failures to a backend that supports the plan, and report unsupported effects before rendering.
+4. **Long takes.** One hour of stereo 48 kHz f32 is ~1.29 GiB per buffer; decode keeps the byte buffer while collecting floats; mixing holds several full-length buffers; peaks buffer a full decode and delay the proxy. Stream by blocks (keep DSP state across blocks: RNNoise, compressor, loudness), make every helper cancellable and reapable, generate peaks incrementally and schedule the proxy independently. Measure peak RSS before/after on a generated 30–60 min file.
+5. **Small items:** drag handles for voice-over take `in_ms/out_ms` trim; a bridge delete route for discarded takes and cleanup of orphaned take files; a socket read timeout for stalled uploads (tiny_http has none); keyboard equivalents for range start edges; capabilities cached so studio start doesn't spawn ffmpeg.
+6. **Quick Annotate** (only when the overlay files are free on main): staged, journalled saves so an interrupted redaction never leaves an unredacted copy; solid redaction by default (blur/pixelate as looks); keyboard and touch resize with larger handles and cycling overlapping marks; one-step text editing; Copy/Save/Pin/Open-in-Studio with distinct outcomes; restyle on generated GTK equivalents of the raised-key tokens.
+7. **Brand:** logo, mark, app icon, named colours, brand book page (Codex).
+8. **Landing page:** Next.js + shadcn + Motion site (Claude-2).
+
+## 6. What to borrow from competitors
+
+Patterns only; never copy code or assets.
+
+**Screen Studio** (the closest competitor)
+- Automatic zooms on clicks with spring motion, cursor smoothing, larger cursor, motion blur, cursor hidden when idle. *Have most; add motion blur on cursor and pan.*
+- Auto speed-up of typing and idle stretches (detect from key telemetry and stillness, apply as speed ramps). *Missing; high value.*
+- Camera layouts that switch per segment (bubble, side, full). *Have keyframes; make switching one click on the timeline.*
+- Presets that remember the whole look (backdrop, padding, cursor, camera) and apply to new takes. *Add "Make this the default look".*
+- Instant share: copy a file, a link, drag out. *Have copy file; add drag-out of the export.*
+
+**CapCut**
+- Auto captions with animated styles (word-by-word highlight, presets). *Have captions + styling; add word highlight presets.*
+- A magnetic main track: removing a clip closes the gap; snapping to playhead, clips, markers. *Add snapping and ripple to the range editor.*
+- Keyframes on any property with easing, editable on the timeline. *Generalise zoom keyframes.*
+- Transition and text libraries previewed on hover. *Make transitions a small library with live hover preview.*
+- Beat/marker sync for music cuts; voice enhance; silence cut. *Have silence cut and denoise; add markers from music beats.*
+- Aspect switch with auto-reframe. *Shipped (Follow).*
+
+**DaVinci Resolve** (architecture)
+- A render queue: exports are jobs with progress, cancel, retry, history. *Have SSE progress; add a queue and history.*
+- Proxy / optimized media and a smart render cache for heavy effects. *Have proxies; add a cache for rendered segments.*
+- A real audio mixer (Fairlight-lite): per-track gain, mute/solo, meters, EQ/compressor, buses. *Have mute/solo for voice-over; extend to every track with meters.*
+- Markers with notes, project snapshots and autosave versions. *Add snapshots on export and named versions.*
+- Edit page discipline: J/K/L, I/O, blade, ripple/roll trims, keyboard-first. *Have J/K/L, I/O; add blade and ripple.*
+
+**Architecture principles to keep**
+- One render plan shared by preview, GPU export and fallback (no drift).
+- One clock map (source ↔ output) used everywhere audio and video are placed.
+- Asset table with typed tracks (screen, camera, mic, system, narration, music, captions) carrying stream index, first PTS, clock offset and discontinuities.
+- Every long job is a cancellable, reapable job with progress over SSE.
+- Every surface tested with worst-case data and opened headlessly in CI.
