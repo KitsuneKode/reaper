@@ -55,6 +55,21 @@ export interface CaptionCue {
   words?: CaptionWord[];
 }
 
+export type CaptionPosition = "bottom" | "center" | "top";
+export type CaptionPreset = "pill" | "karaoke" | "outline" | "minimal";
+
+export interface CaptionStyle {
+  position: CaptionPosition;
+  preset: CaptionPreset;
+  font_scale: number;
+}
+
+export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
+  position: "bottom",
+  preset: "pill",
+  font_scale: 1,
+};
+
 export interface ExportProgress {
   frame: number;
   total_frames: number;
@@ -301,6 +316,7 @@ export interface VideoProject {
   cursor_style?: CursorStyle;
   captions?: CaptionCue[];
   show_captions?: boolean;
+  caption_style?: CaptionStyle;
   webcam?: WebcamConfig;
   audio_mix?: AudioMixConfig;
   preview_audio_path?: string | null;

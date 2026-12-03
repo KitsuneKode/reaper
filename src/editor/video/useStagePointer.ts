@@ -1,7 +1,7 @@
 import { type PointerEvent as ReactPointerEvent, useEffect, useRef } from "react";
 import { useTimeout } from "../../hooks/useTimeout";
 import type { VideoProject } from "../../lib/types";
-import { outputGeometry, webcamRectAt } from "../composite";
+import { frameTiltAt, outputGeometry, untiltPoint, webcamRectAt } from "../composite";
 import { HOLD_MS, TAP_SLOP_PX } from "./constants";
 import { bubbleGrabOffset, bubblePositionAt, zoomFocusAt } from "./projectEdits";
 import type { VideoEdits } from "./useVideoEdits";
@@ -18,6 +18,8 @@ interface PointerSession {
   grab: { dx: number; dy: number } | null;
   bubble: { x: number; y: number } | null;
 }
+
+const AIM_CAMERA = { scale: 1, centerX: 0.5, centerY: 0.5 };
 
 function toOutput(e: CanvasPointer, p: VideoProject) {
   const r = e.currentTarget.getBoundingClientRect();
@@ -97,7 +99,8 @@ export function useStagePointer(player: VideoPlayer, edits: VideoEdits) {
     if (!isTap || s.grab) return;
     if (aimRef.current) {
       const { ox, oy, g } = toOutput(e, projectRef.current);
-      aimSelectedZoom(zoomFocusAt(ox, oy, g));
+      const flat = untiltPoint(frameTiltAt(projectRef.current, g, AIM_CAMERA), ox, oy);
+      aimSelectedZoom(zoomFocusAt(flat.x, flat.y, g));
       return;
     }
     togglePlay();

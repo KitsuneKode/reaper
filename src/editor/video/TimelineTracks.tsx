@@ -1,23 +1,252 @@
-import { Mic, Music, RotateCcw, Sparkles, ZoomIn } from "lucide-react";
+import { Captions, Mic, Music, RotateCcw, Scissors, Sparkles, Video, ZoomIn } from "lucide-react";
 import {
+  type ComponentProps,
   type CSSProperties,
   type KeyboardEvent,
   memo,
   type PointerEvent,
+  type ReactNode,
   useMemo,
   useRef,
+  useState,
 } from "react";
+import { cn } from "@/lib/utils";
 import { Hint } from "../../components/hint";
 import { formatTimecode } from "../../lib/spring";
-import type { ChapterMarker, MonitorSwitch, VideoTrimRange, ZoomKeyframe } from "../../lib/types";
+import type {
+  CaptionCue,
+  ChapterMarker,
+  MonitorSwitch,
+  SpeedRamp,
+  VideoTrimRange,
+  WebcamKeyframe,
+  ZoomKeyframe,
+} from "../../lib/types";
 import { WAVE_H } from "./constants";
-import { buildRuler, filmTiles, filmTileWidth, pctOf, rulerLabel } from "./timeline";
+import {
+  type BlockDragMode,
+  buildRuler,
+  clampRangeDrag,
+  filmTiles,
+  filmTileWidth,
+  pctOf,
+  rulerLabel,
+} from "./timeline";
 
 export interface TrackGeometry {
   totalDur: number;
   trackWidth: number;
   trimStartPx: number;
   trimWidthPx: number;
+}
+
+export interface RangeDragConfig {
+  msAtClientX: (clientX: number) => number;
+  boundStart: number;
+  boundEnd: number;
+  snapTargets: () => readonly number[];
+  onSnapChange: (ms: number | null) => void;
+  onGrab: () => void;
+}
+
+interface RangeBlockDrag {
+  id: number;
+  mode: BlockDragMode;
+  downX: number;
+  origStart: number;
+  origEnd: number;
+  moved: boolean;
+  start: number;
+  end: number;
+  targets: readonly number[];
+}
+
+const NUDGE_MS = 100;
+const NUDGE_FAST_MS = 1000;
+
+function detectDragMode(e: PointerEvent<HTMLButtonElement>): BlockDragMode {
+  const r = e.currentTarget.getBoundingClientRect();
+  if (r.width < 20) return "move";
+  const localX = e.clientX - r.left;
+  if (localX <= 7) return "start";
+  if (localX >= r.width - 7) return "end";
+  return "move";
+}
+
+type RangeBlockProps = Omit<
+  ComponentProps<"button">,
+  "className" | "children" | "style" | "type"
+> & {
+  className: string;
+  startMs: number;
+  endMs: number;
+  minDur: number;
+  totalDur: number;
+  trackWidth: number;
+  dragConfig: RangeDragConfig;
+  ariaLabel: string;
+  ariaPressed?: boolean;
+  minWidthPx?: number;
+  onActivate?: () => void;
+  onCommit: (start: number, end: number) => void;
+  children: ReactNode;
+};
+
+function RangeBlock({
+  className,
+  startMs,
+  endMs,
+  minDur,
+  totalDur,
+  trackWidth,
+  dragConfig,
+  ariaLabel,
+  ariaPressed,
+  minWidthPx = 22,
+  onActivate,
+  onCommit,
+  children,
+  onClick: forwardedClick,
+  onKeyDown: forwardedKeyDown,
+  onPointerDown: forwardedPointerDown,
+  onPointerMove: forwardedPointerMove,
+  onPointerUp: forwardedPointerUp,
+  onPointerCancel: forwardedPointerCancel,
+  onLostPointerCapture: forwardedLostCapture,
+  onPointerLeave: forwardedPointerLeave,
+  ...rest
+}: RangeBlockProps) {
+  const dragRef = useRef<RangeBlockDrag | null>(null);
+  const [preview, setPreview] = useState<{ start: number; end: number } | null>(null);
+  const [edgeHover, setEdgeHover] = useState(false);
+
+  const curStart = preview?.start ?? startMs;
+  const curEnd = preview?.end ?? endMs;
+  const snapThresholdMs = Math.max(80, (8 / Math.max(1, trackWidth)) * totalDur);
+
+  const finishDrag = (e: PointerEvent<HTMLButtonElement>, cancelled: boolean) => {
+    const drag = dragRef.current;
+    if (drag?.id !== e.pointerId) return;
+    dragRef.current = null;
+    dragConfig.onSnapChange(null);
+    setPreview(null);
+    if (cancelled) return;
+    if (!drag.moved) {
+      onActivate?.();
+    } else if (drag.start !== drag.origStart || drag.end !== drag.origEnd) {
+      onCommit(drag.start, drag.end);
+    }
+  };
+
+  const nudge = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const step = (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? NUDGE_FAST_MS : NUDGE_MS);
+    const mode: BlockDragMode = e.altKey ? "end" : "move";
+    const res = clampRangeDrag(
+      mode,
+      startMs,
+      endMs,
+      step,
+      minDur,
+      dragConfig.boundStart,
+      dragConfig.boundEnd,
+      [],
+      0,
+    );
+    if (res.start !== startMs || res.end !== endMs) onCommit(res.start, res.end);
+  };
+
+  return (
+    <button
+      {...rest}
+      type="button"
+      className={className}
+      data-arrow-keys=""
+      aria-pressed={ariaPressed}
+      aria-label={ariaLabel}
+      aria-keyshortcuts="ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight Alt+ArrowLeft Alt+ArrowRight"
+      style={{
+        left: pctOf(curStart, totalDur),
+        width: `max(${minWidthPx}px, ${pctOf(Math.max(1, curEnd - curStart), totalDur)})`,
+        cursor: edgeHover ? "ew-resize" : undefined,
+      }}
+      onClick={(e) => {
+        forwardedClick?.(e);
+        if (e.detail === 0) onActivate?.();
+      }}
+      onKeyDown={(e) => {
+        forwardedKeyDown?.(e);
+        nudge(e);
+      }}
+      onPointerDown={(e) => {
+        forwardedPointerDown?.(e);
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+          id: e.pointerId,
+          mode: detectDragMode(e),
+          downX: e.clientX,
+          origStart: startMs,
+          origEnd: endMs,
+          moved: false,
+          start: startMs,
+          end: endMs,
+          targets: dragConfig.snapTargets().filter((t) => t !== startMs && t !== endMs),
+        };
+        dragConfig.onGrab();
+      }}
+      onPointerMove={(e) => {
+        forwardedPointerMove?.(e);
+        const drag = dragRef.current;
+        if (drag?.id !== e.pointerId) {
+          setEdgeHover(detectDragMode(e) !== "move");
+          return;
+        }
+        const dx = e.clientX - drag.downX;
+        if (!drag.moved && Math.abs(dx) < 3) return;
+        drag.moved = true;
+        const deltaMs = dragConfig.msAtClientX(e.clientX) - dragConfig.msAtClientX(drag.downX);
+        const res = clampRangeDrag(
+          drag.mode,
+          drag.origStart,
+          drag.origEnd,
+          deltaMs,
+          minDur,
+          dragConfig.boundStart,
+          dragConfig.boundEnd,
+          drag.targets,
+          snapThresholdMs,
+        );
+        drag.start = res.start;
+        drag.end = res.end;
+        dragConfig.onSnapChange(res.snapMs);
+        setPreview({ start: res.start, end: res.end });
+      }}
+      onPointerUp={(e) => {
+        forwardedPointerUp?.(e);
+        finishDrag(e, false);
+      }}
+      onPointerCancel={(e) => {
+        forwardedPointerCancel?.(e);
+        finishDrag(e, true);
+      }}
+      onLostPointerCapture={(e) => {
+        forwardedLostCapture?.(e);
+        finishDrag(e, true);
+      }}
+      onPointerLeave={(e) => {
+        forwardedPointerLeave?.(e);
+        setEdgeHover(false);
+      }}
+    >
+      <span className="ve-block-edge is-start pointer-events-none" aria-hidden="true" />
+      {children}
+      <span className="ve-block-edge is-end pointer-events-none" aria-hidden="true" />
+    </button>
+  );
 }
 
 export const TimelineRuler = memo(function TimelineRuler({
@@ -184,6 +413,13 @@ function TrimHandle({
   );
 }
 
+const RAMP_CYCLE = [1.5, 2, 3, 4];
+
+function nextRampSpeed(cur: number): number {
+  const idx = RAMP_CYCLE.findIndex((v) => Math.abs(v - cur) < 0.1);
+  return RAMP_CYCLE[(idx + 1) % RAMP_CYCLE.length] ?? 2;
+}
+
 export const VideoTrackRow = memo(function VideoTrackRow({
   width,
   height,
@@ -192,7 +428,9 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   frames,
   switches,
   handlers,
+  dragConfig,
   onRestoreCut,
+  onUpdateRamp,
 }: {
   width: number;
   height: number;
@@ -201,7 +439,9 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   frames: string[];
   switches: MonitorSwitch[];
   handlers: TrimHandlers;
+  dragConfig: RangeDragConfig;
   onRestoreCut: (idx: number) => void;
+  onUpdateRamp: (id: string, patch: Partial<SpeedRamp>) => void;
 }) {
   const { totalDur, trackWidth, trimStartPx, trimWidthPx } = geo;
   const tileW = filmTileWidth(width, height);
@@ -246,18 +486,23 @@ export const VideoTrackRow = memo(function VideoTrackRow({
       {(trim.speed_ramps ?? []).map((r) => (
         <Hint
           key={r.id}
-          label={`Speed ramp ${r.speed}× (${formatTimecode(r.start_ms)}–${formatTimecode(r.end_ms)})`}
+          label={`Speed ramp ${r.speed}× (${formatTimecode(r.start_ms)}–${formatTimecode(r.end_ms)}) · drag to move/resize · click to cycle speed`}
         >
-          <span
-            className="ve-monitor-mark"
-            style={{
-              left: pctOf(r.start_ms, totalDur),
-              width: `max(18px, ${pctOf(Math.max(1, r.end_ms - r.start_ms), totalDur)})`,
-            }}
-            aria-hidden="true"
+          <RangeBlock
+            className="ve-ramp-pill"
+            startMs={r.start_ms}
+            endMs={r.end_ms}
+            minDur={250}
+            totalDur={totalDur}
+            trackWidth={trackWidth}
+            dragConfig={dragConfig}
+            minWidthPx={28}
+            ariaLabel={`Speed ramp ${r.speed}× at ${formatTimecode(r.start_ms)}. Click to cycle speed, drag to move or resize.`}
+            onActivate={() => onUpdateRamp(r.id, { speed: nextRampSpeed(r.speed) })}
+            onCommit={(start_ms, end_ms) => onUpdateRamp(r.id, { start_ms, end_ms })}
           >
-            <span className="ve-monitor-label tnum">{r.speed}×</span>
-          </span>
+            <span className="tnum">{r.speed}×</span>
+          </RangeBlock>
         </Hint>
       ))}
     </div>
@@ -270,12 +515,16 @@ export const AudioTrackRow = memo(function AudioTrackRow({
   wave,
   muted,
   cuts,
+  quietSpans,
+  onCutQuiet,
 }: {
   label: string;
   geo: TrackGeometry;
   wave: { d: string; w: number } | null;
   muted: boolean;
   cuts: [number, number][];
+  quietSpans: [number, number][];
+  onCutQuiet: (startMs: number, endMs: number) => void;
 }) {
   return (
     <div className="ve-track ve-track-audio" role="group" aria-label="Voice and system audio track">
@@ -301,6 +550,30 @@ export const AudioTrackRow = memo(function AudioTrackRow({
           </svg>
         )}
       </div>
+      {quietSpans.map(([q0, q1]) => (
+        <span
+          key={`q-${q0}-${q1}`}
+          className="ve-quiet-span"
+          style={{
+            left: pctOf(q0, geo.totalDur),
+            width: `max(6px, ${pctOf(q1 - q0, geo.totalDur)})`,
+          }}
+        >
+          <Hint label={`Quiet pause (${((q1 - q0) / 1000).toFixed(1)}s) · click to cut`}>
+            <button
+              type="button"
+              className="ve-quiet-cut"
+              aria-label={`Cut quiet pause ${formatTimecode(q0)} to ${formatTimecode(q1)}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCutQuiet(q0, q1);
+              }}
+            >
+              <Scissors strokeWidth={2.25} aria-hidden="true" />
+            </button>
+          </Hint>
+        </span>
+      ))}
       {cuts.map(([c0, c1]) => (
         <span
           key={`a-${c0}-${c1}`}
@@ -312,52 +585,28 @@ export const AudioTrackRow = memo(function AudioTrackRow({
   );
 });
 
-function ZoomPill({
-  zoom,
-  active,
-  totalDur,
-  onSelect,
-}: {
-  zoom: ZoomKeyframe;
-  active: boolean;
-  totalDur: number;
-  onSelect: (z: ZoomKeyframe) => void;
-}) {
-  const Icon = zoom.auto ? Sparkles : ZoomIn;
-  return (
-    <button
-      type="button"
-      className="ve-zoom-pill"
-      aria-pressed={active}
-      aria-label={`${zoom.auto ? "Auto zoom" : "Zoom"} ${zoom.scale.toFixed(1)}× at ${formatTimecode(zoom.start_ms)}`}
-      style={{
-        left: pctOf(zoom.start_ms, totalDur),
-        width: pctOf(Math.max(1, zoom.end_ms - zoom.start_ms), totalDur),
-      }}
-      onClick={() => onSelect(zoom)}
-    >
-      <Icon strokeWidth={2.25} aria-hidden="true" />
-      <span className="tnum">{zoom.scale.toFixed(1)}×</span>
-    </button>
-  );
-}
-
 export const ZoomTrackRow = memo(function ZoomTrackRow({
   zooms,
   geo,
   musicName,
   ducked,
   selectedId,
+  dragConfig,
   onSelect,
   onClear,
+  onUpdateRange,
+  onAddAt,
 }: {
   zooms: ZoomKeyframe[];
   geo: TrackGeometry;
   musicName: string;
   ducked: boolean;
   selectedId: string | null;
+  dragConfig: RangeDragConfig;
   onSelect: (z: ZoomKeyframe) => void;
   onClear: () => void;
+  onUpdateRange: (id: string, startMs: number, endMs: number) => void;
+  onAddAt: (ms: number) => void;
 }) {
   return (
     <div
@@ -366,11 +615,17 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
       role="group"
       aria-label="Zoom and music track"
       onPointerDown={(e) => {
-        if (e.target === e.currentTarget) onClear();
+        if (e.target !== e.currentTarget) return;
+        if (e.detail === 2) {
+          e.stopPropagation();
+          onAddAt(dragConfig.msAtClientX(e.clientX));
+        } else {
+          onClear();
+        }
       }}
     >
       {zooms.length === 0 && !musicName && (
-        <span className="ve-track-hint">Press Z to add a zoom at the playhead</span>
+        <span className="ve-track-hint">Press Z or double-click to add a zoom</span>
       )}
       {musicName && (
         <Hint label={`${musicName}${ducked ? " · auto-ducked under voice" : ""}`}>
@@ -383,14 +638,102 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
           </span>
         </Hint>
       )}
-      {zooms.map((z) => (
-        <ZoomPill
-          key={z.id}
-          zoom={z}
-          active={z.id === selectedId}
-          totalDur={geo.totalDur}
-          onSelect={onSelect}
-        />
+      {zooms.map((z) => {
+        const Icon = z.auto ? Sparkles : ZoomIn;
+        return (
+          <RangeBlock
+            key={z.id}
+            className="ve-zoom-pill"
+            startMs={z.start_ms}
+            endMs={z.end_ms}
+            minDur={400}
+            totalDur={geo.totalDur}
+            trackWidth={geo.trackWidth}
+            dragConfig={dragConfig}
+            ariaPressed={z.id === selectedId}
+            ariaLabel={`${z.auto ? "Auto zoom" : "Zoom"} ${z.scale.toFixed(1)}× at ${formatTimecode(z.start_ms)}. Drag to move or resize.`}
+            onActivate={() => onSelect(z)}
+            onCommit={(s, e) => onUpdateRange(z.id, s, e)}
+          >
+            <Icon strokeWidth={2.25} aria-hidden="true" />
+            <span className="tnum">{z.scale.toFixed(1)}×</span>
+          </RangeBlock>
+        );
+      })}
+    </div>
+  );
+});
+
+export const OverlayTrackRow = memo(function OverlayTrackRow({
+  captions,
+  webcamKeyframes,
+  geo,
+  dragConfig,
+  onSeek,
+  onUpdateCaptionRange,
+  onUpdateWebcamRange,
+}: {
+  captions: readonly CaptionCue[];
+  webcamKeyframes: readonly WebcamKeyframe[];
+  geo: TrackGeometry;
+  dragConfig: RangeDragConfig;
+  onSeek: (ms: number) => void;
+  onUpdateCaptionRange: (id: string, startMs: number, endMs: number) => void;
+  onUpdateWebcamRange: (id: string, startMs: number, endMs: number) => void;
+}) {
+  if (captions.length === 0 && webcamKeyframes.length === 0) return null;
+  return (
+    <div
+      className={cn(
+        "ve-track ve-track-overlay",
+        captions.length > 0 && webcamKeyframes.length > 0 && "is-split",
+      )}
+      role="group"
+      aria-label="Captions and camera keyframes"
+    >
+      {webcamKeyframes.map((kf) => (
+        <Hint
+          key={kf.id}
+          label={`Camera ${kf.mode} (${formatTimecode(kf.start_ms)}–${formatTimecode(kf.end_ms)}) · drag to retime`}
+        >
+          <RangeBlock
+            className="ve-cam-pill"
+            startMs={kf.start_ms}
+            endMs={kf.end_ms}
+            minDur={300}
+            totalDur={geo.totalDur}
+            trackWidth={geo.trackWidth}
+            dragConfig={dragConfig}
+            ariaLabel={`Camera ${kf.mode} at ${formatTimecode(kf.start_ms)}`}
+            onActivate={() => onSeek(kf.start_ms)}
+            onCommit={(s, e) => onUpdateWebcamRange(kf.id, s, e)}
+          >
+            <Video strokeWidth={2} className="size-3 shrink-0" aria-hidden="true" />
+            <span className="truncate">{kf.mode}</span>
+          </RangeBlock>
+        </Hint>
+      ))}
+      {captions.map((c) => (
+        <Hint
+          key={c.id}
+          label={`Caption: ${c.text || "(empty)"} (${formatTimecode(c.start_ms)}–${formatTimecode(c.end_ms)}) · drag to retime`}
+        >
+          <RangeBlock
+            className="ve-cap-pill"
+            startMs={c.start_ms}
+            endMs={c.end_ms}
+            minDur={200}
+            totalDur={geo.totalDur}
+            trackWidth={geo.trackWidth}
+            dragConfig={dragConfig}
+            ariaLabel={`Caption at ${formatTimecode(c.start_ms)}: ${c.text}`}
+            onActivate={() => onSeek(c.start_ms)}
+            onCommit={(s, e) => onUpdateCaptionRange(c.id, s, e)}
+          >
+            <Captions strokeWidth={2} className="size-3 shrink-0" aria-hidden="true" />
+            <span className="truncate">{c.text || "Caption"}</span>
+          </RangeBlock>
+        </Hint>
       ))}
     </div>
   );

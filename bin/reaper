@@ -143,6 +143,7 @@ shot_cmd() {
         freeze|area) flag=--freeze-shot ;;
         ocr) flag=--ocr-shot ;;
         annotate) flag=--annotate-shot ;;
+        scroll) flag=--scroll-shot ;;
         window) flag=--window-shot ;;
         monitor) flag=--monitor-shot ;;
         quick) flag=--shot-quick ;;
@@ -156,7 +157,7 @@ shot_cmd() {
             fi
             ;;
         *)
-            echo "Usage: reaper shot [freeze|area|quick|all|delay [secs]|ocr|annotate|window|monitor]" >&2
+            echo "Usage: reaper shot [freeze|area|quick|all|delay [secs]|ocr|annotate|scroll|window|monitor]" >&2
             return 2
             ;;
     esac
@@ -381,67 +382,115 @@ agent_cmd() {
 }
 
 doctor_cmd() {
-    local missing=0
-    echo "=== Reaper Doctor ==="
+    local missing=0 ok_count=0 warn_count=0
+    local c_bold="" c_dim="" c_green="" c_yellow="" c_red="" c_cyan="" c_reset=""
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+        c_bold=$'\033[1m'
+        c_dim=$'\033[2m'
+        c_green=$'\033[32m'
+        c_yellow=$'\033[33m'
+        c_red=$'\033[31m'
+        c_cyan=$'\033[36m'
+        c_reset=$'\033[0m'
+    fi
+    _doc_ok() {
+        ok_count=$((ok_count + 1))
+        if [ -n "${2:-}" ]; then
+            printf '  %s✓%s %-22s %s%s%s\n' "$c_green" "$c_reset" "$1" "$c_dim" "$2" "$c_reset"
+        else
+            printf '  %s✓%s %s\n' "$c_green" "$c_reset" "$1"
+        fi
+    }
+    _doc_idle() {
+        printf '  %s○%s %-22s %s%s%s\n' "$c_dim" "$c_reset" "$1" "$c_dim" "$2" "$c_reset"
+    }
+    _doc_warn() {
+        warn_count=$((warn_count + 1))
+        printf '  %s!%s %-22s %s%s%s\n' "$c_yellow" "$c_reset" "$1" "$c_dim" "$2" "$c_reset"
+    }
+    _doc_miss() {
+        missing=$((missing + 1))
+        printf '  %s✗%s %-22s %s%s%s\n' "$c_red" "$c_reset" "$1" "$c_dim" "${2:-missing}" "$c_reset"
+    }
+
+    printf '%sReaper Doctor%s\n\n' "$c_bold" "$c_reset"
+    printf '%sBinaries%s\n' "$c_cyan" "$c_reset"
     for bin_name in reaper-bridge reaper-overlay reaper-render reaper-mcp; do
         local p
         if [ -x "$ROOT/target/release/$bin_name" ]; then
-            echo "  [ok] $bin_name (release)"
+            _doc_ok "$bin_name" "$ROOT/target/release/$bin_name"
         elif [ -x "$ROOT/target/debug/$bin_name" ]; then
-            echo "  [ok] $bin_name (debug)"
+            _doc_ok "$bin_name" "$ROOT/target/debug/$bin_name (debug)"
         elif p=$(resolve_bin "$bin_name" 2>/dev/null); then
-            echo "  [ok] $bin_name ($p)"
+            _doc_ok "$bin_name" "$p"
         else
-            echo "  [missing] $bin_name"
-            missing=$((missing + 1))
+            _doc_miss "$bin_name" "not built or installed"
         fi
     done
+
+    printf '\n%sTools%s\n' "$c_cyan" "$c_reset"
     for tool in gpu-screen-recorder ffmpeg ffprobe grim slurp wl-copy tesseract hyprctl; do
         if command -v "$tool" >/dev/null 2>&1; then
-            echo "  [ok] $tool"
+            _doc_ok "$tool" "$(command -v "$tool")"
         else
-            echo "  [missing] $tool"
-            missing=$((missing + 1))
+            _doc_miss "$tool" "not in PATH"
         fi
     done
+
+    printf '\n%sDesktop & GPU%s\n' "$c_cyan" "$c_reset"
+    if ls /dev/dri/renderD* >/dev/null 2>&1; then
+        _doc_ok "10-bit GPU render" "DRM render node present"
+    else
+        _doc_warn "10-bit GPU render" "no /dev/dri/renderD* node (software fallback)"
+    fi
     if command -v wpctl >/dev/null 2>&1; then
         local bt_auto
         bt_auto=$(wpctl settings bluetooth.autoswitch-to-headset-profile 2>/dev/null || true)
         if [[ "$bt_auto" == *"Value: true"* ]]; then
-            echo "  [warn] WirePlumber bluetooth.autoswitch-to-headset-profile is true (recording can degrade Bluetooth A2DP audio; fix: wpctl settings --save bluetooth.autoswitch-to-headset-profile false)"
+            _doc_warn "Bluetooth A2DP" "autoswitch=true · run: wpctl settings --save bluetooth.autoswitch-to-headset-profile false"
         else
-            echo "  [ok] WirePlumber Bluetooth A2DP protected (autoswitch=false)"
+            _doc_ok "Bluetooth A2DP" "protected (autoswitch=false)"
         fi
     fi
     if command -v hyprctl >/dev/null 2>&1; then
         local perm_state
         perm_state=$(hyprctl getoption ecosystem:enforce_permissions 2>/dev/null || true)
         if [[ "$perm_state" == *"bool: true"* || "$perm_state" == *"int: 1"* ]]; then
-            echo "  [ok] Hyprland enforce_permissions active (ensure release reaper-overlay is allowlisted for screencopy only)"
+            _doc_ok "Hyprland permissions" "enforce_permissions active (rules apply on compositor login)"
         fi
     fi
     if command -v voxtype >/dev/null 2>&1; then
-        echo "  [ok] local AI captions (voxtype)"
+        _doc_ok "Local AI captions" "voxtype"
     elif command -v whisper-cli >/dev/null 2>&1 || command -v whisper >/dev/null 2>&1; then
-        echo "  [ok] local AI captions (whisper)"
+        _doc_ok "Local AI captions" "whisper"
     else
-        echo "  [info] local AI captions optional (install voxtype or whisper-cli)"
-    fi
-    if ls /dev/dri/renderD* >/dev/null 2>&1; then
-        echo "  [ok] DRM render node present (10-bit GPU compositor & HW encode ready)"
+        _doc_idle "Local AI captions" "optional (install voxtype or whisper-cli)"
     fi
     if command -v awww >/dev/null 2>&1 || command -v swww >/dev/null 2>&1; then
-        echo "  [ok] Hyprland wallpaper backdrop sync available (awww/swww)"
-    fi
-    if bridge_healthy; then
-        echo "  [ok] bridge healthy on 127.0.0.1:${PORT}"
-        curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true
-        echo
+        _doc_ok "Wallpaper backdrop" "awww/swww available"
     else
-        echo "  [idle] bridge not currently running"
+        _doc_idle "Wallpaper backdrop" "optional (install awww or swww)"
     fi
+
+    printf '\n%sBridge%s\n' "$c_cyan" "$c_reset"
+    if bridge_healthy; then
+        local ver_json ver pid
+        ver_json=$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true)
+        ver=$(printf '%s' "$ver_json" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+        pid=$(printf '%s' "$ver_json" | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
+        _doc_ok "reaper-bridge" "running on 127.0.0.1:${PORT} (v${ver:-?} · pid ${pid:-?})"
+    else
+        _doc_idle "reaper-bridge" "sleeping · starts on demand (0 MB idle; run 'reaper bridge' to wake)"
+    fi
+
+    printf '\n'
     if [ "$missing" -gt 0 ]; then
+        printf '%s%d ready · %d missing%s\n' "$c_red" "$ok_count" "$missing" "$c_reset"
         return 1
+    elif [ "$warn_count" -gt 0 ]; then
+        printf '%s%d ready · %d warning(s)%s\n' "$c_yellow" "$ok_count" "$warn_count" "$c_reset"
+    else
+        printf '%sAll %d checks ready%s\n' "$c_green" "$ok_count" "$c_reset"
     fi
     return 0
 }
@@ -559,6 +608,16 @@ install_cmd() {
     fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$appdir" >/dev/null 2>&1 || true
+    fi
+    if [ -S "$RT_DIR/overlay.sock" ] && [ ! -r "$RT_DIR/recording.active" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$RT_DIR/overlay.sock" <<'PY' >/dev/null 2>&1 || true
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(0.3)
+s.connect(sys.argv[1])
+s.sendall(b"quit\n")
+s.close()
+PY
     fi
     echo "Installed Reaper into ${bindir} (CLI: ${bindir}/reaper-studio)"
     if [ -L "$bindir/reaper" ] && [ "$(readlink "$bindir/reaper")" = "reaper-studio" ]; then
@@ -748,10 +807,19 @@ setup_cmd() {
 }
 
 scroll_shot_cmd() {
+    local obin
+    if [ "$#" -eq 0 ]; then
+        if obin=$(overlay_bin); then
+            exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --scroll-shot
+        fi
+    fi
+    if [ "${1:-}" = "--cli" ]; then
+        shift
+    fi
     local count="${1:-4}" delay="${2:-1.2}"
     if ! [[ "$count" =~ ^[0-9]+$ ]] || [ "$count" -lt 2 ] || [ "$count" -gt 20 ] \
         || ! [[ "$delay" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-        echo "Usage: reaper scroll-shot [frames 2-20] [delay_sec]" >&2
+        echo "Usage: reaper scroll-shot [--cli] [frames 2-20] [delay_sec]" >&2
         return 2
     fi
     local region tmpdir i f frames_json=""

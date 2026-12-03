@@ -12,8 +12,8 @@ use reaper_render::{
     BROWSER_BAR_RATIO,
 };
 use reaper_scene::{
-    cursor_shape_id, evaluate_frame, CameraPath, CursorTrack, EditDecisionList, SceneCursorSample,
-    SceneZoom,
+    cursor_shape_id, evaluate_frame, evaluate_transition, CameraPath, CursorTrack,
+    EditDecisionList, SceneCursorSample, SceneZoom,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -618,11 +618,6 @@ fn render_video_gpu(
         .as_deref()
         .map(Path::new)
         .filter(|path| proj.webcam.enabled && path.is_file());
-    let fade_ms = if matches!(proj.transition.as_str(), "fade" | "dissolve") {
-        ((proj.trim.end_ms - proj.trim.start_ms) as f64 * 0.18).min(360.0)
-    } else {
-        0.0
-    };
     let keys = telemetry
         .filter(|_| proj.show_keystrokes)
         .map(|t| t.keystrokes.as_slice())
@@ -740,6 +735,7 @@ fn render_video_gpu(
                 proj.smooth_cursor,
                 local_out_ms(out_frame_idx),
             );
+            let tr_fx = evaluate_transition(&edl, ev.source_t_ms, &proj.transition);
             let params = FrameRenderParams {
                 padding: pad as f32,
                 content_size: Some(content_size),
@@ -755,7 +751,7 @@ fn render_video_gpu(
                 color_a,
                 color_b,
                 color_c,
-                scale: ev.scale as f32,
+                scale: (ev.scale * tr_fx.zoom_boost) as f32,
                 center_x: ev.center_x as f32,
                 center_y: ev.center_y as f32,
                 vel_x_uv: per_output_frame(ev.vel_x, seg_speed, fps),
@@ -775,14 +771,8 @@ fn render_video_gpu(
                     .filter(|_| proj.click_ripples)
                     .map(|r| r as f32),
                 frame_index: out_frame_idx as u32,
-                scene_alpha: if fade_ms > 10.0 {
-                    ((ev.source_t_ms - proj.trim.start_ms as f64)
-                        .min(proj.trim.end_ms as f64 - ev.source_t_ms)
-                        / fade_ms)
-                        .clamp(0.0, 1.0) as f32
-                } else {
-                    1.0
-                },
+                scene_alpha: tr_fx.scene_alpha as f32,
+                dip_black: tr_fx.dip_black as f32,
                 source_t_ms: ev.source_t_ms,
                 webcam: (camera.width > 0).then(|| WebcamFrame {
                     image: camera.image(),
@@ -790,6 +780,7 @@ fn render_video_gpu(
                 }),
                 hud: active_keystroke(keys, ev.source_t_ms),
                 caption: active_caption(captions, ev.source_t_ms),
+                caption_style: Some(&proj.caption_style),
             };
             let (frame_pixels, frame_w, frame_h): (&[u8], u32, u32) = if multi_monitor {
                 match evaluate_monitor_state(

@@ -62,6 +62,16 @@ pub struct BridgeCameraInventory {
     pub devices: Vec<CameraDeviceItem>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+pub struct BridgeAudioLevel {
+    #[serde(default)]
+    pub mic_level: f32,
+    #[serde(default)]
+    pub mic_peak: f32,
+    #[serde(default)]
+    pub mic_muted: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StartRecordPayload {
     pub source: String,
@@ -179,6 +189,23 @@ impl BridgeClient {
 
     pub fn cameras(&self) -> BridgeCameraInventory {
         self.get_json("/api/cameras").unwrap_or_default()
+    }
+
+    pub fn audio_level(&self, live: bool) -> Option<BridgeAudioLevel> {
+        let path = if live {
+            "/api/audio/level?live=1"
+        } else {
+            "/api/audio/level"
+        };
+        self.get_json(path)
+    }
+
+    pub fn scroll_stitch(&self, frames: &[String]) -> Result<serde_json::Value, String> {
+        self.post_json_with_timeout(
+            "/api/screenshot/scroll-stitch",
+            &serde_json::json!({ "frames": frames }),
+            STOP_TIMEOUT,
+        )
     }
 
     pub fn start_recording(&self, payload: &StartRecordPayload) -> Result<BridgeStatus, String> {

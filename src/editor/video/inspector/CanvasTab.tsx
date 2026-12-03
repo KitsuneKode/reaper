@@ -186,9 +186,6 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
         onChange={(v) => edits.updateFrame({ tilt: v })}
         format={(v) => `${Math.round(v * 100)}%`}
       />
-      {(project.frame.tilt ?? 0) > 0 && (
-        <p className="insp-note">The preview stays flat; the tilt is rendered in the export.</p>
-      )}
     </InspectorGroup>
   );
 }

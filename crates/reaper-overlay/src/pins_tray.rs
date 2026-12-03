@@ -41,6 +41,8 @@ pub struct Prefs {
     pub sfx_enabled: bool,
     /// The connector (`DP-1`, `HDMI-A-1`…) the pill was last placed on.
     pub pill_display: Option<String>,
+    /// Hide the pill while recording instead of parking it on another monitor.
+    pub hide_during_recording: bool,
 }
 
 impl Default for Prefs {
@@ -53,6 +55,7 @@ impl Default for Prefs {
             compact: false,
             sfx_enabled: true,
             pill_display: None,
+            hide_during_recording: false,
         }
     }
 }
@@ -1391,6 +1394,7 @@ mod tests {
             compact: true,
             sfx_enabled: false,
             pill_display: Some("DP-2".into()),
+            hide_during_recording: true,
         };
         prefs.unpin(&[PathBuf::from("/a.png"), PathBuf::from("/a.png")]);
         prefs.save_to(&path)?;

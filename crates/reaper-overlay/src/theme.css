@@ -107,7 +107,7 @@ window.reaper-window.theme-light.background {
   background-color: rgba(28, 28, 34, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.22);
   color: rgba(255, 255, 255, 0.92);
-  opacity: 0;
+  opacity: 0.45;
   transition: opacity 120ms ease-out, background-color 120ms ease-out;
 }
 

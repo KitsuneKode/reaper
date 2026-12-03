@@ -8,6 +8,7 @@ import {
 } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { DEMO_SILENCES } from "../../lib/presets";
+import { buildSubtitles, type SubtitleFormat, subtitleEntries } from "../../lib/subtitles";
 import { DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
 import type { EditorNote } from "./ExportControls";
 import { uniqueCuts } from "./projectEdits";
@@ -20,6 +21,26 @@ interface TaskDeps {
 }
 
 const isRecorded = (p: VideoProject) => !p.demo_mode && Boolean(p.video_path);
+
+function subtitleFileName(p: VideoProject, format: SubtitleFormat): string {
+  const stem = (p.title || p.id).replaceAll(/[^\w.-]+/g, "-").replaceAll(/^-+|-+$/g, "");
+  return `${stem || "captions"}.${format}`;
+}
+
+function downloadText(filename: string, content: string, mime: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.rel = "noopener";
+  document.body.append(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
 
 export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: TaskDeps) {
   const [analyzing, setAnalyzing] = useState(false);
@@ -189,6 +210,30 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     }
   }, [projectRef, showNote, updateProject]);
 
+  const exportSubtitles = useCallback(
+    (format: SubtitleFormat) => {
+      const p = projectRef.current;
+      const cues = p.captions ?? [];
+      if (subtitleEntries(cues, p.trim).length === 0) {
+        showNote({
+          text: cues.length > 0 ? "Every caption sits inside a cut" : "No captions to export",
+          error: true,
+        });
+        return;
+      }
+      try {
+        downloadText(
+          subtitleFileName(p, format),
+          buildSubtitles(cues, p.trim, format),
+          format === "vtt" ? "text/vtt;charset=utf-8" : "application/x-subrip;charset=utf-8",
+        );
+      } catch (err) {
+        showNote({ text: errorText(err, "Couldn’t export captions"), error: true });
+      }
+    },
+    [projectRef, showNote],
+  );
+
   return useMemo(
     () => ({
       analyzing,
@@ -200,6 +245,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       generateCaptions,
       applyWallpaper,
       pickBackdropImage,
+      exportSubtitles,
     }),
     [
       analyzing,
@@ -211,6 +257,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       generateCaptions,
       applyWallpaper,
       pickBackdropImage,
+      exportSubtitles,
     ],
   );
 }

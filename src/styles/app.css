@@ -2403,6 +2403,186 @@
     height: 12px;
   }
 
+  .ve-block-edge {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 3;
+    width: 7px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: ew-resize;
+  }
+
+  .ve-block-edge.is-start {
+    left: 0;
+  }
+
+  .ve-block-edge.is-end {
+    right: 0;
+  }
+
+  .ve-block-edge::after {
+    content: "";
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    left: 2.5px;
+    width: 2px;
+    border-radius: 1px;
+    background: currentColor;
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+
+  @media (hover: hover) {
+    .ve-zoom-pill:hover .ve-block-edge::after,
+    .ve-ramp-pill:hover .ve-block-edge::after,
+    .ve-cap-pill:hover .ve-block-edge::after,
+    .ve-cam-pill:hover .ve-block-edge::after,
+    .ve-block-edge:hover::after {
+      opacity: 0.65;
+    }
+  }
+
+  .ve-ramp-pill {
+    position: absolute;
+    top: 4px;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    height: 20px;
+    min-width: 28px;
+    padding: 0 7px;
+    border: 0;
+    border-radius: 5px;
+    background: color-mix(in oklab, var(--accent) 82%, var(--card));
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ink-1) 24%, transparent);
+    color: var(--ink-1);
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: grab;
+    user-select: none;
+  }
+
+  .ve-ramp-pill:active,
+  .ve-zoom-pill:active,
+  .ve-cap-pill:active,
+  .ve-cam-pill:active {
+    cursor: grabbing;
+  }
+
+  .ve-quiet-span {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    z-index: 1;
+    display: flex;
+    justify-content: center;
+    border-radius: 3px;
+    background: color-mix(in oklab, var(--danger) 14%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--danger) 32%, transparent);
+    pointer-events: none;
+  }
+
+  .ve-quiet-cut {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 16px;
+    margin-top: 1px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: color-mix(in oklab, var(--danger) 30%, var(--card));
+    color: var(--ink-1);
+    cursor: pointer;
+    pointer-events: auto;
+    transition: background-color var(--dur-fast) var(--ease-out);
+  }
+
+  .ve-quiet-cut svg {
+    width: 11px;
+    height: 11px;
+  }
+
+  .ve-quiet-cut:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  @media (hover: hover) {
+    .ve-quiet-cut:hover {
+      background: color-mix(in oklab, var(--danger) 55%, var(--card));
+    }
+  }
+
+  .ve-track-overlay {
+    height: 26px;
+  }
+
+  .ve-track-overlay.is-split {
+    height: 40px;
+  }
+
+  .ve-track-overlay.is-split .ve-cam-pill {
+    bottom: auto;
+    height: 17px;
+  }
+
+  .ve-track-overlay.is-split .ve-cap-pill {
+    top: auto;
+    height: 17px;
+  }
+
+  .ve-cap-pill,
+  .ve-cam-pill {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 24px;
+    padding: 0 7px;
+    overflow: hidden;
+    border: 0;
+    border-radius: 6px;
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: grab;
+    user-select: none;
+  }
+
+  .ve-cap-pill {
+    background: color-mix(in oklab, var(--accent) 20%, var(--card));
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 44%, transparent);
+    color: var(--ink-1);
+  }
+
+  .ve-cam-pill {
+    background: color-mix(in oklab, var(--ve-voice) 20%, var(--card));
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ve-voice) 46%, transparent);
+    color: var(--ink-1);
+  }
+
+  .ve-snap-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 7;
+    width: 1px;
+    background: var(--accent);
+    pointer-events: none;
+  }
+
   .ve-music {
     position: absolute;
     bottom: 2px;

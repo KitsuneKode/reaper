@@ -2,9 +2,11 @@ import { memo, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
 import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
 import { HOVER_W } from "./constants";
-import { buildWave, silenceSummary } from "./timeline";
+import { buildWave, detectQuietSpans, pctOf, silenceSummary, snapTargetsOf } from "./timeline";
 import {
   AudioTrackRow,
+  OverlayTrackRow,
+  type RangeDragConfig,
   TimelineRuler,
   type TrackGeometry,
   type TrimHandlers,
@@ -52,6 +54,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   const hover = useTimelineHover(player, layout.msAtClientX);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
   const [dragTrim, setDragTrim] = useState<VideoTrimRange | null>(null);
+  const [snapMs, setSnapMs] = useState<number | null>(null);
   const trim = dragTrim ?? project.trim;
   const { totalDur } = view;
   const { trackWidth, msAtClientX } = layout;
@@ -68,8 +71,23 @@ export const VideoTimeline = memo(function VideoTimeline({
     () => buildWave(peaks, geo.trimWidthPx, trim, totalDur),
     [peaks, geo.trimWidthPx, trim, totalDur],
   );
+  const quietSpans = useMemo(
+    () => detectQuietSpans(peaks, totalDur, trim),
+    [peaks, totalDur, trim],
+  );
   const { previewTrimEdge, commitTrimEdge, cancelPreview, applyTrimEdge } = edits;
-  const { projectRef, setPlayingBoth } = player;
+  const { projectRef, playheadRef, setPlayingBoth } = player;
+  const dragConfig = useMemo<RangeDragConfig>(
+    () => ({
+      msAtClientX,
+      boundStart: trim.start_ms,
+      boundEnd: trim.end_ms,
+      snapTargets: () => snapTargetsOf(projectRef.current, playheadRef.current),
+      onSnapChange: setSnapMs,
+      onGrab: () => setPlayingBoth(false),
+    }),
+    [msAtClientX, trim.start_ms, trim.end_ms, projectRef, playheadRef, setPlayingBoth],
+  );
   const trimHandlers = useMemo<TrimHandlers>(
     () => ({
       msAtClientX,
@@ -157,7 +175,9 @@ export const VideoTimeline = memo(function VideoTimeline({
               frames={frames}
               switches={view.monitorSwitches}
               handlers={trimHandlers}
+              dragConfig={dragConfig}
               onRestoreCut={edits.restoreCut}
+              onUpdateRamp={edits.updateSpeedRamp}
             />
             <AudioTrackRow
               label={audioLabelOf(project)}
@@ -165,6 +185,8 @@ export const VideoTimeline = memo(function VideoTimeline({
               wave={wave}
               muted={player.muted}
               cuts={trim.cuts}
+              quietSpans={quietSpans}
+              onCutQuiet={edits.cutSpan}
             />
             <ZoomTrackRow
               zooms={project.zooms}
@@ -172,9 +194,28 @@ export const VideoTimeline = memo(function VideoTimeline({
               musicName={fileName(view.audioMix.music_path)}
               ducked={view.audioMix.auto_duck_music}
               selectedId={selection.selectedId}
+              dragConfig={dragConfig}
               onSelect={edits.selectZoom}
               onClear={selection.clearSelection}
+              onUpdateRange={edits.updateZoomRange}
+              onAddAt={edits.addZoomAt}
             />
+            <OverlayTrackRow
+              captions={project.captions ?? []}
+              webcamKeyframes={project.webcam?.keyframes ?? []}
+              geo={geo}
+              dragConfig={dragConfig}
+              onSeek={player.seekTo}
+              onUpdateCaptionRange={edits.updateCaptionRange}
+              onUpdateWebcamRange={edits.updateWebcamKeyframeRange}
+            />
+            {snapMs !== null && (
+              <div
+                className="ve-snap-line"
+                style={{ left: pctOf(snapMs, totalDur) }}
+                aria-hidden="true"
+              />
+            )}
             <div ref={player.playheadElRef} className="ve-playhead" />
           </div>
         </div>
