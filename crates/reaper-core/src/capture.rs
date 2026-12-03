@@ -115,6 +115,16 @@ pub struct RecordStartOptions {
 fn default_fps() -> u32 {
     60
 }
+
+/// The frame rate a take records at and its project says it has: 24 to 240, 60 when
+/// unset. Every recorder argument and the saved project read it from here.
+pub fn normalize_fps(fps: u32) -> u32 {
+    if fps == 0 {
+        default_fps()
+    } else {
+        fps.clamp(24, 240)
+    }
+}
 fn default_audio() -> String {
     "system".into()
 }
@@ -1706,7 +1716,7 @@ fn recover_take(
         first_frame_mono_us: first_frame.map(|(mono, _)| mono),
         width: w,
         height: h,
-        fps: meta.fps,
+        fps: normalize_fps(meta.fps),
         duration_ms: dur_ms.max(500),
         backdrop: BackdropConfig::default(),
         frame: FrameStyle::default(),
@@ -2097,6 +2107,7 @@ impl RecorderController {
         }
         let reset = ResetFlag(&self.starting);
 
+        opts.fps = normalize_fps(opts.fps);
         let inv = list_audio_inventory();
         validate_and_select_audio(&mut opts, &inv)?;
 
@@ -2959,7 +2970,7 @@ impl RecorderController {
             "-w".into(),
             target_mon,
             "-f".into(),
-            opts.fps.clamp(30, 240).to_string(),
+            normalize_fps(opts.fps).to_string(),
             "-r".into(),
             secs.to_string(),
             "-replay-storage".into(),
@@ -3121,7 +3132,7 @@ pub fn build_gsr_args_with_ipc(
     rect: Rect,
     ipc_socket: Option<&Path>,
 ) -> (Vec<String>, Vec<String>) {
-    let clamped_fps = opts.fps.clamp(24, 240);
+    let clamped_fps = normalize_fps(opts.fps);
     // gpu-screen-recorder `-keyint` takes seconds, not frames; 1s keeps seeking and cuts instant.
     let keyint = "1".to_string();
     let (codec, pixfmt, quality) = match opts.preset.as_str() {
@@ -3824,6 +3835,38 @@ mod tests {
             );
             assert_eq!(&args[..2], ["-w", "portal"]);
             assert!(!args.iter().any(|arg| arg == "-region"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_take_records_and_saves_one_frame_rate() -> Result<(), String> {
+        assert_eq!(normalize_fps(0), 60);
+        assert_eq!(normalize_fps(10), 24);
+        assert_eq!(normalize_fps(144), 144);
+        assert_eq!(normalize_fps(1000), 240);
+        for (asked, recorded) in [(0, "60"), (10, "24"), (30, "30"), (500, "240")] {
+            let opts: RecordStartOptions =
+                serde_json::from_value(serde_json::json!({ "source": "screen", "fps": asked }))
+                    .map_err(|err| err.to_string())?;
+            let args = build_gsr_args(
+                "screen",
+                &opts,
+                Path::new("output.mp4"),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            );
+            let rate = args
+                .iter()
+                .position(|arg| arg == "-f")
+                .and_then(|i| args.get(i + 1))
+                .ok_or("no -f")?;
+            assert_eq!(rate, recorded, "asked for {asked}");
+            assert_eq!(normalize_fps(asked).to_string(), *rate);
         }
         Ok(())
     }
