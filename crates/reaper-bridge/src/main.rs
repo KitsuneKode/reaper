@@ -1919,8 +1919,8 @@ fn save_project_from_client(
         if vp.telemetry_path.is_none() {
             vp.telemetry_path = prev.telemetry_path.clone();
         }
-        if vp.webcam_offset_ms.is_none() {
-            vp.webcam_offset_ms = prev.webcam_offset_ms;
+        if vp.camera_sync.is_none() && vp.webcam_path == prev.webcam_path {
+            vp.camera_sync = prev.camera_sync.clone();
         }
         for tr in &mut vp.monitor_tracks {
             if tr.proxy_path.is_none() {
@@ -3149,6 +3149,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         let _ = req.respond(json_response(500, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref));
                         return;
                     }
+                    let previous_telemetry = vp.telemetry_path.clone();
                     vp.telemetry_path = Some(tel_path.to_string_lossy().into_owned());
                     vp.zooms = generate_auto_zooms(&samples, vp.duration_ms, zoom_scale);
                     if !keystrokes.is_empty() {
@@ -3157,6 +3158,11 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                     let zoom_count = vp.zooms.len();
                     match save_project_cas(&projects_dir(), &ReaperProject::Video(vp), Some(expected)) {
                         Ok(saved) => {
+                            reaper_core::project::remove_replaced_demo_telemetry(
+                                saved.id(),
+                                previous_telemetry.as_deref(),
+                                &tel_path,
+                            );
                             state.bump_catalog();
                             json_ok(
                                 &serde_json::json!({
@@ -3189,41 +3195,16 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         .as_u64()
                         .unwrap_or(vp.duration_ms / 2)
                         .min(vp.duration_ms);
-                    let safe_id = match validate_project_id(&vp.id) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = req.respond(json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref));
-                            return;
-                        }
-                    };
-                    let out_path = media_dir().join(format!("{safe_id}.frame-{t_ms}.png"));
-                    let ok = reaper_core::capture::pdeathsig_command("ffmpeg")
-                        .args([
-                            "-y",
-                            "-loglevel",
-                            "error",
-                            "-ss",
-                            &format!("{:.3}", t_ms as f64 / 1000.0),
-                            "-i",
-                        ])
-                        .arg(&vp.video_path)
-                        .args(["-frames:v", "1"])
-                        .arg(&out_path)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if !ok || !out_path.exists() {
-                        json_response(500, r#"{"error":"failed to extract frame"}"#.into(), origin_ref)
-                    } else {
-                        json_ok(
+                    match reaper_core::export::extract_source_frame(&vp, t_ms) {
+                        Err(e) => json_response(500, serde_json::json!({"error": e}).to_string(), origin_ref),
+                        Ok(out_path) => json_ok(
                             &serde_json::json!({
                                 "frame_path": out_path.to_string_lossy(),
                                 "t_ms": t_ms,
+                                "composited": false,
                             }),
                             origin_ref,
-                        )
+                        ),
                     }
                 }
                 _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
@@ -3271,6 +3252,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         poster_path: None,
                         webcam_path: None,
                         webcam_offset_ms: None,
+                        camera_sync: None,
                         telemetry_path: None,
                         cursor_baked_in: false,
                         audio_tracks: vec![],

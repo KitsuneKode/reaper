@@ -1,4 +1,5 @@
 pub mod ai_cut;
+mod camera_rec;
 pub mod cameras;
 pub mod capture;
 pub mod export;
