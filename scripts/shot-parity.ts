@@ -15,12 +15,11 @@
  * REAPER_E2E_CHROME picks the browser; without one the check is skipped, as shellcheck is.
  * Failing pictures are written under $TMPDIR.
  */
-import { spawn } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser } from "playwright-core";
+import { startLab } from "./shot-lab-host";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const chrome = process.env.REAPER_E2E_CHROME ?? "/usr/bin/google-chrome-stable";
@@ -48,36 +47,8 @@ const { fixtures } = JSON.parse(
   fs.readFileSync(path.join(ROOT, "tests/fixtures/shot-parity.json"), "utf8"),
 ) as { fixtures: Record<string, Fixture> };
 
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => resolve(port));
-    });
-    srv.on("error", reject);
-  });
-}
-
-const port = await freePort();
-const vite = spawn(
-  "bunx",
-  ["vite", "--port", String(port), "--strictPort", "--host", "127.0.0.1", "--logLevel", "error"],
-  { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] },
-);
-const base = `http://127.0.0.1:${port}`;
-const deadline = Date.now() + 60_000;
-for (;;) {
-  const up = await fetch(`${base}/tests/browser/shot-lab.html`).then(
-    (r) => r.ok,
-    () => false,
-  );
-  if (up) break;
-  if (Date.now() > deadline) throw new Error("vite never came up");
-  await Bun.sleep(200);
-}
-
+const lab = await startLab(ROOT);
+const base = lab.url;
 let browser: Browser | null = null;
 let failed = false;
 try {
@@ -153,7 +124,7 @@ try {
   }
 } finally {
   await browser?.close();
-  vite.kill();
+  lab.stop();
 }
 
 if (failed) {
