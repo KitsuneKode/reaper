@@ -39,6 +39,9 @@ const WORKER_COUNT: usize = 8;
 const MAX_HEAVY_JOBS: usize = 2;
 const MAX_MEDIA_CLIENTS: usize = 4;
 const MAX_EVENT_CLIENTS: usize = 4;
+const MAX_UPLOADS: usize = 2;
+const VOICEOVER_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(60);
 const EVENT_INTERVAL: Duration = Duration::from_millis(400);
 const MIX_SAVE_ATTEMPTS: usize = 4;
 const CODE_TTL_SECS: u64 = 30;
@@ -672,6 +675,7 @@ enum RequestLane {
     Heavy,
     Media,
     Events,
+    Upload,
     Control,
 }
 
@@ -680,6 +684,7 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
     match method {
         Method::Get if path == "/api/events" => RequestLane::Events,
         Method::Get if path.starts_with("/api/media/") => RequestLane::Media,
+        Method::Post if path == "/api/media/voiceover" => RequestLane::Upload,
         Method::Post if path == "/api/export/cancel" => RequestLane::Control,
         Method::Post
             if path.starts_with("/api/export/")
@@ -1542,6 +1547,95 @@ fn project_save_error(err: SaveError, origin: Option<&str>) -> Response<io::Curs
     }
 }
 
+/// Reads at most `limit` bytes, giving up once `deadline` passes between chunks.
+fn read_bounded(
+    reader: &mut dyn Read,
+    limit: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, (u16, &'static str)> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if Instant::now() > deadline {
+            return Err((408, "the upload took too long"));
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if (out.len() + n) as u64 > limit {
+                    return Err((413, "the take is too large"));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err((400, "the upload was interrupted")),
+        }
+    }
+}
+
+fn voiceover_extension(content_type: Option<&str>) -> Option<&'static str> {
+    let essence = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    match essence.as_str() {
+        "audio/webm" => Some("webm"),
+        "audio/ogg" => Some("ogg"),
+        _ => None,
+    }
+}
+
+/// `POST /api/media/voiceover?project=<id>` with the take's bytes as the body.
+fn save_voiceover(
+    req: &mut Request,
+    query: Option<&str>,
+    origin: Option<&str>,
+) -> Response<io::Cursor<Vec<u8>>> {
+    let fail = |status: u16, msg: &str| {
+        json_response(
+            status,
+            serde_json::json!({"error": msg}).to_string(),
+            origin,
+        )
+    };
+    let Some(ext) = voiceover_extension(header_value(req, "Content-Type")) else {
+        return fail(415, "Content-Type must be audio/webm or audio/ogg");
+    };
+    let Some(safe_id) = query
+        .and_then(|q| extract_query_param(q, "project"))
+        .and_then(|raw| validate_project_id(raw).ok())
+    else {
+        return fail(400, "missing or invalid project");
+    };
+    if !matches!(
+        load_project(&projects_dir(), &safe_id),
+        Ok(ReaperProject::Video(_))
+    ) {
+        return fail(404, "that recording no longer exists");
+    }
+    if req
+        .body_length()
+        .is_some_and(|n| n as u64 > VOICEOVER_MAX_BYTES)
+    {
+        return fail(413, "the take is too large");
+    }
+    let bytes = match read_bounded(
+        req.as_reader(),
+        VOICEOVER_MAX_BYTES,
+        Instant::now() + UPLOAD_DEADLINE,
+    ) {
+        Ok(bytes) if bytes.is_empty() => return fail(400, "the recording is empty"),
+        Ok(bytes) => bytes,
+        Err((status, msg)) => return fail(status, msg),
+    };
+    let out = media_dir().join(format!("{safe_id}.{}.{ext}", new_id("vo")));
+    match write_file_durable(&out, &bytes) {
+        Ok(()) => json_response(
+            200,
+            serde_json::json!({"path": out.to_string_lossy(), "bytes": bytes.len()}).to_string(),
+            origin,
+        ),
+        Err(e) => fail(500, &e.to_string()),
+    }
+}
+
 fn audio_mix(
     state: &BridgeState,
     id: &str,
@@ -1785,6 +1879,12 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         return;
     }
 
+    if method == Method::Post && path_str == "/api/media/voiceover" {
+        let resp = save_voiceover(&mut req, query_opt.as_deref(), origin_ref);
+        let _ = req.respond(resp);
+        return;
+    }
+
     if (method == Method::Post || method == Method::Put) && !has_json_content_type(&req) {
         let _ = req.respond(json_response(
             415,
@@ -1794,10 +1894,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         return;
     }
 
-    let max_body: u64 = if path_str == "/api/media/webcam"
-        || path_str == "/api/media/voiceover"
-        || path_str == "/api/export/png"
-    {
+    let max_body: u64 = if path_str == "/api/media/webcam" || path_str == "/api/export/png" {
         32 * 1024 * 1024
     } else {
         2 * 1024 * 1024
@@ -2126,42 +2223,6 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         (Method::Post, "/api/replay/stop") => match state.ctrl.stop_replay() {
             Ok(st) => json_ok(&st, origin_ref),
             Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
-        },
-        (Method::Post, "/api/media/voiceover") => match serde_json::from_str::<SaveWebcamPayload>(&body) {
-            Ok(payload) => match validate_project_id(&payload.project_id) {
-                Ok(safe_id) if !matches!(
-                    load_project(&projects_dir(), &safe_id),
-                    Ok(ReaperProject::Video(_))
-                ) =>
-                {
-                    json_response(
-                        404,
-                        serde_json::json!({"error": "that recording no longer exists"}).to_string(),
-                        origin_ref,
-                    )
-                }
-                Ok(safe_id) => match decode_data_url(&payload.data_url) {
-                    Ok(bytes) if bytes.is_empty() => json_response(
-                        400,
-                        serde_json::json!({"error": "the recording is empty"}).to_string(),
-                        origin_ref,
-                    ),
-                    Ok(bytes) => {
-                        let out = media_dir().join(format!("{safe_id}.{}.webm", new_id("vo")));
-                        match write_file_durable(&out, &bytes) {
-                            Ok(()) => json_response(
-                                200,
-                                serde_json::json!({"path": out.to_string_lossy()}).to_string(),
-                                origin_ref,
-                            ),
-                            Err(e) => json_response(500, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
-                        }
-                    }
-                    Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
-                },
-                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
-            },
-            Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
         (Method::Post, "/api/media/webcam") => match serde_json::from_str::<SaveWebcamPayload>(&body) {
             Ok(payload) => match validate_project_id(&payload.project_id) {
@@ -2752,6 +2813,7 @@ struct RequestLimits {
     heavy: Arc<Admission>,
     media: Arc<Admission>,
     events: Arc<Admission>,
+    uploads: Arc<Admission>,
 }
 
 fn serve_requests(server: &Server, state: &Arc<BridgeState>, limits: &RequestLimits) {
@@ -2779,6 +2841,7 @@ fn serve_requests(server: &Server, state: &Arc<BridgeState>, limits: &RequestLim
             RequestLane::Heavy => (&limits.heavy, MAX_HEAVY_JOBS, Some(state)),
             RequestLane::Media => (&limits.media, MAX_MEDIA_CLIENTS, None),
             RequestLane::Events => (&limits.events, MAX_EVENT_CLIENTS, None),
+            RequestLane::Upload => (&limits.uploads, MAX_UPLOADS, Some(state)),
             RequestLane::Control => {
                 if let Err(mpsc::TrySendError::Full(req)) = tx.try_send(req) {
                     respond_busy(req, state.port);
@@ -2855,6 +2918,38 @@ mod tests {
     }
 
     #[test]
+    fn voiceover_uploads_are_bounded_in_size_and_time() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = io::Cursor::new(vec![7u8; 1000]);
+        assert_eq!(read_bounded(&mut ok, 1000, deadline).unwrap().len(), 1000);
+        let mut big = io::Cursor::new(vec![7u8; 1001]);
+        assert_eq!(read_bounded(&mut big, 1000, deadline).unwrap_err().0, 413);
+
+        struct Drip(usize);
+        impl Read for Drip {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                self.0 += 1;
+                buf[0] = 1;
+                Ok(1)
+            }
+        }
+        let mut drip = Drip(0);
+        let late = Instant::now() + Duration::from_millis(40);
+        assert_eq!(read_bounded(&mut drip, 1 << 20, late).unwrap_err().0, 408);
+        assert!(drip.0 < 50, "a slow client is cut off at the deadline");
+
+        assert_eq!(
+            voiceover_extension(Some("audio/webm;codecs=opus")),
+            Some("webm")
+        );
+        assert_eq!(voiceover_extension(Some("Audio/Ogg")), Some("ogg"));
+        assert_eq!(voiceover_extension(Some("application/json")), None);
+        assert_eq!(voiceover_extension(Some("text/plain")), None);
+        assert_eq!(voiceover_extension(None), None);
+    }
+
+    #[test]
     fn heavy_admission_leaves_control_health_available() {
         use std::net::TcpStream;
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
@@ -2870,6 +2965,13 @@ mod tests {
         let media: Vec<_> = (0..MAX_MEDIA_CLIENTS)
             .map(|_| limits.media.try_acquire(MAX_MEDIA_CLIENTS, None).unwrap())
             .collect();
+        let uploads: Vec<_> = (0..MAX_UPLOADS)
+            .map(|_| limits.uploads.try_acquire(MAX_UPLOADS, None).unwrap())
+            .collect();
+        assert_eq!(
+            request_lane(&Method::Post, "/api/media/voiceover?project=p"),
+            RequestLane::Upload
+        );
         assert_eq!(
             request_lane(&Method::Post, "/api/projects/fixture/analyze"),
             RequestLane::Heavy
@@ -2902,9 +3004,10 @@ mod tests {
         assert!(request("POST /api/audio/mix").starts_with("HTTP/1.1 503"));
         assert!(request("GET /api/media/fixture.mp4").starts_with("HTTP/1.1 503"));
         assert!(request("GET /api/events").starts_with("HTTP/1.1 503"));
+        assert!(request("POST /api/media/voiceover?project=p").starts_with("HTTP/1.1 503"));
         let reply = request("GET /api/health");
         assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(r#"{"ok":true}"#));
-        drop((open_lock, event_lock, events, media, heavy));
+        drop((open_lock, event_lock, events, media, heavy, uploads));
         assert!(request("POST /api/export/video").starts_with("HTTP/1.1 401"));
         server.unblock();
         worker.join().unwrap();
