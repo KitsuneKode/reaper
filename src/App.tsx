@@ -138,7 +138,7 @@ export function App() {
           onShowTour={replayTour}
         />
         <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
-        {tour && <Tour name={tour} onClose={closeTour} />}
+        {tour && <Tour name={tour} scope={library.activeProject?.id ?? null} onClose={closeTour} />}
         <Toaster theme={appearance.theme} position="top-center" offset={64} />
         <ExportJobToasts openProjectId={library.activeProject?.id ?? null} />
         {Agentation && (
