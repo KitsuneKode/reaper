@@ -527,6 +527,19 @@ function drawMonitorLayers(
   return drew;
 }
 
+/** The recording as captured, letterboxed on black: the "before" of an A/B compare. */
+export function drawRawFrame(canvas: HTMLCanvasElement, video: HTMLVideoElement | null) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (isReady(video)) drawContained(ctx, video, canvas.width, canvas.height);
+  ctx.restore();
+}
+
 type Surface = OffscreenCanvas | HTMLCanvasElement;
 
 interface StaticLayer {

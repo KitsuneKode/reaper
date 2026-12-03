@@ -11,7 +11,9 @@ import { cameraTimeMs } from "../../lib/cameraSync";
 import { monitorsInUse } from "../../lib/monitorTransition";
 import type { CameraSync, VideoProject } from "../../lib/types";
 import { effectiveWatermark } from "../../lib/watermark";
-import { drawVideoComposite, onBackdropImageReady } from "../composite";
+import { readJsonPref, writeJsonPref } from "../../lib/prefs";
+import { drawRawFrame, drawVideoComposite, onBackdropImageReady } from "../composite";
+import { FRAME_CLOCK_KEY, formatFrameTimecode } from "./previewSettings";
 import { SHUTTLE_MAX } from "./constants";
 import { shouldForgetPlayhead } from "./projectEdits";
 import {
@@ -239,6 +241,14 @@ export function useVideoPlayer({
   const [muted, setMuted] = useState(false);
   const [shuttleState, setShuttleState] = useState<ShuttleState>(IDLE_SHUTTLE);
   const { value: osd, show: showOsd } = useFlash<string>();
+  const [frameClock, setFrameClockState] = useState(() =>
+    readJsonPref(FRAME_CLOCK_KEY, (v): v is boolean => typeof v === "boolean", false),
+  );
+  const frameClockRef = useRef(frameClock);
+  const [comparing, setComparing] = useState(false);
+  const compareRef = useRef(false);
+  /** Composite frames drawn so far, for the stats panel's preview fps. */
+  const drawCountRef = useRef(0);
   const buffering = useDelayedFlag(SPINNER_DELAY_MS);
 
   const projectRef = useRef(project);
@@ -276,6 +286,11 @@ export function useVideoPlayer({
   const drawFrame = useCallback((p: VideoProject, aiming: boolean, ms: number) => {
     const c = canvasRef.current;
     if (!c || c.width === 0) return;
+    drawCountRef.current += 1;
+    if (compareRef.current) {
+      drawRawFrame(c, videoRef.current);
+      return;
+    }
     drawVideoComposite(
       c,
       aiming ? { ...p, zooms: [] } : p,
@@ -307,7 +322,10 @@ export function useVideoPlayer({
       const x = (ms / Math.max(1, p.duration_ms)) * trackWidthRef.current;
       followPlayhead(x);
       if (playheadElRef.current) playheadElRef.current.style.transform = `translate3d(${x}px,0,0)`;
-      if (timecodeElRef.current) timecodeElRef.current.textContent = formatTimecode(ms);
+      if (timecodeElRef.current)
+        timecodeElRef.current.textContent = frameClockRef.current
+          ? formatFrameTimecode(ms, p.fps)
+          : formatTimecode(ms);
       const ch = chapterTitleAt(ms, p.chapters, p.zooms);
       if (ch === chapterRef.current) return;
       chapterRef.current = ch;
@@ -800,6 +818,27 @@ export function useVideoPlayer({
     };
   }, [persistPlayhead]);
 
+  const setFrameClock = useCallback(
+    (on: boolean) => {
+      frameClockRef.current = on;
+      setFrameClockState(on);
+      writeJsonPref(FRAME_CLOCK_KEY, on);
+      syncUi(playheadRef.current);
+    },
+    [syncUi],
+  );
+
+  /** Holds the original recording on screen in place of the edit, for an A/B look. */
+  const setCompare = useCallback(
+    (on: boolean) => {
+      if (compareRef.current === on) return;
+      compareRef.current = on;
+      setComparing(on);
+      renderAt(playheadRef.current);
+    },
+    [renderAt],
+  );
+
   const showSpinner = buffering.on;
   const markBuffering = buffering.arm;
   const clearBuffering = buffering.clear;
@@ -815,6 +854,11 @@ export function useVideoPlayer({
       showSpinner,
       markBuffering,
       clearBuffering,
+      frameClock,
+      setFrameClock,
+      comparing,
+      setCompare,
+      drawCountRef,
       projectRef,
       playheadRef,
       playingRef,
@@ -867,6 +911,10 @@ export function useVideoPlayer({
       showSpinner,
       markBuffering,
       clearBuffering,
+      frameClock,
+      setFrameClock,
+      comparing,
+      setCompare,
       flashOsd,
       renderAt,
       syncUi,

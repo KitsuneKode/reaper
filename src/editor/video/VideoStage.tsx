@@ -4,6 +4,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { useFitBox } from "../../hooks/useFitBox";
 import type { ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
+import { PreviewStats } from "./PreviewStats";
+import { type PreviewQuality, previewCanvasWidth } from "./previewSettings";
 import { SafeAreaOverlay } from "./SafeAreaOverlay";
 import { aimViewportStyle } from "./timeline";
 import type { VideoEdits } from "./useVideoEdits";
@@ -17,6 +19,8 @@ interface VideoStageProps {
   aimZoom: ZoomKeyframe | null;
   format?: string | null;
   safeArea?: boolean;
+  quality?: PreviewQuality;
+  statsOpen?: boolean;
 }
 
 function stageInset(el: HTMLElement, width: number): number {
@@ -31,22 +35,23 @@ export function VideoStage({
   aimZoom,
   format,
   safeArea = false,
+  quality = "auto",
+  statsOpen = false,
 }: VideoStageProps) {
   const { stageRef, canvasRef, playheadRef, renderAt } = player;
   const box = useFitBox(stageRef, geo.outW, geo.outH, stageInset);
   const pointer = useStagePointer(player, edits);
   const aim = aimZoom ? aimViewportStyle(aimZoom, geo) : null;
-  const badge = player.holdFast ? "2×" : player.osd;
+  const badge = player.comparing ? "Original recording" : player.holdFast ? "2×" : player.osd;
   const { dir: shuttleDir, rate: shuttleRate } = player.shuttleState;
 
   useEffect(() => {
     const c = canvasRef.current;
     if (!c || box.w === 0) return;
-    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
-    c.width = Math.min(geo.outW, Math.round(box.w * dpr));
+    c.width = previewCanvasWidth(box.w, window.devicePixelRatio, geo.outW, quality);
     c.height = Math.round((c.width * geo.outH) / geo.outW);
     renderAt(playheadRef.current);
-  }, [box.w, geo.outW, geo.outH, renderAt, canvasRef, playheadRef]);
+  }, [box.w, geo.outW, geo.outH, quality, renderAt, canvasRef, playheadRef]);
 
   return (
     <div ref={stageRef} className="stage ve-stage">
@@ -88,6 +93,7 @@ export function VideoStage({
           Click where the zoom should land
         </div>
       )}
+      {statsOpen && <PreviewStats player={player} />}
       {player.showSpinner && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">
           <Spinner className="size-6" />

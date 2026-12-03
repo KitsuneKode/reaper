@@ -2,14 +2,20 @@ import { drawDemoStudioFrame } from "../../lib/artwork";
 import { fetchProjectFilmstrip, fetchProjectPeaks, mediaUrl } from "../../lib/bridge";
 import { DEMO_SILENCES } from "../../lib/presets";
 import type { FilmstripGrid, VideoProject } from "../../lib/types";
+import type { PreviewQuality } from "./previewSettings";
 
 const MAX_DECODE_MS = 10 * 60 * 1000;
 
-export function videoSources(project: VideoProject, mixRev: number) {
+/** What the preview plays. Full quality plays the original recording and the camera file. */
+export function videoSources(project: VideoProject, mixRev: number, quality: PreviewQuality) {
   const demo = Boolean(project.demo_mode);
+  const full = quality === "full";
   const mixUrl = demo ? null : mediaUrl(project.preview_audio_path);
-  const videoSrc = demo ? null : mediaUrl(project.proxy_path || project.video_path);
-  const packedSrc = demo || !project.webcam_path ? null : mediaUrl(project.preview_video?.path);
+  const videoSrc = demo
+    ? null
+    : mediaUrl(full ? project.video_path : project.proxy_path || project.video_path);
+  const packedSrc =
+    demo || full || !project.webcam_path ? null : mediaUrl(project.preview_video?.path);
   return {
     videoSrc,
     playbackSrc: packedSrc ?? videoSrc,
