@@ -62,7 +62,7 @@ function ZoomsGroup({ project, edits, selection }: InspectorContext) {
       aside={
         <Hint label="Add zoom at playhead" keys={["Z"]}>
           <Button variant="ghost" size="sm" onClick={edits.addZoomAtPlayhead}>
-            <Plus data-icon="inline-start" strokeWidth={2} />
+            <Plus data-icon="inline-start" strokeWidth={1.75} />
             Add
           </Button>
         </Hint>

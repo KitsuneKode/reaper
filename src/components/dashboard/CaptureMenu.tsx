@@ -1,4 +1,4 @@
-import { AppWindow, Mic, Monitor, Sparkles, SquareDashed, Video } from "lucide-react";
+import { AppWindow, Focus, Mic, Monitor, SquareDashed, Webcam } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -155,13 +155,13 @@ export function CaptureMenu(props: DashboardProps) {
           onChange={props.onToggleMic}
         />
         <MenuSwitch
-          icon={<Video strokeWidth={1.75} />}
+          icon={<Webcam strokeWidth={1.75} />}
           label="Camera"
           checked={props.webcamEnabled}
           onChange={props.onToggleWebcam}
         />
         <MenuSwitch
-          icon={<Sparkles strokeWidth={1.75} />}
+          icon={<Focus strokeWidth={1.75} />}
           label="Auto-zoom on clicks"
           checked={props.autoZoom}
           onChange={props.onToggleAutoZoom}

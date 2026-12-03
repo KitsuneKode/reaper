@@ -61,7 +61,7 @@ export function RecordingCard({
   const title = project.title || "Untitled";
 
   return (
-    <li className="rec-card" data-project-id={project.id}>
+    <li className="rec-card select-none" data-project-id={project.id}>
       <button
         type="button"
         className="rec-poster"

@@ -3,6 +3,7 @@
 @import "tailwindcss";
 @import "./tokens.css";
 @import "../../tokens/key-utilities.css";
+@import "../../tokens/plate-utility.css";
 
 @custom-variant light (@media (prefers-color-scheme: light));
 
@@ -76,19 +77,6 @@
 
 @utility measure {
   max-width: var(--container-prose);
-}
-
-@utility plate {
-  background-color: var(--brand-plate-ground);
-  background-image:
-    radial-gradient(
-      60% 70% at 18% 0%,
-      color-mix(in oklab, var(--brand-plate-glow) var(--brand-plate-glow-strength), transparent),
-      transparent 70%
-    ),
-    radial-gradient(70% 80% at 92% 18%, var(--brand-plate-a), transparent 72%),
-    radial-gradient(80% 90% at 40% 110%, var(--brand-plate-b), transparent 70%),
-    linear-gradient(160deg, var(--brand-plate-c), var(--brand-plate-ground));
 }
 
 @utility grain {

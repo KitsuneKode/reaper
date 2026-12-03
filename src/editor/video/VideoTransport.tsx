@@ -59,7 +59,7 @@ function FrameStep({ player, dir }: { player: VideoPlayer; dir: 1 | -1 }) {
           player.flashOsd(`${dir > 0 ? "+" : "−"}1 frame`);
         }}
       >
-        {dir > 0 ? <ChevronRight strokeWidth={2} /> : <ChevronLeft strokeWidth={2} />}
+        {dir > 0 ? <ChevronRight strokeWidth={1.75} /> : <ChevronLeft strokeWidth={1.75} />}
       </Button>
     </Hint>
   );
@@ -118,9 +118,9 @@ export function VideoTransport({
             onClick={player.togglePlay}
           >
             {playing ? (
-              <Pause strokeWidth={2} fill="currentColor" />
+              <Pause strokeWidth={1.75} fill="currentColor" />
             ) : (
-              <Play strokeWidth={2} fill="currentColor" />
+              <Play strokeWidth={1.75} fill="currentColor" />
             )}
           </button>
         </Hint>

@@ -49,7 +49,7 @@ function LibrarySearch({
             searchRef.current?.focus();
           }}
         >
-          <X strokeWidth={2} />
+          <X strokeWidth={1.75} />
         </Button>
       ) : (
         <Kbd aria-hidden="true">/</Kbd>

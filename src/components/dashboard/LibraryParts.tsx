@@ -59,12 +59,15 @@ export function LibraryEmpty({
   title,
   body,
   actions,
+  plate = false,
 }: {
   title: string;
   body: string;
   actions: ReactNode;
+  /** The brand plate behind it, for the empty library (not for a search with no matches). */
+  plate?: boolean;
 }) {
-  return (
+  const empty = (
     <Empty className="min-h-96">
       <EmptyHeader>
         <EmptyMedia>
@@ -76,6 +79,7 @@ export function LibraryEmpty({
       <EmptyContent className="flex-row justify-center">{actions}</EmptyContent>
     </Empty>
   );
+  return plate ? <div className="plate rounded-(--r-card)">{empty}</div> : empty;
 }
 
 export function EngineOfflineCard({

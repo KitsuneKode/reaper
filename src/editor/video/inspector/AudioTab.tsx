@@ -187,7 +187,7 @@ function MusicGroup({ view, edits }: InspectorContext) {
       {name ? (
         <div className="row">
           <span className="flex min-w-0 items-center gap-2">
-            <Music className="size-3.5 shrink-0 text-ink-3" strokeWidth={2} aria-hidden="true" />
+            <Music className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} aria-hidden="true" />
             <Hint label={path}>
               <span className="truncate">{name}</span>
             </Hint>
@@ -198,7 +198,7 @@ function MusicGroup({ view, edits }: InspectorContext) {
             aria-label={`Remove ${name}`}
             onClick={() => edits.updateAudioMix({ music_path: null })}
           >
-            <X strokeWidth={2} />
+            <X strokeWidth={1.75} />
           </Button>
         </div>
       ) : (
@@ -463,7 +463,7 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
       )}
       <div className="flex gap-1.5">
         <Button variant="secondary" size="sm" className="flex-1" onClick={addCue}>
-          <Plus data-icon="inline-start" strokeWidth={2} />
+          <Plus data-icon="inline-start" strokeWidth={1.75} />
           Add at playhead
         </Button>
         {cues.length > 0 && (
