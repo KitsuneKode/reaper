@@ -2,6 +2,8 @@ import { Lede, Section, SectionTitle } from "@/components/section";
 import { Shot } from "@/components/shot";
 import { FORMAT_ROWS } from "@/lib/content";
 import { SITE } from "@/lib/site";
+import type { CSSProperties } from "react";
+import { cn } from "@/lib/utils";
 
 const FRAMES = [
   {
@@ -34,23 +36,35 @@ const FRAMES = [
   },
 ] as const;
 
-function Frame({ frame }: { frame: (typeof FRAMES)[number] }) {
+type FrameSpec = (typeof FRAMES)[number];
+
+function Frame({ frame }: { frame: FrameSpec }) {
+  const shot = (
+    <Shot
+      name={frame.name}
+      widths={frame.widths}
+      width={frame.w}
+      height={984}
+      sizes={
+        frame.ratio === "16:9"
+          ? "(min-width: 48rem) 45vw, 100vw"
+          : "(min-width: 48rem) 20vw, (min-width: 40rem) 30vw, 18rem"
+      }
+      alt={frame.alt}
+    />
+  );
   return (
-    <figure className="min-w-0 first:col-span-3 md:first:col-span-1">
-      <div className="overflow-hidden rounded-lg shadow-raised">
-        <Shot
-          name={frame.name}
-          widths={frame.widths}
-          width={frame.w}
-          height={984}
-          sizes={
-            frame.ratio === "16:9"
-              ? "(min-width: 48rem) 45vw, 100vw"
-              : "(min-width: 48rem) 20vw, 30vw"
-          }
-          alt={frame.alt}
-        />
-      </div>
+    <figure
+      className={cn("min-w-0", frame.ratio !== "16:9" && "fmt-tile")}
+      style={{ "--fmt-w": frame.w } as CSSProperties}
+    >
+      {frame.ratio === "9:16" ? (
+        <div className="sand fmt-sand rounded-lg shadow-raised">
+          <div className="w-full overflow-hidden rounded-sm shadow-pop">{shot}</div>
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-lg shadow-raised">{shot}</div>
+      )}
       <figcaption className="mt-2 font-mono text-xs text-ink-3 tabular">{frame.ratio}</figcaption>
     </figure>
   );
@@ -69,26 +83,35 @@ export function Formats() {
           will cover the frame. A cut that runs past a platform’s limit gets a note, never a block.
         </Lede>
       </div>
-      <div className="fmt-grid mt-12 gap-3 md:gap-4">
-        {FRAMES.map((f) => (
-          <Frame key={f.name} frame={f} />
-        ))}
+      <div className="fmt-grid mt-12">
+        <Frame frame={FRAMES[0]} />
+        <div
+          // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- a scroller must be focusable for keyboard users
+          tabIndex={0}
+          role="group"
+          aria-label="Follow framings: 9:16, 1:1 and 4:5"
+          className="fmt-strip"
+        >
+          {FRAMES.slice(1).map((f) => (
+            <Frame key={f.name} frame={f} />
+          ))}
+        </div>
       </div>
-      <div className="mt-10 overflow-x-auto rounded-xl bg-card light:bg-well">
-        <table className="w-full min-w-xl text-left text-sm">
+      <div className="mt-10 rounded-xl bg-card px-1 sm:px-0 light:bg-well">
+        <table className="w-full text-left text-xs sm:text-sm">
           <caption className="sr-only">Some of Reaper’s export presets</caption>
           <thead className="text-ink-3">
             <tr>
-              <th scope="col" className="px-5 pt-4 pb-2 font-normal">
+              <th scope="col" className="px-1.5 pt-4 pb-2 whitespace-nowrap sm:px-5 font-normal">
                 Format
               </th>
-              <th scope="col" className="px-5 pt-4 pb-2 font-normal">
+              <th scope="col" className="px-1.5 pt-4 pb-2 whitespace-nowrap sm:px-5 font-normal">
                 Canvas
               </th>
-              <th scope="col" className="px-5 pt-4 pb-2 font-normal">
+              <th scope="col" className="px-1.5 pt-4 pb-2 whitespace-nowrap sm:px-5 font-normal">
                 Frame rate
               </th>
-              <th scope="col" className="px-5 pt-4 pb-2 font-normal">
+              <th scope="col" className="px-1.5 pt-4 pb-2 whitespace-nowrap sm:px-5 font-normal">
                 Bitrate
               </th>
             </tr>
@@ -96,12 +119,18 @@ export function Formats() {
           <tbody className="text-ink-1">
             {FORMAT_ROWS.map((r) => (
               <tr key={r.name}>
-                <th scope="row" className="px-5 py-2.5 font-medium">
+                <th scope="row" className="px-1.5 py-2.5 whitespace-nowrap sm:px-5 font-medium">
                   {r.name}
                 </th>
-                <td className="px-5 py-2.5 font-mono tabular">{r.canvas}</td>
-                <td className="px-5 py-2.5 font-mono tabular">{r.fps} fps</td>
-                <td className="px-5 py-2.5 font-mono tabular">{r.bitrate}</td>
+                <td className="px-1.5 py-2.5 whitespace-nowrap sm:px-5 font-mono tabular">
+                  {r.canvas}
+                </td>
+                <td className="px-1.5 py-2.5 whitespace-nowrap sm:px-5 font-mono tabular">
+                  {r.fps} fps
+                </td>
+                <td className="px-1.5 py-2.5 whitespace-nowrap sm:px-5 font-mono tabular">
+                  {r.bitrate}
+                </td>
               </tr>
             ))}
           </tbody>
