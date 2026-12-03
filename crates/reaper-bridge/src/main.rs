@@ -3133,6 +3133,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                     let tel_path = media_dir().join(format!("{}-{}.kcap.json", vp.id, new_id("demo")));
                     let sidecar = TelemetrySidecar {
                 pause_acknowledgements: Vec::new(),
+                surface_exposure: Vec::new(),
                         version: 1,
                         width: vp.width,
                         height: vp.height,

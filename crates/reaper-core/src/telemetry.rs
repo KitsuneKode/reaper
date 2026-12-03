@@ -53,6 +53,176 @@ pub struct PauseAcknowledgement {
     pub effective_realtime_us: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SurfaceExposure {
+    pub connector: String,
+    pub surface: String,
+    pub rect: crate::hypr::Rect,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+pub struct SurfaceTracker {
+    worker: Option<std::thread::JoinHandle<Vec<SurfaceExposure>>>,
+}
+
+impl SurfaceTracker {
+    pub fn start(
+        monitors: Vec<(String, crate::hypr::Rect)>,
+        started: std::time::Instant,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        paused_total_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::{Duration, Instant};
+        let worker = if monitors.is_empty() {
+            None
+        } else {
+            Some(std::thread::spawn(move || {
+                let interval = Duration::from_millis(33);
+                let mut spans = Vec::<SurfaceExposure>::new();
+                let mut active = std::collections::BTreeMap::<String, usize>::new();
+                while !stop.load(Relaxed) {
+                    let sample = Instant::now();
+                    if paused.load(Relaxed) {
+                        active.clear();
+                    } else if let Some(rows) = visible_reaper_surfaces(&monitors) {
+                        let at = (started.elapsed().as_millis() as u64)
+                            .saturating_sub(paused_total_ms.load(Relaxed));
+                        let mut next = std::collections::BTreeMap::new();
+                        for (key, connector, surface, rect) in rows {
+                            let i = active
+                                .remove(&key)
+                                .filter(|index| spans[*index].rect == rect)
+                                .unwrap_or_else(|| {
+                                    spans.push(SurfaceExposure {
+                                        connector,
+                                        surface,
+                                        rect,
+                                        start_ms: at,
+                                        end_ms: at,
+                                    });
+                                    spans.len() - 1
+                                });
+                            spans[i].end_ms = at.saturating_add(interval.as_millis() as u64);
+                            next.insert(key, i);
+                        }
+                        active = next;
+                    }
+                    std::thread::sleep(interval.saturating_sub(sample.elapsed()));
+                }
+                spans
+            }))
+        };
+        Self { worker }
+    }
+
+    pub fn finish(&mut self, duration_ms: u64, offset_ms: i128) -> Vec<SurfaceExposure> {
+        let mut spans = self
+            .worker
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .unwrap_or_default();
+        let to_source =
+            |time| (i128::from(time) + offset_ms).clamp(0, i128::from(duration_ms)) as u64;
+        for span in &mut spans {
+            span.start_ms = to_source(span.start_ms);
+            span.end_ms = to_source(span.end_ms);
+        }
+        spans.retain(|span| span.start_ms < span.end_ms);
+        spans
+    }
+
+    #[cfg(test)]
+    pub fn disabled() -> Self {
+        Self { worker: None }
+    }
+}
+
+type SurfaceRow = (String, String, String, crate::hypr::Rect);
+
+fn visible_reaper_surfaces(monitors: &[(String, crate::hypr::Rect)]) -> Option<Vec<SurfaceRow>> {
+    use crate::hypr::{hypr_ipc_command, HyprClient, Rect};
+    let layers: serde_json::Value = serde_json::from_str(&hypr_ipc_command("j/layers")?).ok()?;
+    let mut visible = Vec::new();
+    for (connector, _) in monitors {
+        let Some(levels) = layers[connector]["levels"].as_object() else {
+            continue;
+        };
+        for layer in levels
+            .values()
+            .filter_map(serde_json::Value::as_array)
+            .flatten()
+        {
+            let Some(surface) = layer["namespace"]
+                .as_str()
+                .filter(|name| name.starts_with("reaper-"))
+            else {
+                continue;
+            };
+            if layer["alpha"].as_f64().is_some_and(|alpha| alpha <= 0.01) {
+                continue;
+            }
+            let Some(address) = layer["address"].as_str() else {
+                continue;
+            };
+            let dimension = |name: &str| {
+                layer[name]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+            };
+            let (Some(x), Some(y), Some(width), Some(height)) = (
+                dimension("x"),
+                dimension("y"),
+                dimension("w"),
+                dimension("h"),
+            ) else {
+                continue;
+            };
+            if width > 0 && height > 0 {
+                visible.push((
+                    format!("{connector}:{address}"),
+                    connector.clone(),
+                    surface.to_owned(),
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                ));
+            }
+        }
+    }
+    let clients: Vec<HyprClient> = hypr_ipc_command("j/clients")
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    for client in clients.into_iter().filter(|client| {
+        client.mapped
+            && !client.hidden
+            && (client.class.starts_with("io.github.kitsunekode.Reaper")
+                || client.class.starts_with("dev.kuwai.reaper"))
+    }) {
+        let rect = client.rect();
+        for (connector, capture) in monitors {
+            let overlap = rect.x < capture.x + capture.width
+                && capture.x < rect.x + rect.width
+                && rect.y < capture.y + capture.height
+                && capture.y < rect.y + rect.height;
+            if overlap {
+                visible.push((
+                    format!("{connector}:{}", client.address),
+                    connector.clone(),
+                    client.class.clone(),
+                    rect,
+                ));
+            }
+        }
+    }
+    Some(visible)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelemetrySidecar {
     pub version: u32,
@@ -64,6 +234,8 @@ pub struct TelemetrySidecar {
     pub keystrokes: Vec<KeystrokeEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pause_acknowledgements: Vec<PauseAcknowledgement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_exposure: Vec<SurfaceExposure>,
 }
 
 pub fn smooth_cursor_samples(samples: &[CursorSample], stiffness: f64) -> Vec<CursorSample> {

@@ -8,7 +8,8 @@ use crate::project::{
     ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
 use crate::telemetry::{
-    generate_auto_zooms, CursorSample, KeystrokeEvent, PauseAcknowledgement, TelemetrySidecar,
+    generate_auto_zooms, CursorSample, KeystrokeEvent, PauseAcknowledgement, SurfaceTracker,
+    TelemetrySidecar,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -154,6 +155,8 @@ pub struct RecordingStatus {
     pub phase: String,
     pub elapsed_ms: u64,
     pub active_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_connector: Option<String>,
     pub source: Option<CaptureSource>,
     pub fps: u32,
     pub preset: String,
@@ -290,6 +293,7 @@ struct ActiveRecording {
     monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
     ipc_seq: AtomicU64,
     pause_acknowledgements: Vec<PauseAcknowledgement>,
+    surface_tracker: SurfaceTracker,
 }
 
 fn marker_project_id(contents: &str) -> &str {
@@ -1448,6 +1452,10 @@ impl RecorderController {
                 },
                 elapsed_ms: rec.current_elapsed_ms(),
                 active_project_id: Some(rec.project_id.clone()),
+                recorded_connector: {
+                    let marker = lock_unpoison(&rec.marker);
+                    (!marker.connector.is_empty()).then(|| marker.connector.clone())
+                },
                 source: Some(rec.source),
                 fps: rec.fps,
                 preset: rec.preset.clone(),
@@ -1465,6 +1473,7 @@ impl RecorderController {
                 },
                 elapsed_ms: 0,
                 active_project_id: None,
+                recorded_connector: None,
                 source: None,
                 fps: 60,
                 preset: "share".into(),
@@ -1813,6 +1822,31 @@ impl RecorderController {
             tracked_monitors.push((em.name.clone(), em.rect));
         }
 
+        let exposure_outputs = if opts.source == CaptureSource::Screen {
+            tracked_monitors.clone()
+        } else {
+            mons.iter()
+                .filter_map(|monitor| {
+                    let rect = monitor.logical_rect();
+                    let left = rect.x.max(logical_bounds.x);
+                    let top = rect.y.max(logical_bounds.y);
+                    let right = (rect.x + rect.width).min(logical_bounds.x + logical_bounds.width);
+                    let bottom =
+                        (rect.y + rect.height).min(logical_bounds.y + logical_bounds.height);
+                    (right > left && bottom > top).then(|| {
+                        (
+                            monitor.name.clone(),
+                            Rect {
+                                x: left,
+                                y: top,
+                                width: right - left,
+                                height: bottom - top,
+                            },
+                        )
+                    })
+                })
+                .collect()
+        };
         let cursor_shape_state = Arc::new(Mutex::new(None));
         if opts.track_cursor {
             let initial_shape =
@@ -1988,8 +2022,8 @@ impl RecorderController {
             started_at,
             started_realtime_us,
             paused_at: None,
-            paused_total_ms,
-            paused_flag,
+            paused_total_ms: Arc::clone(&paused_total_ms),
+            paused_flag: Arc::clone(&paused_flag),
             source: opts.source,
             fps: opts.fps,
             preset: opts.preset,
@@ -2000,6 +2034,13 @@ impl RecorderController {
             webcam_enabled: opts.webcam_enabled,
             cursor_baked_in,
             audio_tracks,
+            surface_tracker: SurfaceTracker::start(
+                exposure_outputs,
+                started_at,
+                Arc::clone(&stop_flag),
+                Arc::clone(&paused_flag),
+                Arc::clone(&paused_total_ms),
+            ),
             stop_telemetry: stop_flag,
             samples,
             keystrokes,
@@ -2180,6 +2221,10 @@ impl RecorderController {
             samples: samples.clone(),
             keystrokes: keystrokes.clone(),
             pause_acknowledgements: std::mem::take(&mut rec.pause_acknowledgements),
+            surface_exposure: rec.surface_tracker.finish(
+                duration_ms,
+                (i128::from(rec.started_realtime_us) - i128::from(anchor_realtime_us)) / 1000,
+            ),
         };
         if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
             let _ = write_file_durable(&rec.telemetry_path, json.as_bytes());
@@ -2395,6 +2440,9 @@ impl RecorderController {
                 format!("Could not change pause state. The prior state was restored. {error}")
             });
         }
+        let primary_effective = acknowledgements
+            .first()
+            .and_then(|ack| ack.effective_realtime_us);
         rec.pause_acknowledgements.extend(acknowledgements);
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
@@ -2414,7 +2462,8 @@ impl RecorderController {
         {
             let mut marker = lock_unpoison(&rec.marker);
             marker.paused_total_ms = rec.paused_total_ms.load(Ordering::Relaxed);
-            marker.paused_since = next_paused.then(now_realtime_us);
+            marker.paused_since =
+                next_paused.then(|| primary_effective.unwrap_or_else(now_realtime_us));
             let next_monitor = if !next_paused && marker.mode == "follow" {
                 focused_monitor()
                     .map(|monitor| monitor.name)
@@ -3383,6 +3432,7 @@ mod tests {
             cursor_baked_in: false,
             audio_tracks: Vec::new(),
             stop_telemetry: Arc::clone(&stop_telemetry),
+            surface_tracker: SurfaceTracker::disabled(),
             samples: Arc::default(),
             keystrokes: Arc::default(),
             monitor_switches: Arc::default(),
