@@ -1,5 +1,6 @@
 import { Shot } from "@/components/shot";
 import { ButtonLink } from "@/components/ui/button";
+import { SOURCE_AT_LAUNCH } from "@/lib/content";
 import { SITE } from "@/lib/site";
 
 export function Hero() {
@@ -18,9 +19,13 @@ export function Hero() {
             <ButtonLink href="#install" size="lg">
               Install Reaper
             </ButtonLink>
-            <ButtonLink href={SITE.repo} variant="line" size="lg">
-              Read the source
-            </ButtonLink>
+            {SITE.repo ? (
+              <ButtonLink href={SITE.repo} variant="line" size="lg">
+                Read the source
+              </ButtonLink>
+            ) : (
+              <p className="px-2 text-sm text-ink-3">{SOURCE_AT_LAUNCH}</p>
+            )}
           </div>
           <p className="enter enter-delay-3 text-sm text-ink-3">
             Open source under the {SITE.licence} licence, made for Hyprland. Version{" "}

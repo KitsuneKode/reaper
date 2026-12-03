@@ -14,12 +14,14 @@ export function Agents() {
             can find silences in a take, patch the edit and render the export. The same actions run
             from <Code>reaper agent</Code> and the local HTTP API.
           </Lede>
-          <a
-            href={SITE.docs.agents}
-            className="self-start text-sm text-ink-2 underline decoration-line-strong underline-offset-4 hover:text-ink-1"
-          >
-            Read the agent API guide
-          </a>
+          {SITE.docs.agents && (
+            <a
+              href={SITE.docs.agents}
+              className="self-start text-sm text-ink-2 underline decoration-line-strong underline-offset-4 hover:text-ink-1"
+            >
+              Read the agent API guide
+            </a>
+          )}
         </div>
         <div className="flex min-w-0 flex-col gap-1 lg:col-span-7">
           <div className="rounded-xl bg-card light:bg-well">

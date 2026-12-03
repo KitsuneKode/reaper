@@ -109,12 +109,14 @@ export function Formats() {
       </div>
       <p className="mt-4 text-sm text-ink-3">
         Eleven presets in all, plus GIF.{" "}
-        <a
-          href={SITE.docs.formats}
-          className="text-ink-2 underline decoration-line-strong underline-offset-4 hover:text-ink-1"
-        >
-          Read how framing and safe areas work
-        </a>
+        {SITE.docs.formats && (
+          <a
+            href={SITE.docs.formats}
+            className="text-ink-2 underline decoration-line-strong underline-offset-4 hover:text-ink-1"
+          >
+            Read how framing and safe areas work
+          </a>
+        )}
       </p>
     </Section>
   );

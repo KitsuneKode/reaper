@@ -10,6 +10,7 @@ export const FORMAT_ROWS = [
   { name: "GitHub", canvas: "1280×720", fps: "30", bitrate: "Fits 10 MB" },
 ] as const;
 
+/** Quick Annotate's tools, in the order its toolbar shows them. */
 export const ANNOTATE_TOOLS = [
   { key: "V", label: "Select" },
   { key: "A", label: "Arrow" },
@@ -17,10 +18,10 @@ export const ANNOTATE_TOOLS = [
   { key: "O", label: "Ellipse" },
   { key: "P", label: "Pen" },
   { key: "H", label: "Highlight" },
-  { key: "L", label: "Spotlight" },
   { key: "B", label: "Redact" },
   { key: "T", label: "Text" },
   { key: "N", label: "Step" },
+  { key: "C", label: "Crop" },
 ] as const;
 
 export const SHORTCUT_GROUPS = [
@@ -69,15 +70,17 @@ export const MCP_CONFIG = `{
   }
 }`;
 
+export const SOURCE_AT_LAUNCH = "The source opens at launch.";
+
 export const INSTALL = {
   aur: "paru -S reaper-studio",
-  pkgbuild: `git clone ${SITE.repo}
+  pkgbuild: `git clone ${SITE.repoUrl}
 cd reaper/packaging
 makepkg -si
 reaper-studio studio`,
   source: `sudo pacman -S --needed rust bun ffmpeg gpu-screen-recorder \\
-  gtk4 gtk4-layer-shell wl-clipboard tesseract
-git clone ${SITE.repo} && cd reaper
+  gtk4 gtk4-layer-shell wl-clipboard tesseract grim slurp
+git clone ${SITE.repoUrl} && cd reaper
 bun install && bun run build
 cargo build --release -p reaper-bridge -p reaper-overlay \\
   -p reaper-render -p reaper-mcp
@@ -96,11 +99,11 @@ export const FAQ = [
   },
   {
     q: "Does anything leave my computer?",
-    a: "No. There's no account and no cloud service. The engine listens on 127.0.0.1 behind a token that only your user can read, and recordings are saved to ~/Videos/Reaper.",
+    a: "No. There's no account and no cloud service. The engine listens on 127.0.0.1 behind a token that only your user can read. Raw takes and projects stay in ~/.local/share/reaper, and exports go to ~/Videos/Reaper.",
   },
   {
     q: "Can I remove the Shot on REAPER mark?",
-    a: "Yes. Hold the Shot on REAPER row in the export menu for 0.7 seconds. Reaper keeps that as your default, and each project remembers the choice it was exported with.",
+    a: "Yes. Click the Shot on REAPER row in the export menu. Reaper keeps that as your default, and each project remembers the choice it was exported with.",
   },
   {
     q: "Which files does it export?",
@@ -112,10 +115,14 @@ export const FAQ = [
   },
   {
     q: "Is it free?",
-    a: "Yes. Reaper is open source under the MIT licence.",
+    a: SITE.published
+      ? "Yes. Reaper is open source under the MIT licence."
+      : `Yes. Reaper is free and open source under the MIT licence. ${SOURCE_AT_LAUNCH}`,
   },
   {
     q: "How stable is it?",
-    a: "It's alpha software, version 0.0.4. Expect rough edges, and report what breaks on GitHub.",
+    a: `It's alpha software, version ${SITE.version}. Expect rough edges, and ${
+      SITE.published ? "report what breaks on GitHub" : "report what breaks once the source opens"
+    }.`,
   },
 ] as const;
