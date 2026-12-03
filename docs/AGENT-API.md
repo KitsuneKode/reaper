@@ -87,7 +87,7 @@ All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/e
 | `POST` | `/api/screenshot/scroll-stitch`  | Stitches 2–32 confined PNG/JPEG/WebP scroll frames into a screenshot project                                    |
 | `POST` | `/api/clipboard/copy-file`       | Copies a confined file as `text/uri-list` (`file://...`) to Wayland clipboard                                   |
 | `GET`  | `/api/projects/:id/peaks`        | Returns 600-bucket normalized audio waveform peaks (generates on demand if missing)                             |
-| `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS                     |
+| `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS; `{"draft": true}` returns them unsaved |
 | `POST` | `/api/projects/:id/auto-zoom`    | Regenerates non-overlapping auto-zoom keyframes from recorded click telemetry                                   |
 | `POST` | `/api/projects/:id/render-frame` | Extracts a frame PNG at `t_ms` for visual inspection                                                            |
 | `POST` | `/api/projects/:id/demo-script`  | Writes scripted cursor/keystroke telemetry and regenerates auto-zooms                                           |

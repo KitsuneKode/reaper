@@ -80,6 +80,12 @@ struct ExportPayload {
     accept_fallback_gaps: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct TranscribePayload {
+    #[serde(default)]
+    draft: bool,
+}
+
 #[derive(Deserialize)]
 struct CancelPayload {
     #[serde(default)]
@@ -2905,12 +2911,19 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 .trim_start_matches("/api/projects/")
                 .trim_end_matches("/transcribe");
             let projects = projects_dir();
+            let draft = serde_json::from_str::<TranscribePayload>(&body)
+                .unwrap_or_default()
+                .draft;
             match load_project(&projects, id) {
                 Ok(ReaperProject::Video(v)) => match transcribe_video_project(&v) {
                     Ok(cues) if cues.is_empty() => json_response(
                         422,
                         serde_json::json!({"error": "No speech was recognized; your captions were left unchanged"})
                             .to_string(),
+                        origin_ref,
+                    ),
+                    Ok(cues) if draft => json_ok(
+                        &serde_json::json!({"captions": cues, "draft": true}),
                         origin_ref,
                     ),
                     Ok(cues) => match publish_captions(&projects, &v, &cues) {
@@ -5118,6 +5131,19 @@ mod tests {
             assert_eq!(v.mic_volume, 0.5);
         }
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_transcription_is_saved_unless_the_studio_asks_for_a_draft() {
+        let parse = |body: &str| {
+            serde_json::from_str::<TranscribePayload>(body)
+                .unwrap_or_default()
+                .draft
+        };
+        assert!(!parse("{}"));
+        assert!(!parse(""));
+        assert!(!parse("not json"));
+        assert!(parse(r#"{"draft":true}"#));
     }
 
     #[test]

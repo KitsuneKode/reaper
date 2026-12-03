@@ -13,6 +13,7 @@ import {
   DEFAULT_CAPTION_STYLE,
 } from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+import { retimeCueText } from "../../../lib/captionText";
 
 const CAPTION_POSITIONS: { value: CaptionPosition; label: string }[] = [
   { value: "bottom", label: "Bottom" },
@@ -265,16 +266,6 @@ function PreviewGroup({ player }: InspectorContext) {
   );
 }
 
-function retimeWords(start: number, end: number, text: string) {
-  const parts = text.split(/\s+/).filter(Boolean);
-  const dur = Math.max(120, end - start);
-  return parts.map((word, idx) => ({
-    word,
-    start_ms: Math.round(start + (idx / parts.length) * dur),
-    end_ms: Math.round(start + ((idx + 1) / parts.length) * dur),
-  }));
-}
-
 function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   const cues = project.captions ?? [];
   const capStyle = project.caption_style ?? DEFAULT_CAPTION_STYLE;
@@ -286,7 +277,7 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
     edits.updateProject(
       {
         captions: cues.map((c) =>
-          c.id === id ? { ...c, text, words: retimeWords(c.start_ms, c.end_ms, text) } : c,
+          c.id === id ? { ...c, text, words: retimeCueText(c, text) } : c,
         ),
       },
       `caption:${id}:text`,
@@ -365,11 +356,38 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
           <Captions data-icon="inline-start" strokeWidth={1.75} />
         )}
         {tasks.transcribing
-          ? "Transcribing…"
+          ? "Transcribing audio…"
           : cues.length > 0
             ? "Regenerate captions"
             : "Generate local captions"}
       </Button>
+      {tasks.captionDraft && (
+        <div className="caption-draft" role="status">
+          <p className="caption-draft-title">
+            {tasks.captionDraft.length} new{" "}
+            {tasks.captionDraft.length === 1 ? "caption" : "captions"} ready
+          </p>
+          <p className="insp-note">Your current captions and corrections stay until you choose.</p>
+          {tasks.captionDraft.slice(0, 2).map((c) => (
+            <p key={c.id} className="caption-draft-line">
+              <span className="mono tnum ink-3">{formatTimecode(c.start_ms)}</span> {c.text}
+            </p>
+          ))}
+          <div className="flex gap-1.5">
+            <Button size="sm" className="flex-1" onClick={tasks.acceptCaptionDraft}>
+              Replace {cues.length} {cues.length === 1 ? "caption" : "captions"}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="flex-1"
+              onClick={tasks.discardCaptionDraft}
+            >
+              Keep current
+            </Button>
+          </div>
+        </div>
+      )}
       {visible.length > 0 && (
         <ul className="insp-list">
           {visible.map((cue) => (
