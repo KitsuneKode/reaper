@@ -1132,7 +1132,16 @@ struct BridgeState {
     open_state: Mutex<OpenState>,
     status_events: Mutex<StatusEvents>,
     export_tracker: Mutex<ExportTracker>,
+    /// Held for a whole recording start and while an export claims its slot, so the two
+    /// never both get in ([`BridgeState::begin_export`]).
+    admission: Mutex<()>,
     mic_meter: MicMeter,
+}
+
+/// Why an export was not started.
+enum ExportRefusal {
+    Recording,
+    Busy,
 }
 
 struct InFlight<'a>(&'a AtomicUsize);
@@ -1152,6 +1161,10 @@ impl Drop for InFlight<'_> {
 
 impl BridgeState {
     fn start_recording(&self, opts: RecordStartOptions) -> Result<RecordingStatus, String> {
+        let _admit = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         {
             let tracker = self
                 .export_tracker
@@ -1171,6 +1184,27 @@ impl BridgeState {
             *recording = overlay;
         }
         Ok(status)
+    }
+
+    /// Claims the export slot unless a take is recording or starting. The check and the
+    /// claim are one step against [`Self::start_recording`], which holds `admission` for
+    /// its whole start; an export asked for meanwhile is refused at once rather than kept
+    /// waiting through a region selection.
+    fn begin_export(&self, project_id: &str) -> Result<(u64, Arc<AtomicBool>), ExportRefusal> {
+        let _admit = match self.admission.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(ExportRefusal::Recording),
+        };
+        let status = self.ctrl.status();
+        if status.recording || status.phase == "starting" {
+            return Err(ExportRefusal::Recording);
+        }
+        self.export_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin(project_id)
+            .ok_or(ExportRefusal::Busy)
     }
 
     fn stop_recording(&self) -> Result<VideoProject, String> {
@@ -2684,27 +2718,22 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                             return;
                         }
                     }
-                    if state.ctrl.status().recording {
-                        let _ = req.respond(json_response(
-                            409,
-                            serde_json::json!({"error": "cannot run export while a recording is active"}).to_string(),
-                            origin_ref,
-                        ));
-                        return;
-                    }
-                    let Some((job, cancel)) = state
-                        .export_tracker
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .begin(&v.id)
-                    else {
-                        let _ = req.respond(json_response(
-                            409,
-                            serde_json::json!({"error": "Another export is still running; wait for it or cancel it first"})
-                                .to_string(),
-                            origin_ref,
-                        ));
-                        return;
+                    let (job, cancel) = match state.begin_export(&v.id) {
+                        Ok(claimed) => claimed,
+                        Err(refusal) => {
+                            let error = match refusal {
+                                ExportRefusal::Recording => "cannot run export while a recording is active",
+                                ExportRefusal::Busy => {
+                                    "Another export is still running; wait for it or cancel it first"
+                                }
+                            };
+                            let _ = req.respond(json_response(
+                                409,
+                                serde_json::json!({"error": error}).to_string(),
+                                origin_ref,
+                            ));
+                            return;
+                        }
                     };
                     let st_bg = Arc::clone(&state);
                     let opts_bg = payload.options;
@@ -3576,27 +3605,22 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                             return;
                         }
                     }
-                    if state.ctrl.status().recording {
-                        let _ = req.respond(json_response(
-                            409,
-                            serde_json::json!({"error": "cannot run NVENC export while a recording is active"}).to_string(),
-                            origin_ref,
-                        ));
-                        return;
-                    }
-                    let Some((job, cancel)) = state
-                        .export_tracker
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .begin(&v.id)
-                    else {
-                        let _ = req.respond(json_response(
-                            409,
-                            serde_json::json!({"error": "Another export is still running; wait for it or cancel it first"})
-                                .to_string(),
-                            origin_ref,
-                        ));
-                        return;
+                    let (job, cancel) = match state.begin_export(&v.id) {
+                        Ok(claimed) => claimed,
+                        Err(refusal) => {
+                            let error = match refusal {
+                                ExportRefusal::Recording => "cannot run NVENC export while a recording is active",
+                                ExportRefusal::Busy => {
+                                    "Another export is still running; wait for it or cancel it first"
+                                }
+                            };
+                            let _ = req.respond(json_response(
+                                409,
+                                serde_json::json!({"error": error}).to_string(),
+                                origin_ref,
+                            ));
+                            return;
+                        }
                     };
                     let checked = export_video_checked(
                         &v,
@@ -3686,6 +3710,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         open_state: Mutex::new(OpenState::default()),
         status_events: Mutex::new(StatusEvents::default()),
         export_tracker: Mutex::new(ExportTracker::default()),
+        admission: Mutex::new(()),
         mic_meter: MicMeter::new(),
     });
 
@@ -3863,6 +3888,36 @@ mod tests {
         assert_eq!(static_cache_control("/index.html"), b"no-cache");
     }
 
+    #[test]
+    fn an_export_and_a_recording_start_never_both_get_in() {
+        let state = test_state(0);
+        let starting = state.admission.lock().unwrap();
+        assert!(
+            matches!(state.begin_export("vid-a"), Err(ExportRefusal::Recording)),
+            "refused at once while a recording is starting"
+        );
+        drop(starting);
+        let Ok((job, _cancel)) = state.begin_export("vid-a") else {
+            unreachable!("export admitted once nothing is starting");
+        };
+        assert!(matches!(
+            state.begin_export("vid-b"),
+            Err(ExportRefusal::Busy)
+        ));
+        let opts: RecordStartOptions =
+            serde_json::from_str(r#"{"source": "screen"}"#).expect("options");
+        let refused = state.start_recording(opts);
+        assert_eq!(
+            refused.unwrap_err(),
+            "cannot start recording while an export is active"
+        );
+        state
+            .export_tracker
+            .lock()
+            .unwrap()
+            .finish(job, &Err("test".into()));
+    }
+
     fn test_state(port: u16) -> BridgeState {
         BridgeState {
             ctrl: RecorderController::new(),
@@ -3878,6 +3933,7 @@ mod tests {
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
             export_tracker: Mutex::new(ExportTracker::default()),
+            admission: Mutex::new(()),
             mic_meter: MicMeter::new(),
         }
     }
@@ -4201,6 +4257,7 @@ mod tests {
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
             export_tracker: Mutex::new(ExportTracker::default()),
+            admission: Mutex::new(()),
             mic_meter: MicMeter::new(),
             overlay: Arc::new(OverlayCapture::default()),
             recording_overlay: Mutex::new(None),
