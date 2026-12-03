@@ -9,6 +9,7 @@ import {
 import { chapterTitleAt, formatTimecode } from "../../lib/spring";
 import { drawVideoComposite, outputGeometry } from "../composite";
 import { HOVER_W } from "./constants";
+import { createSeekQueue, type SeekQueue } from "./seekQueue";
 import { clampTimelineZoom, wheelZoomAnchor, zoomToFit } from "./timeline";
 import type { VideoPlayer } from "./useVideoPlayer";
 
@@ -190,7 +191,29 @@ export function useTimelineScrub(
   msAtClientX: (clientX: number) => number,
   hover: { show: (clientX: number) => void; hide: () => void },
 ) {
-  const { scrubRef, playingRef, setPlayingBoth, seekTo } = player;
+  const { scrubRef, playingRef, setPlayingBoth, seekTo, syncUi, videoRef, projectRef } = player;
+  const seekRef = useRef(seekTo);
+  const queueRef = useRef<SeekQueue | null>(null);
+
+  useEffect(() => {
+    seekRef.current = seekTo;
+  }, [seekTo]);
+
+  useEffect(() => () => queueRef.current?.cancel(), []);
+
+  const queue = () => {
+    queueRef.current ??= createSeekQueue({
+      frame: (cb) => requestAnimationFrame(cb),
+      cancelFrame: (id) => cancelAnimationFrame(id),
+      busy: () => Boolean(videoRef.current?.seeking),
+      seek: (ms) => seekRef.current(ms),
+      preview: (ms) => {
+        const { trim } = projectRef.current;
+        syncUi(Math.max(trim.start_ms, Math.min(trim.end_ms, ms)));
+      },
+    });
+    return queueRef.current;
+  };
 
   const onPointerDown = (e: TrackPointer) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
@@ -198,12 +221,13 @@ export function useTimelineScrub(
     scrubRef.current = { id: e.pointerId, wasPlaying: playingRef.current };
     if (playingRef.current) setPlayingBoth(false);
     hover.hide();
+    queue().cancel();
     seekTo(msAtClientX(e.clientX));
   };
 
   const onPointerMove = (e: TrackPointer) => {
     if (scrubRef.current?.id === e.pointerId) {
-      seekTo(msAtClientX(e.clientX));
+      queue().request(msAtClientX(e.clientX));
       return;
     }
     if (e.pointerType === "mouse") hover.show(e.clientX);
@@ -212,6 +236,7 @@ export function useTimelineScrub(
   const onPointerUp = (e: TrackPointer) => {
     const s = scrubRef.current;
     if (!s || s.id !== e.pointerId) return;
+    queue().flush();
     scrubRef.current = null;
     if (s.wasPlaying) setPlayingBoth(true);
   };

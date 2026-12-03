@@ -45,6 +45,7 @@ function MainVideo({ src, player }: { src: string; player: VideoPlayer }) {
       src={src}
       crossOrigin="anonymous"
       className="hidden"
+      data-preview="main"
       playsInline
       preload="auto"
       onWaiting={player.markBuffering}
