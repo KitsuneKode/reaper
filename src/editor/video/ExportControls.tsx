@@ -6,6 +6,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Hint } from "../../components/hint";
 import type { EditorNote } from "../../hooks/useEditorNote";
 import {
+  BridgeHttpError,
   cancelVideoExport,
   copyExportedFile,
   exportVideoRemote,
@@ -13,11 +14,12 @@ import {
 } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { exportSummary } from "../../lib/files";
-import type { ExportPreset, ExportProgress, VideoProject } from "../../lib/types";
+import type { ExportPreset, ExportProgress, FallbackGap, VideoProject } from "../../lib/types";
 import type { FlushSave } from "../../lib/saveQueue";
 import { formatDuration, outputDurationMs } from "../../lib/spring";
 import { effectiveWatermark } from "../../lib/watermark";
 import { EXPORT_PRESETS, exportOptionsFor, type FormatPreset, isOverDuration } from "./constants";
+import { FallbackConsentDialog } from "./FallbackConsentDialog";
 import { exportSizeLabel } from "./formatInfo";
 import { WatermarkToggle } from "./WatermarkToggle";
 
@@ -98,6 +100,7 @@ export function ExportControls({
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [lastExportPath, setLastExportPath] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [fallbackGaps, setFallbackGaps] = useState<FallbackGap[] | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -110,7 +113,7 @@ export function ExportControls({
   }, []);
   const hint = format?.hint ?? EXPORT_PRESETS.find((p) => p.value === preset)?.hint ?? "";
 
-  const runExport = async () => {
+  const runExport = async (acceptFallbackGaps = false) => {
     if (project.demo_mode || !project.video_path) {
       onNote({ text: "Sample projects can’t be exported. Record a clip first." });
       return;
@@ -128,11 +131,20 @@ export function ExportControls({
         project.id,
         exportOptionsFor(preset, project.fps, format, effectiveWatermark(project)),
         rev,
+        acceptFallbackGaps,
       );
       if (mountedRef.current) setLastExportPath(res.output_path);
       onExported?.(res.output_path);
-      onNote({ text: exportSummary(res), revealPath: res.output_path });
+      const summary = exportSummary(res);
+      onNote({
+        text: res.fallback ? `${summary} · made without the GPU` : summary,
+        revealPath: res.output_path,
+      });
     } catch (err) {
+      if (err instanceof BridgeHttpError && err.fallbackGaps?.length) {
+        if (mountedRef.current) setFallbackGaps(err.fallbackGaps);
+        return;
+      }
       const msg = errorText(err, "Export failed");
       onNote({ text: msg, error: msg !== "Export cancelled" });
     } finally {
@@ -238,6 +250,14 @@ export function ExportControls({
           />
         </PopoverContent>
       </Popover>
+      <FallbackConsentDialog
+        gaps={fallbackGaps}
+        onCancel={() => setFallbackGaps(null)}
+        onConfirm={() => {
+          setFallbackGaps(null);
+          void runExport(true);
+        }}
+      />
       {exporting && (
         <Hint label="Cancel export" side="bottom">
           <Button
