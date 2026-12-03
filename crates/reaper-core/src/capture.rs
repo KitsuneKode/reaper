@@ -355,6 +355,8 @@ struct ActiveRecording {
     keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
     monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
     ipc_seq: AtomicU64,
+    /// Set once every source has shown a frame ([`ActiveRecording::sources_live`]).
+    live: AtomicBool,
 }
 
 fn marker_project_id(contents: &str) -> &str {
@@ -538,9 +540,44 @@ impl ActiveRecording {
         wall.saturating_sub(paused_done + paused_live)
     }
 
+    /// True once the screen has delivered its first frame and each extra monitor and the
+    /// camera have too, or have had [`SECONDARY_FIRST_FRAME`] to. Until then the take is
+    /// published as "starting".
+    fn sources_live(&self) -> bool {
+        if self.live.load(Ordering::Relaxed) {
+            return true;
+        }
+        let shown = |video: &Path| parse_first_frame_ts(&first_frame_path(video)).is_some();
+        let mut secondaries: Vec<bool> = self
+            .extra_monitors
+            .iter()
+            .map(|em| shown(&em.video_path))
+            .collect();
+        secondaries.extend(self.camera.as_ref().map(|c| c.has_first_frame()));
+        let live = first_frames_in(
+            shown(&self.video_path),
+            &secondaries,
+            self.started_at.elapsed(),
+        );
+        if live {
+            self.live.store(true, Ordering::Relaxed);
+        }
+        live
+    }
+
     fn next_ipc_id(&self) -> u64 {
         self.ipc_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
+}
+
+/// How long a camera or extra monitor may take to show its first frame before the take
+/// is published as recording without waiting for it.
+const SECONDARY_FIRST_FRAME: Duration = Duration::from_secs(5);
+
+/// Whether a take is recording: the screen has shown a frame, and every secondary source
+/// has too unless it has had `SECONDARY_FIRST_FRAME` since the start.
+fn first_frames_in(screen: bool, secondaries: &[bool], since_start: Duration) -> bool {
+    screen && (since_start >= SECONDARY_FIRST_FRAME || secondaries.iter().all(|&s| s))
 }
 
 fn child_running(child: &mut Child) -> bool {
@@ -1727,23 +1764,28 @@ impl RecorderController {
         let starting_now = self.starting.load(Ordering::SeqCst);
         let stopping_now = self.stopping.load(Ordering::SeqCst);
         match guard.as_ref() {
-            Some(rec) => RecordingStatus {
-                recording: true,
-                paused: rec.paused_at.is_some(),
-                replay_active,
-                phase: if stopping_now {
-                    "stopping".into()
-                } else if rec.paused_at.is_some() {
-                    "paused".into()
-                } else {
-                    "recording".into()
-                },
-                elapsed_ms: rec.current_elapsed_ms(),
-                active_project_id: Some(rec.project_id.clone()),
-                source: Some(rec.source),
-                fps: rec.fps,
-                preset: rec.preset.clone(),
-            },
+            Some(rec) => {
+                let live = rec.sources_live();
+                RecordingStatus {
+                    recording: true,
+                    paused: rec.paused_at.is_some(),
+                    replay_active,
+                    phase: if stopping_now {
+                        "stopping".into()
+                    } else if !live {
+                        "starting".into()
+                    } else if rec.paused_at.is_some() {
+                        "paused".into()
+                    } else {
+                        "recording".into()
+                    },
+                    elapsed_ms: if live { rec.current_elapsed_ms() } else { 0 },
+                    active_project_id: Some(rec.project_id.clone()),
+                    source: Some(rec.source),
+                    fps: rec.fps,
+                    preset: rec.preset.clone(),
+                }
+            }
             None => RecordingStatus {
                 recording: false,
                 paused: false,
@@ -2289,6 +2331,7 @@ impl RecorderController {
             keystrokes,
             monitor_switches,
             ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(false),
         });
         if let Some(rec) = guard.as_ref() {
             rec.write_journal();
@@ -2396,6 +2439,13 @@ impl RecorderController {
             let _ = fs::remove_file(first_frame_path(&rec.video_path));
             if let Some(camera) = rec.camera.take() {
                 camera.discard();
+            }
+            if first_frame_ts.is_none() && !rec.live.load(Ordering::Relaxed) {
+                for track in &saved_extra_tracks {
+                    let _ = fs::remove_file(&track.video_path);
+                }
+                let _ = fs::remove_file(&rec.video_path);
+                return Err("the recording was stopped before its first frame".into());
             }
             let reason = log_tail
                 .lines()
@@ -3576,6 +3626,27 @@ mod tests {
     }
 
     #[test]
+    fn a_take_is_recording_only_once_its_sources_show_frames() {
+        let soon = Duration::from_millis(300);
+        let late = SECONDARY_FIRST_FRAME;
+        assert!(!first_frames_in(false, &[], soon), "no screen frame yet");
+        assert!(
+            !first_frames_in(false, &[true], late),
+            "the screen never waits out"
+        );
+        assert!(first_frames_in(true, &[], soon));
+        assert!(
+            !first_frames_in(true, &[true, false], soon),
+            "camera still opening"
+        );
+        assert!(first_frames_in(true, &[true, true], soon));
+        assert!(
+            first_frames_in(true, &[false], late),
+            "a slow camera stops holding the take"
+        );
+    }
+
+    #[test]
     fn monitor_first_frame_offsets_use_the_signed_monotonic_delta() {
         let primary = Some((2_000_000, 7_000_000));
         let later = Some((2_325_750, 6_000_000));
@@ -3793,6 +3864,7 @@ mod tests {
             keystrokes: Arc::default(),
             monitor_switches: Arc::default(),
             ipc_seq: AtomicU64::new(0),
+            live: AtomicBool::new(false),
         });
         fs::write(&video, [])?;
 
