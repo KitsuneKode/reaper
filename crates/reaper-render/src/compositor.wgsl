@@ -21,6 +21,9 @@ struct Uniforms {
     scene_alpha: f32,
     browser_bar_height: f32,
     caption_alpha: f32,
+    view_rect: vec4<f32>,       // crop of the source the frame shows: left, top, width, height (0..1)
+    wm_rect: vec4<f32>,         // watermark x, y, w, h in output pixels
+    wm_params: vec4<f32>,       // enabled (0/1), unused x3
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -30,6 +33,7 @@ struct Uniforms {
 @group(0) @binding(4) var hud_tex: texture_2d<f32>;
 @group(0) @binding(5) var backdrop_tex: texture_2d<f32>;
 @group(0) @binding(6) var caption_tex: texture_2d<f32>;
+@group(0) @binding(7) var watermark_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -165,8 +169,10 @@ fn camera_at(f: f32) -> Camera {
     return cam;
 }
 
+// The camera works inside the reframe crop; the crop then maps onto the source texture.
 fn source_uv(local_uv: vec2<f32>, cam: Camera) -> vec2<f32> {
-    return clamp((local_uv - vec2<f32>(0.5)) / cam.scale + cam.focus, vec2<f32>(0.0), vec2<f32>(1.0));
+    let in_view = clamp((local_uv - vec2<f32>(0.5)) / cam.scale + cam.focus, vec2<f32>(0.0), vec2<f32>(1.0));
+    return u.view_rect.xy + in_view * u.view_rect.zw;
 }
 
 // 9-tap bilinear-optimized Catmull-Rom bicubic filter for razor-sharp zoomed UI & code text.
@@ -214,7 +220,8 @@ fn sample_screen_zoomed(local_uv: vec2<f32>, px: vec2<f32>) -> vec3<f32> {
     let base_uv = source_uv(local_uv, camera_at(0.0));
     let uv_open = source_uv(local_uv, camera_at(-0.5 * shutter));
     let uv_close = source_uv(local_uv, camera_at(0.5 * shutter));
-    let streak_px = length((uv_close - uv_open) * max(1.0, u.cam_params.x) * u.frame_rect.zw);
+    let view_size = max(u.view_rect.zw, vec2<f32>(1e-4));
+    let streak_px = length((uv_close - uv_open) / view_size * max(1.0, u.cam_params.x) * u.frame_rect.zw);
     if (streak_px < 0.75) {
         return sample_screen_bicubic(base_uv);
     }
@@ -496,6 +503,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
             let cap = textureSampleLevel(caption_tex, frame_samp, uv, 0.0);
             color = color * (1.0 - cap.a * u.caption_alpha) + cap.rgb * u.caption_alpha;
+        }
+    }
+    if (u.wm_params.x > 0.5) {
+        let wm_uv = (px - u.wm_rect.xy) / max(u.wm_rect.zw, vec2<f32>(1e-4));
+        if (all(wm_uv >= vec2<f32>(0.0)) && all(wm_uv < vec2<f32>(1.0))) {
+            // Straight alpha, uploaded at its exact output size so each pixel maps 1:1.
+            let mark = textureSampleLevel(watermark_tex, frame_samp, wm_uv, 0.0);
+            color = mix(color, mark.rgb, mark.a);
         }
     }
     return vec4<f32>(color, 1.0);
