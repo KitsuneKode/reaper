@@ -366,35 +366,29 @@ fn evaluate_monitor_state(
         return MonitorFrameState::Single(0);
     }
     let find_idx = |name: &str| tracks.iter().position(|t| t.name == name);
-    let dur = (transition_ms.max(1)) as f64;
     let mut active_idx = switches
         .first()
         .and_then(|sw| find_idx(&sw.from_monitor))
         .unwrap_or(0);
-    for sw in switches {
+    for (index, sw) in switches.iter().enumerate() {
         let sw_t = sw.t_ms as f64;
         if source_t_ms < sw_t {
             break;
         }
-        let from_idx = find_idx(&sw.from_monitor).unwrap_or(active_idx);
+        let from_idx = active_idx;
         let to_idx = find_idx(&sw.to_monitor).unwrap_or(active_idx);
-        if source_t_ms < sw_t + dur && from_idx != to_idx {
-            let linear = ((source_t_ms - sw_t) / dur).clamp(0.0, 1.0);
-            let eased = (1.0 - (1.0 - linear).powi(3)) as f32;
-            let from_t = &tracks[from_idx];
-            let to_t = &tracks[to_idx];
-            let from_w = from_t.logical_width.unwrap_or(from_t.width) as f32;
-            let from_h = from_t.logical_height.unwrap_or(from_t.height) as f32;
-            let to_w = to_t.logical_width.unwrap_or(to_t.width) as f32;
-            let to_h = to_t.logical_height.unwrap_or(to_t.height) as f32;
-            let vx = (to_t.x as f32 + to_w * 0.5) - (from_t.x as f32 + from_w * 0.5);
-            let vy = (to_t.y as f32 + to_h * 0.5) - (from_t.y as f32 + from_h * 0.5);
-            let mag = (vx * vx + vy * vy).sqrt();
-            let (dx, dy) = if mag > 1.0 {
-                (vx / mag, vy / mag)
-            } else {
-                (1.0, 0.0)
-            };
+        let duration = switches.get(index + 1).map_or(transition_ms, |next| {
+            transition_ms.min(next.t_ms.saturating_sub(sw.t_ms))
+        }) as f64;
+        if source_t_ms < sw_t + duration && from_idx != to_idx {
+            let linear = (source_t_ms - sw_t) / duration;
+            let eased = reaper_scene::critically_damped_progress(
+                linear,
+                reaper_core::export::MONITOR_SPRING,
+            ) as f32;
+            let (dx, dy) =
+                reaper_core::export::monitor_direction(&tracks[from_idx], &tracks[to_idx]);
+            let (dx, dy) = (dx as f32, dy as f32);
             return MonitorFrameState::Transition {
                 from_idx,
                 to_idx,
@@ -427,10 +421,14 @@ fn blend_slide_crossfade(
     }
     out.resize(len, 0);
     let p = progress.clamp(0.0, 1.0);
-    let shift_x_from = (-dx * p * (w as f32) * 0.14).round() as i32;
-    let shift_y_from = (-dy * p * (h as f32) * 0.14).round() as i32;
-    let shift_x_to = (dx * (1.0 - p) * (w as f32) * 0.14).round() as i32;
-    let shift_y_to = (dy * (1.0 - p) * (h as f32) * 0.14).round() as i32;
+    let shift_x_from =
+        (-dx * p * (w as f32) * reaper_core::export::MONITOR_SLIDE as f32).round() as i32;
+    let shift_y_from =
+        (-dy * p * (h as f32) * reaper_core::export::MONITOR_SLIDE as f32).round() as i32;
+    let shift_x_to =
+        (dx * (1.0 - p) * (w as f32) * reaper_core::export::MONITOR_SLIDE as f32).round() as i32;
+    let shift_y_to =
+        (dy * (1.0 - p) * (h as f32) * reaper_core::export::MONITOR_SLIDE as f32).round() as i32;
     let w_i = w as i32;
     let h_i = h as i32;
     let inv = 1.0 - p;
@@ -1473,6 +1471,93 @@ mod tests {
         reaper_core::export::render_with_ffmpeg(proj, &opts, &ff, &never)
             .map_err(anyhow::Error::msg)?;
         Ok((gpu, ff))
+    }
+
+    #[test]
+    fn mixed_dpi_follow_exports_keep_aspect_and_continuous_video() -> Result<()> {
+        let dir = scratch("monitor-follow")?;
+        let make = |name: &str, color, dimensions| -> Result<PathBuf> {
+            let path = dir.0.join(name);
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("color=c={color}:s={dimensions}:r=30:d=2"))
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&path)
+                .status()?;
+            ensure!(status.success(), "synthetic monitor failed");
+            Ok(path)
+        };
+        let first = make("scaled.mp4", "red", "320x200")?;
+        let second = make("unscaled.mp4", "blue", "320x180")?;
+        let mut proj = project(&first, "native", "fit", "custom")?;
+        proj.width = 320;
+        proj.height = 200;
+        proj.watermark = Some(false);
+        proj.telemetry = None;
+        proj.monitor_tracks = vec![
+            MonitorTrack {
+                name: "eDP-1".into(),
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 200,
+                logical_width: Some(240),
+                logical_height: Some(150),
+                video_path: first.to_string_lossy().into_owned(),
+                proxy_path: None,
+                first_frame_offset_ms: None,
+            },
+            MonitorTrack {
+                name: "DP-3".into(),
+                x: 240,
+                y: 0,
+                width: 320,
+                height: 180,
+                logical_width: Some(320),
+                logical_height: Some(180),
+                video_path: second.to_string_lossy().into_owned(),
+                proxy_path: None,
+                first_frame_offset_ms: Some(120),
+            },
+        ];
+        proj.monitor_switches = vec![MonitorSwitch {
+            t_ms: 900,
+            from_monitor: "eDP-1".into(),
+            to_monitor: "DP-3".into(),
+        }];
+        let (gpu, ffmpeg) = export_both(&proj, &dir.0, None)?;
+        for (name, output) in [("gpu", gpu), ("ffmpeg", ffmpeg)] {
+            let size = probe_size(&output)?;
+            let read = |t, x, y| -> Result<[u8; 3]> {
+                let frame = frame_at(&output, t, size)?;
+                Ok(px(&frame, size.0, x, y))
+            };
+            let (x, y) = (size.0 / 2, size.1 / 2);
+            let first = read(0.70, x, y)?;
+            let mixed = read(0.98, x, y)?;
+            let last = read(1.4, x, y)?;
+            let bar = read(1.4, x, 3)?;
+            ensure!(
+                first[0] > 180 && first[2] < 50,
+                "{name} outgoing frame {first:?}"
+            );
+            ensure!(
+                mixed[0] > 30 && mixed[2] > 30,
+                "{name} missing slide blend {mixed:?}"
+            );
+            ensure!(
+                last[2] > 180 && last[0] < 50,
+                "{name} incoming frame {last:?}"
+            );
+            ensure!(bar[2] < 40, "{name} stretched the incoming frame {bar:?}");
+            if let Some(proof) = std::env::var_os("REAPER_MONITOR_PROOF_DIR") {
+                fs::copy(
+                    output,
+                    PathBuf::from(proof).join(format!("{name}-follow.mp4")),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

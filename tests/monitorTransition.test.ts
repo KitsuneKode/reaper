@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_MONITOR_TRANSITION_MS,
-  easeOutCubic,
   hasMonitorTransitions,
   MONITOR_SLIDE,
   type MonitorProject,
   monitorDirection,
   monitorTransitionAt,
 } from "../src/lib/monitorTransition";
+import { springProgress } from "../src/lib/spring";
 import type { MonitorTrack } from "../src/lib/types";
 
 const left: MonitorTrack = {
@@ -44,14 +44,6 @@ const project: MonitorProject = {
 };
 
 describe("monitor transition math", () => {
-  test("cubic ease-out is clamped and front-loaded", () => {
-    expect(easeOutCubic(-1)).toBe(0);
-    expect(easeOutCubic(0)).toBe(0);
-    expect(easeOutCubic(1)).toBe(1);
-    expect(easeOutCubic(2)).toBe(1);
-    expect(easeOutCubic(0.5)).toBeCloseTo(0.875, 6);
-  });
-
   test("direction follows the physical layout between monitor centres", () => {
     const d = monitorDirection(left, right);
     expect(d.x).toBeGreaterThan(0.99);
@@ -86,7 +78,7 @@ describe("monitor transition math", () => {
 
   test("mid-transition slides away from the source and crossfades in the target", () => {
     const f = monitorTransitionAt(project, 1000 + DEFAULT_MONITOR_TRANSITION_MS / 2)!;
-    const e = easeOutCubic(0.5);
+    const e = springProgress(0.5);
     expect(f.progress).toBeCloseTo(0.5, 6);
     const [from, to] = f.layers;
     expect(from!.monitor).toBe("DP-1");

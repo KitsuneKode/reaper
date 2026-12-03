@@ -1,6 +1,6 @@
 use crate::format::{self, LayoutInput, Rect};
 use crate::project::{
-    export_captions_srt, exports_dir, BackdropConfig, CaptionStyle, VideoProject,
+    export_captions_srt, exports_dir, BackdropConfig, CaptionStyle, MonitorTrack, VideoProject,
 };
 use crate::telemetry::{TelemetrySidecar, ZoomKeyframe};
 use serde::{Deserialize, Serialize};
@@ -1574,6 +1574,191 @@ pub fn extract_source_frame(project: &VideoProject, t_ms: u64) -> Result<PathBuf
     }
 }
 
+pub const MONITOR_SLIDE: f64 = 0.14;
+pub const MONITOR_SPRING: f64 = 8.0;
+
+pub fn monitor_direction(from: &MonitorTrack, to: &MonitorTrack) -> (f64, f64) {
+    let centre = |track: &MonitorTrack| {
+        (
+            f64::from(track.x) + f64::from(track.logical_width.unwrap_or(track.width)) / 2.0,
+            f64::from(track.y) + f64::from(track.logical_height.unwrap_or(track.height)) / 2.0,
+        )
+    };
+    let (a, b) = (centre(from), centre(to));
+    let delta = (b.0 - a.0, b.1 - a.1);
+    let length = delta.0.hypot(delta.1);
+    if length > 1e-6 {
+        (delta.0 / length, delta.1 / length)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+#[derive(Debug)]
+struct MonitorPart {
+    from: usize,
+    to: Option<usize>,
+    start: u64,
+    end: u64,
+}
+
+fn monitor_parts(project: &VideoProject, fps: u32) -> Vec<MonitorPart> {
+    let index = |name: &str| {
+        project
+            .monitor_tracks
+            .iter()
+            .position(|monitor| monitor.name == name)
+    };
+    let frame = |ms: u64| ms.saturating_mul(u64::from(fps)).div_ceil(1000);
+    let limit = frame(project.duration_ms.max(project.trim.end_ms));
+    let mut switches: Vec<_> = project
+        .monitor_switches
+        .iter()
+        .filter_map(|change| {
+            Some((
+                change.t_ms,
+                index(&change.from_monitor)?,
+                index(&change.to_monitor)?,
+            ))
+        })
+        .collect();
+    switches.sort_by_key(|switch| switch.0);
+    let mut active = switches.first().map_or(0, |switch| switch.1);
+    let mut next_frame = 0;
+    let mut parts = Vec::new();
+    let mut add = |from, to, start, end| {
+        if end > start {
+            parts.push(MonitorPart {
+                from,
+                to,
+                start,
+                end,
+            });
+        }
+    };
+    for (i, &(ms, _, incoming)) in switches.iter().enumerate() {
+        let start = frame(ms).min(limit);
+        if start >= limit {
+            break;
+        }
+        if incoming == active {
+            continue;
+        }
+        let end_ms = ms.saturating_add(project.monitor_transition_ms);
+        let end_ms = switches
+            .get(i + 1)
+            .map_or(end_ms, |next| end_ms.min(next.0));
+        let end = frame(end_ms).min(limit);
+        add(active, None, next_frame, start);
+        add(active, Some(incoming), start, end);
+        active = incoming;
+        next_frame = end;
+    }
+    add(active, None, next_frame, limit);
+    parts
+}
+
+fn xfade_slide(dx: f64, dy: f64) -> String {
+    // xfade's P runs from one to zero. Match the critically damped Studio spring.
+    let w = MONITOR_SPRING;
+    let norm = 1.0 - (1.0 + w) * (-w).exp();
+    let progress = format!("((1-(1+{w}*(1-P))*exp(-{w}*(1-P)))/{norm:.12})");
+    let x_old = format!("clip(X+{:.9}*W*ld(0),0,W-1)", dx * MONITOR_SLIDE);
+    let y_old = format!("clip(Y+{:.9}*H*ld(0),0,H-1)", dy * MONITOR_SLIDE);
+    let x_new = format!("clip(X-{:.9}*W*(1-ld(0)),0,W-1)", dx * MONITOR_SLIDE);
+    let y_new = format!("clip(Y-{:.9}*H*(1-ld(0)),0,H-1)", dy * MONITOR_SLIDE);
+    let sample = |source, x, y| {
+        format!("if(eq(PLANE,0),{source}0({x},{y}),if(eq(PLANE,1),{source}1({x},{y}),{source}2({x},{y})))")
+    };
+    format!(
+        "st(0,{progress});(1-ld(0))*{}+ld(0)*{}",
+        sample("a", x_old, y_old),
+        sample("b", x_new, y_new)
+    )
+}
+
+fn render_follow_source(
+    project: &VideoProject,
+    fps: u32,
+    output: &Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    let mut cmd = crate::capture::pdeathsig_command("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-y",
+        "-filter_complex_threads",
+        "1",
+    ]);
+    for track in &project.monitor_tracks {
+        cmd.arg("-i").arg(&track.video_path);
+    }
+
+    let to_s = |frame: u64| frame as f64 / f64::from(fps);
+    let (w, h) = (
+        project.width.max(2).next_multiple_of(2),
+        project.height.max(2).next_multiple_of(2),
+    );
+    let parts = monitor_parts(project, fps);
+    let mut graph = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let len = part.end - part.start;
+        let normalize = |index: usize, label: &str| {
+            let offset = project.monitor_tracks[index]
+                .first_frame_offset_ms
+                .unwrap_or_default() as f64
+                / 1000.0;
+            let seek = (to_s(part.start) - offset).max(0.0);
+            let hold = (offset - to_s(part.start)).max(0.0);
+            format!(
+                "[{index}:v]trim=start={seek:.9},setpts=PTS-STARTPTS,\
+                scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,\
+                pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv444p,\
+                tpad=start_duration={hold:.9}:start_mode=clone:stop=-1:stop_mode=clone,\
+                fps={fps}:start_time=0:round=up,trim=end_frame={len},setpts=PTS-STARTPTS[{label}]"
+            )
+        };
+        if let Some(next) = part.to.filter(|_| len >= 2) {
+            graph.push(normalize(part.from, &format!("old{i}")));
+            graph.push(normalize(next, &format!("new{i}")));
+            let (dx, dy) = monitor_direction(
+                &project.monitor_tracks[part.from],
+                &project.monitor_tracks[next],
+            );
+            let expr = xfade_slide(dx, dy);
+            graph.push(format!(
+                "[old{i}][new{i}]xfade=transition=custom:duration={:.9}:offset=0:expr='{expr}',trim=end_frame={len}[part{i}]",
+                to_s(len)
+            ));
+        } else {
+            graph.push(normalize(part.from, &format!("part{i}")));
+        }
+    }
+    if parts.is_empty() {
+        return Err("Follow recording has no frames".into());
+    }
+    let inputs = (0..parts.len())
+        .map(|i| format!("[part{i}]"))
+        .collect::<String>();
+    graph.push(format!("{inputs}concat=n={}:v=1:a=0[follow]", parts.len()));
+
+    let graph_path = output.with_extension("filter");
+    write_private_file(&graph_path, graph.join(";\n").as_bytes())
+        .map_err(|error| format!("could not stage the monitor render plan: {error}"))?;
+    cmd.arg("-/filter_complex")
+        .arg(graph_path)
+        .args(["-map", "[follow]", "-c:v", "ffv1", "-level", "3", "-an"])
+        .arg(output);
+    let result = run_cancellable(&mut cmd, cancel)
+        .map_err(|error| cancelled_or(error, output, "monitor transition render failed"))?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).trim().to_owned());
+    }
+    Ok(())
+}
+
 /// The fallback when no Vulkan worker is installed: one ffmpeg filtergraph with the same
 /// layout, reframe track and mark as the GPU export, writing `tmp_path`.
 pub fn render_with_ffmpeg(
@@ -1583,11 +1768,6 @@ pub fn render_with_ffmpeg(
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    if !project.monitor_switches.is_empty() {
-        return Err(
-            "Exports that switch between monitors need the GPU renderer (reaper-render)".into(),
-        );
-    }
     let assets = prepare_export_assets(project, opts)?;
     let source = Path::new(&project.video_path);
     let owned_mix = crate::project::owned_voiceovers(&project.audio_mix);
@@ -1617,6 +1797,24 @@ pub fn render_with_ffmpeg(
         Some(mix)
     } else {
         None
+    };
+    let followed;
+    let project = if project.monitor_tracks.len() > 1 && !project.monitor_switches.is_empty() {
+        let path = assets.dir.join("monitor-follow.mkv");
+        // Samples stay on the original source clock until the normal edit/export pass.
+        render_follow_source(
+            project,
+            project.fps.max(target_fps(opts)).max(1),
+            &path,
+            cancel,
+        )?;
+        followed = VideoProject {
+            video_path: path.to_string_lossy().into_owned(),
+            ..project.clone()
+        };
+        &followed
+    } else {
+        project
     };
     let args = build_export_args_with_encoder(
         project,
