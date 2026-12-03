@@ -259,6 +259,17 @@ impl CameraRecorder {
         rec.spawn_segment(0).then_some(rec)
     }
 
+    /// True once the running segment's ffmpeg has logged its first frame's time; a paused
+    /// camera counts as started.
+    pub(crate) fn has_first_frame(&self) -> bool {
+        self.running.as_ref().is_none_or(|r| {
+            fs::read_to_string(&r.segment.log)
+                .ok()
+                .and_then(|log| parse_wallclock_start_us(&log))
+                .is_some()
+        })
+    }
+
     pub(crate) fn is_running(&mut self) -> bool {
         self.running
             .as_mut()
