@@ -3,6 +3,7 @@
 @import "tw-animate-css";
 
 @import "./tokens.css";
+@import "../../tokens/key-utilities.css";
 
 @utility no-scrollbar {
   scrollbar-width: none;
@@ -38,91 +39,6 @@
 
 @utility sidebar-off-right {
   right: calc(var(--sidebar-width) * -1);
-}
-
-@utility key {
-  position: relative;
-  isolation: isolate;
-  background-color: transparent;
-  &::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    border-radius: inherit;
-    pointer-events: none;
-    background-color: var(--key-fill);
-    box-shadow: var(--key-shadow);
-    transition:
-      scale var(--dur-base) var(--ease-key),
-      filter var(--dur-base) var(--ease-key),
-      box-shadow var(--dur-base) var(--ease-key);
-  }
-  @media (hover: hover) {
-    &:hover:not(:disabled)::before {
-      filter: var(--key-lit);
-    }
-  }
-  &[aria-expanded="true"]::before {
-    filter: var(--key-lit);
-  }
-  &:active:not(:disabled, [aria-haspopup])::before {
-    scale: 0.985;
-    transition-duration: var(--dur-press);
-  }
-  @media (prefers-reduced-motion: reduce) {
-    &::before {
-      transition: none;
-    }
-    &:active:not(:disabled)::before {
-      scale: 1;
-    }
-  }
-}
-
-@utility key-solid {
-  --key-fill: var(--ink-1);
-  --key-shadow: var(--elev-key);
-  --key-lit: brightness(1.06);
-  color: var(--canvas);
-  :where([data-theme="light"]) & {
-    --key-lit: brightness(1.25);
-  }
-}
-
-@utility key-soft {
-  --key-fill: var(--well);
-  --key-shadow: var(--elev-key-soft);
-  --key-lit: brightness(1.2);
-  color: var(--ink-1);
-  :where([data-theme="light"]) & {
-    --key-fill: var(--card);
-    --key-lit: brightness(0.97);
-  }
-}
-
-@utility key-line {
-  --key-fill: var(--canvas);
-  --key-shadow: var(--elev-key-line);
-  --key-lit: brightness(1.3);
-  color: var(--ink-1);
-  :where([data-theme="light"]) & {
-    --key-lit: brightness(0.97);
-  }
-}
-
-@utility key-accent {
-  --key-fill: var(--primary);
-  --key-shadow: var(--elev-key-accent);
-  --key-lit: brightness(1.1);
-  color: var(--primary-foreground);
-}
-
-@utility key-danger {
-  --key-fill: var(--danger);
-  --key-shadow: var(--elev-key-accent);
-  --key-lit: brightness(1.08);
-  color: var(--primary-foreground);
 }
 
 @font-face {

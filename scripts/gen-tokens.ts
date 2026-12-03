@@ -13,6 +13,8 @@ interface TextStep {
   tracking: string;
 }
 
+type Theme = "dark" | "light";
+
 export interface DesignTokens {
   name: string;
   font: Record<"sans" | "display" | "mono" | "serif", string[]>;
@@ -22,7 +24,12 @@ export interface DesignTokens {
   spring: Record<string, SpringToken>;
   ease: Record<string, [number, number, number, number]>;
   duration: Record<string, number>;
-  color: Record<"dark" | "light", Record<string, string>>;
+  scale: Record<string, number>;
+  color: Record<Theme, Record<string, string>>;
+  /** The brand plate's gradient stops (Ruri and Sumi), shared by the studio and the site. */
+  plate: Record<Theme, Record<string, string>>;
+  /** Per-theme values the shared `key*` utilities read, so they need no theme selectors. */
+  key: Record<Theme, Record<string, string>>;
   semantic: Record<string, string>;
   overlay: string[];
 }
@@ -33,7 +40,11 @@ export const OUTPUTS = {
   css: "src/styles/tokens.css",
   motion: "src/lib/motionTokens.ts",
   overlay: "tokens/overlay-tokens.css",
+  rust: "crates/reaper-overlay/src/tokens_gen.rs",
+  site: "site/app/tokens.css",
 } as const;
+
+export type Output = keyof typeof OUTPUTS;
 
 export function loadTokens(path = `${ROOT}tokens/design-tokens.json`): DesignTokens {
   return JSON.parse(readFileSync(path, "utf8")) as DesignTokens;
@@ -77,6 +88,22 @@ function paletteLines(palette: Record<string, string>): string[] {
   return Object.entries(palette).map(([role, value]) => `--${role}: ${value};`);
 }
 
+/** Everything that changes with the theme: colours, the brand plate and the key utilities' values. */
+function themeLines(t: DesignTokens, theme: Theme): string[] {
+  return [
+    ...paletteLines(t.color[theme]),
+    ...Object.entries(t.plate[theme]).map(([k, v]) => `--brand-plate-${k}: ${v};`),
+    "--brand-plate-ground: var(--stage);",
+    ...Object.entries(t.key[theme]).map(([k, v]) => `--key-${k}: ${v};`),
+  ];
+}
+
+const durationLines = (t: DesignTokens) =>
+  Object.entries(t.duration).map(([k, v]) => `--dur-${k}: ${v}ms;`);
+
+const scaleLines = (t: DesignTokens) =>
+  Object.entries(t.scale).map(([k, v]) => `--scale-${k}: ${v};`);
+
 export function renderCss(t: DesignTokens): string {
   const roles = [...new Set([...Object.keys(t.color.dark), ...Object.keys(t.semantic)])].filter(
     (r) => !isShadow(r),
@@ -111,8 +138,9 @@ export function renderCss(t: DesignTokens): string {
     "--r-shell: 0px;",
     ...Object.entries(t.radius).map(([k, r]) => `--r-${r.role}: var(--radius-${k});`),
     "--radius: var(--radius-lg);",
-    ...Object.entries(t.duration).map(([k, v]) => `--dur-${k}: ${v}ms;`),
+    ...durationLines(t),
     "--dur: var(--dur-base);",
+    ...scaleLines(t),
     ...springs.map((s) => `--dur-${s.name}: ${s.durationMs}ms;`),
   ];
   const semantic = Object.entries(t.semantic).map(([alias, role]) => `--${alias}: var(--${role});`);
@@ -120,15 +148,12 @@ export function renderCss(t: DesignTokens): string {
     '@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));\n',
     block("@theme static", staticTheme),
     block("@theme inline", inlineTheme),
-    block(":root", [
-      "color-scheme: dark;",
-      ...layout,
-      ...paletteLines(t.color.dark),
-      ...semantic,
-    ]),
-    block(':root[data-theme="light"]', ["color-scheme: light;", ...paletteLines(t.color.light)]),
+    block(":root", ["color-scheme: dark;", ...layout, ...themeLines(t, "dark"), ...semantic]),
+    block(':root[data-theme="light"]', ["color-scheme: light;", ...themeLines(t, "light")]),
   ].join("\n");
 }
+
+const tsKey = (k: string) => (/^[a-z]\w*$/.test(k) ? k : JSON.stringify(k));
 
 function constName(name: string) {
   return `SPRING_${name.toUpperCase()}`;
@@ -140,12 +165,15 @@ export function renderMotion(t: DesignTokens): string {
       `export const ${constName(name)} = {\n  type: "spring",\n  stiffness: ${s.stiffness},\n  damping: ${s.damping},\n  mass: ${s.mass},\n} as const;\n`,
   );
   const durations = Object.entries(t.duration)
-    .map(([k, v]) => `  ${k}: ${v / 1000},`)
+    .map(([k, v]) => `  ${tsKey(k)}: ${v / 1000},`)
     .join("\n");
   const eases = Object.entries(t.ease)
-    .map(([k, e]) => `  ${/^[a-z]\w*$/.test(k) ? k : JSON.stringify(k)}: [${e.join(", ")}],`)
+    .map(([k, e]) => `  ${tsKey(k)}: [${e.join(", ")}],`)
     .join("\n");
-  return `${springs.join("\n")}\nexport const DURATION_S = {\n${durations}\n} as const;\n\nexport const EASE = {\n${eases}\n} as const;\n`;
+  const scales = Object.entries(t.scale)
+    .map(([k, v]) => `  ${tsKey(k)}: ${v},`)
+    .join("\n");
+  return `${springs.join("\n")}\nexport const DURATION_S = {\n${durations}\n} as const;\n\nexport const EASE = {\n${eases}\n} as const;\n\nexport const SCALE = {\n${scales}\n} as const;\n`;
 }
 
 type Rgba = [number, number, number, number];
@@ -187,6 +215,104 @@ export function renderOverlay(t: DesignTokens): string {
   return `${lines.join("\n")}\n`;
 }
 
+const snake = (role: string) => role.replaceAll("-", "_");
+const upper = (role: string) => snake(role).toUpperCase();
+const unit = (v: number) => (Math.round((v / 255) * 10000) / 10000).toFixed(4);
+
+/** The overlay's colours and motion as Rust constants, for Cairo code that can't read GTK CSS. */
+export function renderRust(t: DesignTokens): string {
+  const palette = (theme: Theme) =>
+    t.overlay
+      .map((role) => {
+        const [r, g, b, a] = oklchToRgba(t.color[theme][role] ?? "");
+        return `${snake(role)}: TokenRgba { r: ${unit(r)}, g: ${unit(g)}, b: ${unit(b)}, a: ${a.toFixed(2)} },`;
+      })
+      .join("\n");
+  const consts = [
+    ...Object.entries(t.radius).map(([k, r]) => `pub const RADIUS_${upper(k)}: f64 = ${r.px}.0;`),
+    ...Object.entries(t.duration).map(([k, v]) => `pub const DUR_${upper(k)}_MS: u64 = ${v};`),
+    ...Object.entries(t.scale).map(([k, v]) => `pub const SCALE_${upper(k)}: f64 = ${v};`),
+  ];
+  return `//! Generated by scripts/gen-tokens.ts from tokens/design-tokens.json. Do not edit.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenRgba {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenPalette {
+${t.overlay.map((role) => `pub ${snake(role)}: TokenRgba,`).join("\n")}
+}
+
+pub const DARK: TokenPalette = TokenPalette {
+${palette("dark")}
+};
+
+pub const LIGHT: TokenPalette = TokenPalette {
+${palette("light")}
+};
+
+${consts.join("\n")}
+`;
+}
+
+/** The site's copy: the same roles under the system theme, with next/font's Geist variables. */
+export function renderSite(t: DesignTokens): string {
+  const roles = [...new Set([...Object.keys(t.color.dark), ...Object.keys(t.semantic)])].filter(
+    (r) => !r.startsWith("elev-") && !r.endsWith("-ring"),
+  );
+  const springs = Object.entries(t.spring).map(([name, s]) => ({ name, ...springCurve(s) }));
+  return [
+    "/* Generated by scripts/gen-tokens.ts from tokens/design-tokens.json. Do not edit. */\n",
+    block("@theme static", [
+      "--font-*: initial;",
+      "--font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;",
+      "--font-mono: var(--font-geist-mono), ui-monospace, monospace;",
+      ...Object.entries(t.radius).map(([k, r]) => `--radius-${k}: ${r.px}px;`),
+      ...Object.entries(t.ease).map(([k, e]) => `--ease-${k}: cubic-bezier(${e.join(", ")});`),
+      ...springs.map((s) => `--ease-${s.name}: linear(${s.points.join(", ")});`),
+    ]),
+    block("@theme inline", [
+      "--color-*: initial;",
+      "--color-transparent: transparent;",
+      "--color-current: currentColor;",
+      ...roles.map((r) => `--color-${r}: var(--${r});`),
+      "--shadow-*: initial;",
+      ...Object.keys(t.color.dark)
+        .filter((r) => r.startsWith("elev-"))
+        .map((r) => `--shadow-${r.slice(5)}: var(--${r});`),
+    ]),
+    block(":root", [
+      "color-scheme: dark;",
+      ...durationLines(t),
+      ...springs.map((s) => `--dur-${s.name}: ${s.durationMs}ms;`),
+      ...scaleLines(t),
+      ...themeLines(t, "dark"),
+      ...Object.entries(t.semantic).map(([alias, role]) => `--${alias}: var(--${role});`),
+    ]),
+    `@media (prefers-color-scheme: light) {\n${block(":root", [
+      "color-scheme: light;",
+      ...themeLines(t, "light"),
+    ])
+      .split("\n")
+      .map((l) => (l ? `  ${l}` : l))
+      .join("\n")}}\n`,
+  ].join("\n");
+}
+
+function rustfmt(source: string): string {
+  const res = Bun.spawnSync(["rustfmt", "--edition", "2021", "--emit", "stdout"], {
+    cwd: ROOT,
+    stdin: new TextEncoder().encode(source),
+  });
+  if (res.exitCode !== 0) throw new Error(`rustfmt failed: ${res.stderr.toString()}`);
+  return res.stdout.toString();
+}
+
 function formatted(path: string, source: string): string {
   const res = Bun.spawnSync(["bunx", "oxfmt", `--stdin-filepath=${path}`], {
     cwd: ROOT,
@@ -196,17 +322,26 @@ function formatted(path: string, source: string): string {
   return res.stdout.toString();
 }
 
-export function renderAll(t: DesignTokens): Record<keyof typeof OUTPUTS, string> {
+export function renderAll(t: DesignTokens): Record<Output, string> {
   return {
     css: formatted(OUTPUTS.css, renderCss(t)),
     motion: formatted(OUTPUTS.motion, renderMotion(t)),
     overlay: renderOverlay(t),
+    rust: rustfmt(renderRust(t)),
+    site: renderSite(t),
   };
+}
+
+/** Writes the given outputs (all of them by default) and returns their paths. */
+export function writeOutputs(only: Output[] = Object.keys(OUTPUTS) as Output[], t = loadTokens()) {
+  const out = renderAll(t);
+  for (const k of only) writeFileSync(`${ROOT}${OUTPUTS[k]}`, out[k]);
+  return only.map((k) => OUTPUTS[k]);
 }
 
 export function staleOutputs(t = loadTokens()): string[] {
   const out = renderAll(t);
-  return (Object.keys(OUTPUTS) as (keyof typeof OUTPUTS)[]).filter((k) => {
+  return (Object.keys(OUTPUTS) as Output[]).filter((k) => {
     try {
       return readFileSync(`${ROOT}${OUTPUTS[k]}`, "utf8") !== out[k];
     } catch {
@@ -225,10 +360,6 @@ if (import.meta.main) {
       process.exit(1);
     }
   } else {
-    const out = renderAll(t);
-    for (const k of Object.keys(OUTPUTS) as (keyof typeof OUTPUTS)[]) {
-      writeFileSync(`${ROOT}${OUTPUTS[k]}`, out[k]);
-    }
-    console.warn(`Wrote ${Object.values(OUTPUTS).join(", ")}`);
+    console.warn(`Wrote ${writeOutputs(undefined, t).join(", ")}`);
   }
 }
