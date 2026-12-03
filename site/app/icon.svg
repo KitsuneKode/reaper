@@ -1,17 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <style>
-    .ink { fill: #09090b; }
-    .ground { fill: #fafafa; }
-    .blade { fill: none; stroke: #09090b; stroke-width: 1.45; }
-    @media (prefers-color-scheme: dark) {
-      .ink { fill: #f4f4f5; }
-      .ground { fill: #09090b; }
-      .blade { stroke: #f4f4f5; }
-    }
-  </style>
-  <path class="ink" d="M16 0C28.6 0 32 3.4 32 16S28.6 32 16 32 0 28.6 0 16 3.4 0 16 0Z"/>
-  <circle class="ground" cx="16" cy="16" r="10.6"/>
-  <path class="blade" d="M16 11.8Q19.57 8.35 23.58 7.42M19.64 13.9Q24.41 15.27 27.22 18.28M19.64 18.1Q20.84 22.92 19.64 26.86M16 20.2Q12.43 23.65 8.42 24.58M12.36 18.1Q7.59 16.73 4.78 13.72M12.36 13.9Q11.16 9.08 12.36 5.14"/>
-  <path class="ink" d="M16 11.8L19.64 13.9L19.64 18.1L16 20.2L12.36 18.1L12.36 13.9Z"/>
-  <circle cx="16" cy="16" r="2.5" fill="#ff3b30"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Reaper app icon</title>
+  <defs>
+    <linearGradient id="base" x2="0" y2="1">
+      <stop stop-color="#55585f"/>
+      <stop offset=".46" stop-color="#292b30"/>
+      <stop offset="1" stop-color="#0a0b0d"/>
+    </linearGradient>
+    <linearGradient id="face" x2="0" y2="1">
+      <stop stop-color="#292b30"/>
+      <stop offset=".54" stop-color="#16171b"/>
+      <stop offset="1" stop-color="#101115"/>
+    </linearGradient>
+    <linearGradient id="lip" x2="0" y2="1">
+      <stop stop-color="#e6e8eb" stop-opacity=".58"/>
+      <stop offset=".65" stop-color="#a6a9b0" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#0a0b0d" stop-opacity=".8"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx=".5" cy="0" r=".76" gradientTransform="translate(0 .06) scale(1 .68)">
+      <stop stop-color="#6880f8" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#6880f8" stop-opacity="0"/>
+    </radialGradient>
+    <path id="plate" d="M254 27h4c167 0 222 53 222 210v13c0 157-55 210-222 210h-4c-167 0-222-53-222-210v-13c0-157 55-210 222-210Z"/>
+  </defs>
+  <path fill="#0a0b0d" fill-opacity=".16" d="M254 32h4c173 0 232 57 232 226v18c0 169-59 226-232 226h-4C81 502 22 445 22 276v-18C22 89 81 32 254 32Z"/>
+  <path fill="url(#base)" d="M254 24h4c169 0 226 54 226 215v26c0 161-57 215-226 215h-4C85 480 28 426 28 265v-26C28 78 85 24 254 24Z"/>
+  <use href="#plate" fill="url(#face)"/>
+  <use href="#plate" fill="url(#sheen)"/>
+  <use href="#plate" fill="none" stroke="url(#lip)" stroke-width="4"/>
+  <g transform="translate(81 72) scale(3.57)">
+    <path fill="#f8f9fa" d="M53 7C28 5 7 24 7 48c0 23 18 41 42 41 21 0 38-15 42-34l-20 5c-4 7-12 12-22 12-14 0-25-10-25-24 0-13 9-23 23-24Z"/>
+    <circle cx="65" cy="41" r="11" fill="#ff3b30"/>
+  </g>
 </svg>
