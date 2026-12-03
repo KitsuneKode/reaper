@@ -478,6 +478,79 @@ impl TakeAnchor {
     }
 }
 
+/// A take's id and its journal, created exclusively before anything else is written, so
+/// two starts (or two bridges on one data folder) never share a take's files. Until
+/// [`TakeClaim::keep`] the empty journal is removed when the start gives up.
+struct TakeClaim {
+    id: String,
+    journal: PathBuf,
+    kept: bool,
+}
+
+impl TakeClaim {
+    fn new(mdir: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        for _ in 0..8 {
+            let id = new_id("vid");
+            if fs::symlink_metadata(mdir.join(format!("{id}.mp4"))).is_ok() {
+                continue;
+            }
+            let journal = mdir.join(format!("{id}.active.json"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&journal)
+            {
+                Ok(_) => {
+                    return Ok(Self {
+                        id,
+                        journal,
+                        kept: false,
+                    })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot start the take: {e}")),
+            }
+        }
+        Err("cannot start the take: no free take name".into())
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for TakeClaim {
+    fn drop(&mut self) {
+        if !self.kept && fs::metadata(&self.journal).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(&self.journal);
+        }
+    }
+}
+
+/// The file-name stem of an extra monitor's track: its name with anything but ASCII
+/// letters, digits, `-` and `_` replaced, numbered when two names come out the same.
+fn monitor_file_stem(name: &str, used: &mut HashSet<String>) -> String {
+    let base: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut stem = base.clone();
+    let mut n = 2;
+    while !used.insert(stem.clone()) {
+        stem = format!("{base}-{n}");
+        n += 1;
+    }
+    stem
+}
+
 fn now_realtime_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2118,7 +2191,8 @@ impl RecorderController {
                 free as f64 / f64::from(1u32 << 30)
             ));
         }
-        let id = new_id("vid");
+        let claim = TakeClaim::new(&mdir)?;
+        let id = claim.id.clone();
         let video_path = mdir.join(format!("{id}.mp4"));
         let telemetry_path = mdir.join(format!("{id}.kcap.json"));
         let log_path = mdir.join(format!("{id}.gsr.log"));
@@ -2248,6 +2322,7 @@ impl RecorderController {
                 })
         };
         early_journal(0).map_err(|e| format!("cannot journal the take: {e}"))?;
+        claim.keep();
         let stderr_file = match File::create(&log_path) {
             Ok(f) => f,
             Err(e) => {
@@ -2314,21 +2389,12 @@ impl RecorderController {
         {
             let mut silent_opts = opts.clone();
             silent_opts.audio = "none".into();
+            let mut used_stems = HashSet::new();
             for mon in &mons {
                 if primary_monitor_name.as_deref() == Some(mon.name.as_str()) {
                     continue;
                 }
-                let safe_mon: String = mon
-                    .name
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
+                let safe_mon = monitor_file_stem(&mon.name, &mut used_stems);
                 let extra_video = mdir.join(format!("{id}.mon-{safe_mon}.mp4"));
                 let extra_log = mdir.join(format!("{id}.mon-{safe_mon}.gsr.log"));
                 let extra_sock = reaper_runtime_dir().join(format!("gsr-{id}-mon-{safe_mon}.sock"));
@@ -3837,6 +3903,48 @@ mod tests {
             assert!(!args.iter().any(|arg| arg == "-region"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_take_claims_its_name_alone_and_gives_it_back_if_it_never_starts() -> std::io::Result<()> {
+        let base =
+            std::env::temp_dir().join(format!("reaper-claim-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&base)?;
+        let first = TakeClaim::new(&base).map_err(std::io::Error::other)?;
+        let second = TakeClaim::new(&base).map_err(std::io::Error::other)?;
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.id.len(), "vid-".len() + 16);
+        let journal = first.journal.clone();
+        let started = second.journal.clone();
+        assert!(fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&journal)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists));
+        drop(first);
+        assert!(!journal.exists(), "a start that gave up leaves no journal");
+        fs::write(&started, b"{}")?;
+        second.keep();
+        assert!(started.exists(), "a started take keeps its journal");
+        let third = TakeClaim::new(&base).map_err(std::io::Error::other)?;
+        let written = third.journal.clone();
+        fs::write(&written, b"{}")?;
+        drop(third);
+        assert!(
+            written.exists(),
+            "a written journal is never removed by the claim"
+        );
+        fs::remove_dir_all(&base)
+    }
+
+    #[test]
+    fn monitors_whose_names_clean_to_the_same_file_get_their_own() {
+        let mut used = HashSet::new();
+        let stems: Vec<String> = ["DP 1", "DP_1", "DP?1", "HDMI-A-1", "DP_1-2"]
+            .iter()
+            .map(|name| monitor_file_stem(name, &mut used))
+            .collect();
+        assert_eq!(stems, ["DP_1", "DP_1-2", "DP_1-3", "HDMI-A-1", "DP_1-2-2"]);
     }
 
     #[test]

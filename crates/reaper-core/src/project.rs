@@ -829,7 +829,7 @@ pub fn confine_user_file(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, Stri
 }
 
 pub fn new_id(prefix: &str) -> String {
-    let short = &Uuid::new_v4().simple().to_string()[..10];
+    let short = &Uuid::new_v4().simple().to_string()[..16];
     format!("{prefix}-{short}")
 }
 
