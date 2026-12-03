@@ -247,8 +247,8 @@ impl BridgeClient {
         Ok(project_id_of(&resp))
     }
 
-    pub fn toggle_pause(&self) -> Result<BridgeStatus, String> {
-        let resp = self.post_json("/api/record/pause", &serde_json::json!({}))?;
+    pub fn set_paused(&self, paused: bool) -> Result<BridgeStatus, String> {
+        let resp = self.post_json("/api/record/pause", &serde_json::json!({"paused": paused}))?;
         serde_json::from_value(resp).map_err(|e| e.to_string())
     }
 
