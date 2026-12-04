@@ -48,6 +48,8 @@ const WELL_RADIUS: f64 = 10.0;
 const HISTORY_CAP: usize = 200;
 /// Arrow-key nudges of one mark that follow each other this closely are one undo step.
 const NUDGE_BURST: Duration = Duration::from_millis(500);
+/// How long a hint stays in the status pill after it changes.
+const HINT_MS: u64 = 2600;
 
 /// The mark colours the toolbar offers, in shortcut order: the studio's (`MARK_SPEC.colors`).
 pub const SWATCHES: [(&str, Rgba); 6] = [
@@ -2610,9 +2612,11 @@ struct Editor {
     cells: RefCell<Option<Rc<RedactionCells>>>,
     view_cache: RefCell<Option<ViewCache>>,
     status: Label,
+    status_pill: Revealer,
+    last_hint: Cell<&'static str>,
     dims_label: Label,
     zoom_label: Label,
-    status_gen: Cell<u64>,
+    status_gen: Rc<Cell<u64>>,
     tools: Vec<(Tool, Button)>,
     swatches: Vec<DrawingArea>,
     fonts: Vec<(TextFont, Button)>,
@@ -2783,30 +2787,36 @@ impl Editor {
             .map_or(SWATCHES[0].1, |s| s.1)
     }
 
-    fn say(self: &Rc<Self>, text: &str, for_ms: Option<u64>) {
+    /// Shows `text` in the pill over the bottom of the preview, whole at any window width,
+    /// for `for_ms` (or until the next message).
+    fn say(&self, text: &str, for_ms: Option<u64>) {
         self.status.set_text(text);
+        self.status_pill.set_reveal_child(true);
         let generation = self.status_gen.get().wrapping_add(1);
         self.status_gen.set(generation);
         let Some(ms) = for_ms else {
             return;
         };
-        let weak = Rc::downgrade(self);
+        let pill = self.status_pill.downgrade();
+        let gen = Rc::clone(&self.status_gen);
         glib::timeout_add_local_once(Duration::from_millis(ms), move || {
-            if let Some(ed) = weak.upgrade() {
-                if ed.status_gen.get() == generation {
-                    ed.say_hint();
-                }
+            if let Some(pill) = pill.upgrade().filter(|_| gen.get() == generation) {
+                pill.set_reveal_child(false);
             }
         });
     }
 
+    /// The hint for what the pointer will do now, shown briefly when it changes: a new tool,
+    /// a new kind of selection, the editor opening. Drawing mark after mark stays quiet.
     fn say_hint(&self) {
         let hint = match self.selected_shape(|s| matches!(s, Shape::Text { .. })) {
             Some(true) => "F2 edits text · Tab cycles marks · Del removes",
             Some(false) => "Arrows move · Alt+arrows resize · Tab cycles marks",
             None => self.tool.get().hint(),
         };
-        self.status.set_text(hint);
+        if self.last_hint.replace(hint) != hint {
+            self.say(hint, Some(HINT_MS));
+        }
     }
 
     /// The studio's unit for the picture as it will be saved: the crop, once there is one.
@@ -4063,7 +4073,28 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
     canvas.set_content_width(cw.min(320));
     canvas.set_content_height(ch.min(200));
     canvas.set_focusable(true);
-    body.append(&canvas);
+    let status = Label::new(None);
+    status.add_css_class("qa-status");
+    status.set_wrap(true);
+    status.set_wrap_mode(pango::WrapMode::WordChar);
+    status.set_justify(gtk4::Justification::Center);
+    status.set_max_width_chars(64);
+    let status_pill = Revealer::builder()
+        .transition_type(RevealerTransitionType::Crossfade)
+        .transition_duration(160)
+        .child(&status)
+        .reveal_child(false)
+        .halign(Align::Center)
+        .valign(Align::End)
+        .margin_bottom(10)
+        .margin_start(16)
+        .margin_end(16)
+        .can_target(false)
+        .build();
+    let well = Overlay::new();
+    well.set_child(Some(&canvas));
+    well.add_overlay(&status_pill);
+    body.append(&well);
 
     let bar = GtkBox::new(Orientation::Horizontal, 2);
     bar.add_css_class("qa-toolbar");
@@ -4143,12 +4174,9 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
     let (redo_btn, _) = crate::pill_button(Icon::Redo, "Redo", "Ctrl+Shift+Z · Ctrl+Y");
     bar.append(&undo_btn);
     bar.append(&redo_btn);
-    let status = Label::new(None);
-    status.add_css_class("qa-status");
-    status.set_hexpand(true);
-    status.set_halign(Align::End);
-    status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    bar.append(&status);
+    let bar_end = GtkBox::new(Orientation::Horizontal, 0);
+    bar_end.set_hexpand(true);
+    bar.append(&bar_end);
     let apply_btn = chip("Apply crop", "Enter");
     apply_btn.add_css_class("is-accent");
     apply_btn.set_visible(false);
@@ -4217,9 +4245,11 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         cells: RefCell::new(None),
         view_cache: RefCell::new(None),
         status,
+        status_pill,
+        last_hint: Cell::new(""),
         dims_label,
         zoom_label,
-        status_gen: Cell::new(0),
+        status_gen: Rc::new(Cell::new(0)),
         tools,
         swatches,
         fonts,
