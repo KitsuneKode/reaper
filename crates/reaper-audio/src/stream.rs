@@ -880,18 +880,23 @@ impl MusicLoop {
 pub(crate) struct Ducker {
     env: f32,
     gain: f32,
-}
-
-impl Default for Ducker {
-    fn default() -> Self {
-        Self {
-            env: 0.0,
-            gain: 1.0,
-        }
-    }
+    floor: f32,
+    atk: f32,
+    rel: f32,
 }
 
 impl Ducker {
+    pub(crate) fn new(shape: crate::DuckShape) -> Self {
+        let coeff = |ms: f32| (-1.0f32 / (ms / 1000.0 * SAMPLE_RATE as f32)).exp();
+        Self {
+            env: 0.0,
+            gain: 1.0,
+            floor: 10.0f32.powf(shape.depth_db / 20.0),
+            atk: coeff(shape.attack_ms),
+            rel: coeff(shape.release_ms),
+        }
+    }
+
     /// Adds `music` (as long as `mix`) under `mix`, ducked by `voice` when given.
     pub(crate) fn process(
         &mut self,
@@ -901,16 +906,17 @@ impl Ducker {
         music_gain: f32,
     ) {
         let thresh = 10.0f32.powf(-32.0 / 20.0);
-        let duck_floor = 10.0f32.powf(-12.0 / 20.0);
-        let atk = (-1.0f32 / (0.150 * SAMPLE_RATE as f32)).exp();
-        let rel = (-1.0f32 / (0.600 * SAMPLE_RATE as f32)).exp();
         let frames = mix.len() / CHANNELS;
         for i in 0..frames {
             if let Some(v) = voice.and_then(|v| v.get(i * CHANNELS..i * CHANNELS + 2)) {
                 let level = v[0].abs().max(v[1].abs());
                 self.env = 0.995 * self.env + 0.005 * level;
-                let target = if self.env > thresh { duck_floor } else { 1.0 };
-                let c = if target < self.gain { atk } else { rel };
+                let target = if self.env > thresh { self.floor } else { 1.0 };
+                let c = if target < self.gain {
+                    self.atk
+                } else {
+                    self.rel
+                };
                 self.gain = c * self.gain + (1.0 - c) * target;
             }
             let g = music_gain * self.gain;

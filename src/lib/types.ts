@@ -312,6 +312,18 @@ export interface AudioMixConfig {
   voiceovers?: VoiceOverClip[];
   voiceover_mute?: boolean;
   voiceover_solo?: boolean;
+  /** How far auto-duck lowers the music while someone talks, in dB. */
+  duck_depth_db?: number;
+  /** How long the music takes to dip once speech starts, in ms. */
+  duck_attack_ms?: number;
+  /** How long the music takes to come back after speech stops, in ms. */
+  duck_release_ms?: number;
+}
+
+/** What a rendered mix measured: EBU R128 integrated loudness and true peak. */
+export interface MixLoudness {
+  integrated_lufs: number;
+  true_peak_dbtp: number | null;
 }
 
 /**

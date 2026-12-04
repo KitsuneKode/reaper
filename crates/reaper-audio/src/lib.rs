@@ -47,6 +47,76 @@ pub struct AudioMixConfig {
     pub voiceover_mute: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub voiceover_solo: bool,
+    /// How far auto-duck lowers the music while someone talks, in dB.
+    #[serde(default = "default_duck_depth_db")]
+    pub duck_depth_db: f32,
+    /// How long the music takes to dip once speech starts, in ms.
+    #[serde(default = "default_duck_attack_ms")]
+    pub duck_attack_ms: f32,
+    /// How long the music takes to come back after speech stops, in ms.
+    #[serde(default = "default_duck_release_ms")]
+    pub duck_release_ms: f32,
+}
+
+/// The shape of auto-duck, clamped to what the Studio offers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuckShape {
+    pub depth_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+}
+
+impl Default for DuckShape {
+    fn default() -> Self {
+        Self {
+            depth_db: default_duck_depth_db(),
+            attack_ms: default_duck_attack_ms(),
+            release_ms: default_duck_release_ms(),
+        }
+    }
+}
+
+impl DuckShape {
+    pub const DEPTH_DB: (f32, f32) = (-24.0, -3.0);
+    pub const ATTACK_MS: (f32, f32) = (20.0, 400.0);
+    pub const RELEASE_MS: (f32, f32) = (100.0, 2000.0);
+
+    fn clamped(v: f32, (lo, hi): (f32, f32), fallback: f32) -> f32 {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            fallback
+        }
+    }
+}
+
+/// What the finished mix measures: EBU R128 integrated loudness and true peak. Both are
+/// negative infinity for a mix too short or too quiet to measure.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct MixLoudness {
+    pub integrated_lufs: f64,
+    pub true_peak_dbtp: f64,
+}
+
+impl MixLoudness {
+    const UNMEASURED: Self = Self {
+        integrated_lufs: f64::NEG_INFINITY,
+        true_peak_dbtp: f64::NEG_INFINITY,
+    };
+
+    fn from_meter(meter: &EbuR128) -> Self {
+        let peak = (0..CHANNELS as u32)
+            .filter_map(|ch| meter.true_peak(ch).ok())
+            .fold(0.0f64, f64::max);
+        Self {
+            integrated_lufs: meter.loudness_global().unwrap_or(f64::NEG_INFINITY),
+            true_peak_dbtp: if peak > 0.0 {
+                20.0 * peak.log10()
+            } else {
+                f64::NEG_INFINITY
+            },
+        }
+    }
 }
 
 /// How a take's `start_ms` reaches the output clock.
@@ -94,6 +164,20 @@ impl VoiceOverClip {
 }
 
 impl AudioMixConfig {
+    /// Auto-duck's depth, attack and release, kept inside the ranges the Studio offers.
+    pub fn duck_shape(&self) -> DuckShape {
+        let d = DuckShape::default();
+        DuckShape {
+            depth_db: DuckShape::clamped(self.duck_depth_db, DuckShape::DEPTH_DB, d.depth_db),
+            attack_ms: DuckShape::clamped(self.duck_attack_ms, DuckShape::ATTACK_MS, d.attack_ms),
+            release_ms: DuckShape::clamped(
+                self.duck_release_ms,
+                DuckShape::RELEASE_MS,
+                d.release_ms,
+            ),
+        }
+    }
+
     /// Whether any narration reaches the mix, honouring the track mute.
     pub fn narration_audible(&self) -> bool {
         !self.voiceover_mute && self.voiceovers.iter().any(VoiceOverClip::is_audible)
@@ -118,6 +202,15 @@ fn default_gain() -> f32 {
 fn default_music_gain() -> f32 {
     0.25
 }
+fn default_duck_depth_db() -> f32 {
+    -12.0
+}
+fn default_duck_attack_ms() -> f32 {
+    150.0
+}
+fn default_duck_release_ms() -> f32 {
+    600.0
+}
 
 impl Default for AudioMixConfig {
     fn default() -> Self {
@@ -134,6 +227,9 @@ impl Default for AudioMixConfig {
             voiceovers: Vec::new(),
             voiceover_mute: false,
             voiceover_solo: false,
+            duck_depth_db: default_duck_depth_db(),
+            duck_attack_ms: default_duck_attack_ms(),
+            duck_release_ms: default_duck_release_ms(),
         }
     }
 }
@@ -198,14 +294,15 @@ pub fn assemble_edl_audio(source_interleaved: &[f32], edl: &EditDecisionList) ->
 }
 
 /// Music under the mix, whole-buffer: looped with [`stream::loop_seam`] at every repeat,
-/// faded out over the last 1.5 s, and ducked (-12 dB when voice RMS > -32 dBFS). The
-/// reference the streamed mix is checked against.
+/// faded out over the last 1.5 s, and ducked by `shape` while the voice is above -32 dBFS.
+/// The reference the streamed mix is checked against.
 pub fn mix_with_ducked_music(
     voice_and_sys: &mut [f32],
     voice_detector: &[f32],
     music_loop: &[f32],
     music_gain: f32,
     auto_duck: bool,
+    shape: DuckShape,
 ) {
     let track = &music_loop[..music_loop.len() / CHANNELS * CHANNELS];
     let track_frames = track.len() / CHANNELS;
@@ -230,7 +327,7 @@ pub fn mix_with_ducked_music(
     stream::music_end_fade(&mut music, 0, frames);
     let voice =
         (auto_duck && voice_detector.len() >= voice_and_sys.len()).then_some(voice_detector);
-    Ducker::default().process(voice_and_sys, voice, &music, music_gain);
+    Ducker::new(shape).process(voice_and_sys, voice, &music, music_gain);
 }
 
 /// ITU-R BS.1770-4 / EBU R128 loudness normalization to `target_lufs` + `-1.0 dBTP` ceiling.
@@ -505,7 +602,7 @@ pub fn render_studio_mix(
     edl: &EditDecisionList,
     cfg: &AudioMixConfig,
     out_opus: &Path,
-) -> Result<f64> {
+) -> Result<MixLoudness> {
     render_studio_mix_with_tracks(video_path, edl, cfg, &[], out_opus)
 }
 
@@ -516,12 +613,12 @@ pub fn render_studio_mix_with_tracks(
     cfg: &AudioMixConfig,
     audio_tracks: &[String],
     out_opus: &Path,
-) -> Result<f64> {
+) -> Result<MixLoudness> {
     let never = AtomicBool::new(false);
     render_studio_mix_cancellable(video_path, edl, cfg, audio_tracks, out_opus, &never)
 }
 
-/// Renders the Studio audio mix a block at a time and returns its loudness in LUFS. It
+/// Renders the Studio audio mix a block at a time and returns what it measures. It
 /// stops with [`MIX_CANCELLED`] soon after `cancel` is set, and every ffmpeg it started is
 /// reaped on the way out.
 pub fn render_studio_mix_cancellable(
@@ -531,7 +628,7 @@ pub fn render_studio_mix_cancellable(
     audio_tracks: &[String],
     out_opus: &Path,
     cancel: &AtomicBool,
-) -> Result<f64> {
+) -> Result<MixLoudness> {
     let scratch = out_opus
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -563,7 +660,8 @@ type Sink<'a> = &'a mut dyn FnMut(&[f32]) -> Result<()>;
 
 /// The finished mix in blocks to `sink`. Loudness takes two passes: the first measures
 /// the mix while parking it in an unlinked file in `scratch`, the second reads it back
-/// with the gain and the -1 dBTP ceiling applied.
+/// with the gain and the -1 dBTP ceiling applied. Without normalising, one pass meters
+/// the mix on its way to `sink`.
 fn mix_pcm(
     video_path: &Path,
     edl: &EditDecisionList,
@@ -572,10 +670,20 @@ fn mix_pcm(
     scratch: &Path,
     cancel: &AtomicBool,
     sink: Sink<'_>,
-) -> Result<f64> {
+) -> Result<MixLoudness> {
     if !cfg.normalize_lufs {
-        mix_blocks(video_path, edl, cfg, audio_tracks, cancel, sink)?;
-        return Ok(f64::NEG_INFINITY);
+        let mut meter = loudness_meter()?;
+        let mut frames = 0usize;
+        mix_blocks(video_path, edl, cfg, audio_tracks, cancel, &mut |block| {
+            meter.add_frames_f32(block)?;
+            frames += block.len() / CHANNELS;
+            sink(block)
+        })?;
+        return Ok(if frames >= 1024 {
+            MixLoudness::from_meter(&meter)
+        } else {
+            MixLoudness::UNMEASURED
+        });
     }
     let mut parked = scratch_file(scratch)?;
     let mut meter =
@@ -596,8 +704,7 @@ fn mix_pcm(
         10.0f32.powf((delta_db / 20.0) as f32)
     });
     let ceiling = 10.0f32.powf(-1.0 / 20.0);
-    let mut after = EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I)
-        .context("failed to init post-norm EbuR128")?;
+    let mut after = loudness_meter()?;
     let mut reader = PcmReader::new(&parked, CHANNELS);
     let mut block = Vec::with_capacity(BLOCK_FRAMES * CHANNELS);
     loop {
@@ -625,9 +732,18 @@ fn mix_pcm(
         }
     }
     if !measured {
-        return Ok(f64::NEG_INFINITY);
+        return Ok(MixLoudness::UNMEASURED);
     }
-    Ok(after.loudness_global().unwrap_or(integrated))
+    let got = MixLoudness::from_meter(&after);
+    Ok(MixLoudness {
+        integrated_lufs: after.loudness_global().unwrap_or(integrated),
+        ..got
+    })
+}
+
+fn loudness_meter() -> Result<EbuR128> {
+    EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I | Mode::TRUE_PEAK)
+        .context("failed to init EbuR128")
 }
 
 /// A private file in `dir` with no name, so it is gone when the mix ends however it ends.
@@ -709,7 +825,7 @@ fn mix_blocks(
         music_path: cfg.music_path.clone().unwrap_or_default(),
         music_gain: cfg.music_gain,
         duck: has_music && cfg.auto_duck_music,
-        ducker: Ducker::default(),
+        ducker: Ducker::new(cfg.duck_shape()),
         cancel,
     };
     if bed.is_silent() {
@@ -1093,7 +1209,7 @@ mod tests {
         edl: &EditDecisionList,
         cfg: &AudioMixConfig,
         audio_tracks: &[String],
-    ) -> Result<(Vec<f32>, f64)> {
+    ) -> Result<(Vec<f32>, MixLoudness)> {
         let solo = cfg.voiceover_solo;
         let has_music = !solo
             && cfg.music_gain > 0.0
@@ -1194,18 +1310,28 @@ mod tests {
                     &music_pcm,
                     cfg.music_gain,
                     cfg.auto_duck_music,
+                    cfg.duck_shape(),
                 );
             }
         }
         drop(detector);
 
         let final_lufs = if cfg.normalize_lufs {
-            normalize_ebu_r128(&mut mixed, cfg.target_lufs)?
+            Some(normalize_ebu_r128(&mut mixed, cfg.target_lufs)?)
         } else {
-            f64::NEG_INFINITY
+            None
         };
-
-        Ok((mixed, final_lufs))
+        if mixed.len() < CHANNELS * 1024 {
+            return Ok((mixed, MixLoudness::UNMEASURED));
+        }
+        let mut meter = loudness_meter()?;
+        meter.add_frames_f32(&mixed)?;
+        let measured = MixLoudness::from_meter(&meter);
+        let loudness = MixLoudness {
+            integrated_lufs: final_lufs.unwrap_or(measured.integrated_lufs),
+            ..measured
+        };
+        Ok((mixed, loudness))
     }
 
     impl Drop for AudioFixture {
@@ -1240,7 +1366,7 @@ mod tests {
         cfg: &AudioMixConfig,
         tracks: &[String],
         scratch: &Path,
-    ) -> Result<(Vec<f32>, f64)> {
+    ) -> Result<(Vec<f32>, MixLoudness)> {
         let mut pcm = Vec::new();
         let never = AtomicBool::new(false);
         let lufs = mix_pcm(video, edl, cfg, tracks, scratch, &never, &mut |b| {
@@ -1314,6 +1440,17 @@ mod tests {
                 roles.clone(),
             ),
             (
+                "a deep, quick duck",
+                EditDecisionList::build(0, 8_000, &cuts, 1.0),
+                AudioMixConfig {
+                    duck_depth_db: -20.0,
+                    duck_attack_ms: 40.0,
+                    duck_release_ms: 250.0,
+                    ..full.clone()
+                },
+                roles.clone(),
+            ),
+            (
                 "2x, no normalize, legacy roles",
                 EditDecisionList::build(500, 7_500, &cuts, 2.0),
                 AudioMixConfig {
@@ -1329,9 +1466,83 @@ mod tests {
             assert_eq!(got.len(), want.len(), "{name}: length");
             let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
             assert_eq!(differ, 0, "{name}: samples differ");
-            assert_eq!(got_lufs.to_bits(), want_lufs.to_bits(), "{name}: loudness");
+            assert_eq!(
+                got_lufs.integrated_lufs.to_bits(),
+                want_lufs.integrated_lufs.to_bits(),
+                "{name}: loudness"
+            );
+            assert_eq!(
+                got_lufs.true_peak_dbtp.to_bits(),
+                want_lufs.true_peak_dbtp.to_bits(),
+                "{name}: true peak"
+            );
+            assert!(got_lufs.integrated_lufs.is_finite(), "{name}: measured");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_mix_saved_before_duck_settings_ducks_as_it_always_did() {
+        let cfg: AudioMixConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.duck_shape(), DuckShape::default());
+        assert_eq!(
+            DuckShape::default(),
+            DuckShape {
+                depth_db: -12.0,
+                attack_ms: 150.0,
+                release_ms: 600.0
+            }
+        );
+        let wild = AudioMixConfig {
+            duck_depth_db: f32::NAN,
+            duck_attack_ms: 0.0,
+            duck_release_ms: 1e9,
+            ..AudioMixConfig::default()
+        };
+        assert_eq!(
+            wild.duck_shape(),
+            DuckShape {
+                depth_db: -12.0,
+                attack_ms: 20.0,
+                release_ms: 2000.0
+            }
+        );
+    }
+
+    #[test]
+    fn the_duck_settles_at_its_depth_and_takes_its_attack_to_get_there() {
+        let secs = 2;
+        let frames = secs * SAMPLE_RATE as usize;
+        let voice = vec![0.5f32; frames * CHANNELS];
+        let music = vec![1.0f32; frames * CHANNELS];
+        let level = |shape: DuckShape, at_ms: usize| {
+            let mut mix = vec![0.0f32; frames * CHANNELS];
+            stream::Ducker::new(shape).process(&mut mix, Some(&voice), &music, 1.0);
+            mix[at_ms * 48 * CHANNELS]
+        };
+        for depth in [-6.0f32, -12.0, -20.0] {
+            let shape = DuckShape {
+                depth_db: depth,
+                ..DuckShape::default()
+            };
+            let settled = 20.0 * level(shape, 1900).log10();
+            assert!(
+                (settled - depth).abs() < 0.1,
+                "{depth} dB settled at {settled}"
+            );
+        }
+        let quick = DuckShape {
+            attack_ms: 40.0,
+            ..DuckShape::default()
+        };
+        let slow = DuckShape {
+            attack_ms: 400.0,
+            ..DuckShape::default()
+        };
+        assert!(
+            level(quick, 200) < level(slow, 200),
+            "a short attack dips sooner"
+        );
     }
 
     #[test]
@@ -1339,7 +1550,7 @@ mod tests {
         let frames = 200_000;
         let track = vec![1.0f32; (frames + 1) * CHANNELS];
         let mut mix = vec![0.0f32; frames * CHANNELS];
-        mix_with_ducked_music(&mut mix, &[], &track, 1.0, false);
+        mix_with_ducked_music(&mut mix, &[], &track, 1.0, false, DuckShape::default());
         let at = |i: usize| mix[i * CHANNELS];
         let start = frames - stream::MUSIC_FADE_OUT_FRAMES;
         assert_eq!(at(start - 1), 1.0, "full level before the fade");
@@ -1371,7 +1582,7 @@ mod tests {
             .collect();
         let frames = 3 * track_frames;
         let mut mix = vec![0.0f32; (frames + stream::MUSIC_FADE_OUT_FRAMES) * CHANNELS];
-        mix_with_ducked_music(&mut mix, &[], &track, 1.0, false);
+        mix_with_ducked_music(&mut mix, &[], &track, 1.0, false, DuckShape::default());
         let xfade = stream::LOOP_XFADE_FRAMES;
         let sample = |pos: usize, ch: usize| track[pos * CHANNELS + ch];
         for ch in 0..CHANNELS {
@@ -1405,7 +1616,7 @@ mod tests {
         );
         let short = vec![0.25f32; 4_000 * CHANNELS];
         let mut mix = vec![0.0f32; (9_000 + stream::MUSIC_FADE_OUT_FRAMES) * CHANNELS];
-        mix_with_ducked_music(&mut mix, &[], &short, 1.0, false);
+        mix_with_ducked_music(&mut mix, &[], &short, 1.0, false, DuckShape::default());
         let quarter = stream::loop_seam(0.25, 0.25, 999, 1_000);
         assert_eq!(
             mix[(4_000 + 999) * CHANNELS],

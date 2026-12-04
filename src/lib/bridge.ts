@@ -219,7 +219,12 @@ export async function fetchProjectTelemetry(projectId: string): Promise<Telemetr
 export async function renderAudioMixRemote(
   projectId: string,
   config: import("./types").AudioMixConfig,
-): Promise<{ preview_audio_path: string | null; lufs: number | null; revision?: number }> {
+): Promise<{
+  preview_audio_path: string | null;
+  lufs: number | null;
+  loudness?: import("./types").MixLoudness | null;
+  revision?: number;
+}> {
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/audio-mix`, {
     method: "POST",
     body: JSON.stringify(config),

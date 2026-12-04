@@ -13,6 +13,7 @@ import {
   DEFAULT_CAPTION_STYLE,
 } from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+import { DuckControls, formatLevel, MixReadout } from "./MixMastering";
 import { TranscriptPanel } from "./TranscriptPanel";
 import { retimeCueText } from "../../../lib/captionText";
 import type { CaptionCue } from "../../../lib/types";
@@ -222,14 +223,25 @@ function MusicGroup({ view, edits }: InspectorContext) {
         disabled={!name}
         onChange={(v) => edits.updateAudioMix({ auto_duck_music: v })}
       />
+      {name && mix.auto_duck_music && <DuckControls mix={mix} onChange={edits.updateAudioMix} />}
       {name && <p className="insp-note">Master the studio mix below to hear it in the preview.</p>}
     </InspectorGroup>
   );
 }
 
-function StudioMixGroup({ tasks }: InspectorContext) {
+function StudioMixGroup({ project, tasks, monitor }: InspectorContext) {
+  const last = tasks.mixLoudness;
+  const current = Boolean(project.preview_audio_path) && last?.path === project.preview_audio_path;
+  const loudness = current ? (last?.loudness ?? null) : null;
   return (
-    <InspectorGroup title="Studio mix">
+    <InspectorGroup
+      title="Studio mix"
+      aside={
+        loudness ? (
+          <InspNum strong>{formatLevel(loudness.integrated_lufs, "LUFS")}</InspNum>
+        ) : undefined
+      }
+    >
       <p className="insp-note">
         Render a mastered preview with the chain above. Export uses the same mix.
       </p>
@@ -246,6 +258,7 @@ function StudioMixGroup({ tasks }: InspectorContext) {
         )}
         {tasks.mixing ? "Mastering…" : "Master studio mix"}
       </Button>
+      <MixReadout loudness={loudness} monitor={monitor} />
     </InspectorGroup>
   );
 }

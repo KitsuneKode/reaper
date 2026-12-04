@@ -2587,14 +2587,14 @@ fn audio_mix(
     let temp = media.join(format!(".{name}"));
     let output = media.join(name);
     let owned = reaper_core::project::owned_voiceovers(cfg);
-    let lufs = match reaper_audio::render_studio_mix_with_tracks(
+    let loudness = match reaper_audio::render_studio_mix_with_tracks(
         Path::new(&video.video_path),
         &edl,
         &owned,
         &video.audio_tracks,
         &temp,
     ) {
-        Ok(lufs) => lufs,
+        Ok(loudness) => loudness,
         Err(e) => {
             let _ = fs::remove_file(&temp);
             return json_response(
@@ -2624,10 +2624,19 @@ fn audio_mix(
         &serde_json::json!({
             "preview_audio_path": output,
             "revision": revision,
-            "lufs": lufs.is_finite().then_some(lufs),
+            "lufs": finite(loudness.integrated_lufs),
+            "loudness": finite(loudness.integrated_lufs).map(|lufs| serde_json::json!({
+                "integrated_lufs": lufs,
+                "true_peak_dbtp": finite(loudness.true_peak_dbtp),
+            })),
         }),
         origin,
     )
+}
+
+/// A measurement rounded to a tenth, or nothing when there was none.
+fn finite(v: f64) -> Option<f64> {
+    v.is_finite().then(|| (v * 10.0).round() / 10.0)
 }
 
 fn handle_request(mut req: Request, state: Arc<BridgeState>) {

@@ -6,9 +6,17 @@ import { demoPeaks, type FilmSprite, loadFilmstrip, loadPeaks, videoSources } fr
 
 const previewRequested = new Set<string>();
 
+/**
+ * What the preview plays. `mixAudioSrc` is what is heard: the mastered mix, or nothing while
+ * the Raw monitor is on so the recording's own sound plays.
+ */
 export function useVideoSources(project: VideoProject, quality: PreviewQuality) {
   const [mixRev, setMixRev] = useState(0);
-  const bumpMix = useCallback(() => setMixRev((r) => r + 1), []);
+  const [rawMonitor, setRawMonitor] = useState(false);
+  const bumpMix = useCallback(() => {
+    setMixRev((r) => r + 1);
+    setRawMonitor(false);
+  }, []);
   const { id } = project;
   const needsPreview = !project.demo_mode && Boolean(project.webcam_path) && !project.preview_video;
   useEffect(() => {
@@ -16,7 +24,15 @@ export function useVideoSources(project: VideoProject, quality: PreviewQuality) 
     previewRequested.add(id);
     void requestPreviewVideo(id).catch(() => previewRequested.delete(id));
   }, [id, needsPreview]);
-  return { ...videoSources(project, mixRev, quality), bumpMix };
+  const src = videoSources(project, mixRev, quality);
+  return {
+    ...src,
+    mixAudioSrc: rawMonitor ? null : src.mixAudioSrc,
+    masteredMix: Boolean(src.mixAudioSrc),
+    rawMonitor,
+    setRawMonitor,
+    bumpMix,
+  };
 }
 
 export function useVideoAssets(project: VideoProject, videoSrc: string | null) {

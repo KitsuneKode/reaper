@@ -138,6 +138,11 @@ export function VideoEditor({
     [projectRef, updateProject],
   );
   const { filmstrip, peaks } = assets;
+  const { masteredMix, rawMonitor, setRawMonitor } = sources;
+  const monitor = useMemo(
+    () => ({ mastered: masteredMix, raw: rawMonitor, setRaw: setRawMonitor }),
+    [masteredMix, rawMonitor, setRawMonitor],
+  );
   const inspectorContext = useMemo(
     () => ({
       project,
@@ -152,6 +157,7 @@ export function VideoEditor({
       onFormat,
       safeArea,
       onSafeArea,
+      monitor,
     }),
     [
       project,
@@ -166,6 +172,7 @@ export function VideoEditor({
       onFormat,
       safeArea,
       onSafeArea,
+      monitor,
     ],
   );
 

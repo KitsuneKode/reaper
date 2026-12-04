@@ -23,6 +23,14 @@ export interface InspectorContext {
   onFormat: (format: FormatPreset) => void;
   safeArea: boolean;
   onSafeArea: (visible: boolean) => void;
+  monitor: MixMonitor;
+}
+
+/** Whether a mastered mix exists and whether the preview plays it or the raw recording. */
+export interface MixMonitor {
+  mastered: boolean;
+  raw: boolean;
+  setRaw: (raw: boolean) => void;
 }
 
 export function InspectorGroup({

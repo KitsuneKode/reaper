@@ -9,7 +9,12 @@ import {
 import { errorText } from "../../lib/dom";
 import { DEMO_SILENCES } from "../../lib/presets";
 import { buildSubtitles, type SubtitleFormat, subtitleEntries } from "../../lib/subtitles";
-import { type CaptionCue, DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
+import {
+  type CaptionCue,
+  DEFAULT_AUDIO_MIX,
+  type MixLoudness,
+  type VideoProject,
+} from "../../lib/types";
 import type { EditorNote } from "./ExportControls";
 import { uniqueCuts } from "./projectEdits";
 import type { UpdateProject } from "./useVideoHistory";
@@ -78,6 +83,10 @@ function downloadText(filename: string, content: string, mime: string) {
 export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: TaskDeps) {
   const [analyzing, setAnalyzing] = useState(false);
   const [mixing, setMixing] = useState(false);
+  const [mixLoudness, setMixLoudness] = useState<{
+    path: string | null;
+    loudness: MixLoudness | null;
+  } | null>(null);
   const [transcribing, setTranscribing] = useState(false);
   const [captionDraft, setCaptionDraft] = useState<{
     projectId: string;
@@ -183,6 +192,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
         ...(typeof res.revision === "number" ? { revision: res.revision } : {}),
       });
       bumpMix();
+      setMixLoudness({ path: res.preview_audio_path, loudness: res.loudness ?? null });
       const lufs = typeof res.lufs === "number" ? ` · ${res.lufs.toFixed(1)} LUFS` : "";
       showNote({ text: `Studio audio mix ready${lufs}` });
     } catch (err) {
@@ -270,6 +280,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     () => ({
       analyzing,
       mixing,
+      mixLoudness,
       transcribing,
       backdropBusy,
       detectSilences,
@@ -285,6 +296,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     [
       analyzing,
       mixing,
+      mixLoudness,
       transcribing,
       backdropBusy,
       detectSilences,
