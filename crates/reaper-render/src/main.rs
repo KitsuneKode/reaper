@@ -1031,6 +1031,7 @@ fn run() -> Result<()> {
             v
         }
     };
+    proj.check_reader().map_err(anyhow::Error::msg)?;
 
     render_video_gpu(
         &proj,

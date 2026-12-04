@@ -3877,6 +3877,8 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         telemetry: None,
                         format: None,
                         watermark: None,
+                        min_reader: 0,
+                        extra: serde_json::Map::new(),
                     };
                     if spec.auto_cut {
                         if let Ok(rep) = analyze_video_project(&proj, &AnalyzeOptions::default()) {

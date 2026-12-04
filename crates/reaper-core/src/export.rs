@@ -1416,6 +1416,7 @@ where
 {
     use std::sync::atomic::Ordering;
 
+    project.check_reader()?;
     if !Path::new(&project.video_path).exists() {
         return Err("source video file does not exist on disk".into());
     }
@@ -2305,6 +2306,8 @@ mod tests {
             telemetry: None,
             format: None,
             watermark: None,
+            min_reader: 0,
+            extra: serde_json::Map::new(),
         };
         let opts = ExportOptions {
             preset: ExportPreset::Sharp,
@@ -2423,6 +2426,8 @@ mod tests {
             telemetry: None,
             format: None,
             watermark: None,
+            min_reader: 0,
+            extra: serde_json::Map::new(),
         };
         let opts = ExportOptions {
             preset: ExportPreset::Share,
@@ -2559,6 +2564,8 @@ mod tests {
             telemetry: None,
             format: None,
             watermark: None,
+            min_reader: 0,
+            extra: serde_json::Map::new(),
         };
         let opts = ExportOptions {
             preset: ExportPreset::Share,
@@ -2656,6 +2663,8 @@ mod tests {
             telemetry: None,
             format: None,
             watermark: None,
+            min_reader: 0,
+            extra: serde_json::Map::new(),
         }
     }
 

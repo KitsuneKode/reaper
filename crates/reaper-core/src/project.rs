@@ -551,7 +551,38 @@ pub struct VideoProject {
     /// Whether exports carry the "Shot on REAPER" mark; unset means on.
     #[serde(default)]
     pub watermark: Option<bool>,
+    /// The oldest [`READER_VERSION`] that understands everything in this take. A build
+    /// older than that may show it but never saves or exports it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_reader: u32,
+    /// Fields this build doesn't know, kept as they were so a save never drops what a
+    /// newer build wrote.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
+
+/// What this build understands of a take. A take whose `min_reader` is higher was written by
+/// a newer build, with something this one can't honour (a redaction it wouldn't draw).
+pub const READER_VERSION: u32 = 1;
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+impl VideoProject {
+    /// Refuses a take written by a newer build, before it is saved or exported.
+    pub fn check_reader(&self) -> Result<(), String> {
+        if self.min_reader > READER_VERSION {
+            Err(NEWER_TAKE.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// What a build says about a take it is too old to change.
+pub const NEWER_TAKE: &str =
+    "This take was saved by a newer version of Reaper. Update Reaper to edit or export it.";
 
 /// A playback file with the screen and the camera packed side by side, both on the screen
 /// clock. Rects are `[x, y, w, h]` in the file's pixels.
@@ -974,11 +1005,33 @@ fn write_revision_snapshot(dir: &Path, safe_id: &str, rev: u64, bytes: &[u8]) {
     }
 }
 
+/// A take this build is too old for is never written over, whether the newer fields come in
+/// with the save or are already on disk.
+fn refuse_newer(dir: &Path, safe: &str, project: &ReaperProject) -> Result<(), std::io::Error> {
+    let newer =
+        |p: &ReaperProject| matches!(p, ReaperProject::Video(v) if v.check_reader().is_err());
+    let on_disk = || {
+        let path = dir.join(format!("{safe}.reaper.json"));
+        fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<ReaperProject>(&raw).ok())
+            .is_some_and(|p| newer(&p))
+    };
+    if newer(project) || on_disk() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            NEWER_TAKE,
+        ));
+    }
+    Ok(())
+}
+
 fn save_project_unlocked(
     dir: &Path,
     safe: &str,
     project: &ReaperProject,
 ) -> Result<PathBuf, std::io::Error> {
+    refuse_newer(dir, safe, project)?;
     fs::create_dir_all(dir)?;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     let mut stored = project.clone();
@@ -1706,6 +1759,111 @@ mod tests {
             outside.exists(),
             "files outside the media folder are never touched"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn minimal_video(id: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut raw = serde_json::json!({
+            "kind": "video", "id": id, "revision": 0, "title": id,
+            "created_at": "2026-12-03T00:00:00Z", "video_path": "/nowhere.mp4",
+            "telemetry_path": null, "width": 640, "height": 360, "fps": 30,
+            "duration_ms": 1000,
+            "backdrop": {"kind": "gradient", "preset_id": "x", "color_a": "#000000",
+                "color_b": "#000000", "color_c": "#000000", "angle": 0},
+            "frame": {"padding": 0.0, "radius": 0.0, "shadow": 0.0, "inset": 0.0,
+                "aspect": "auto", "browser_bar": false},
+            "trim": {"start_ms": 0, "end_ms": 1000, "cuts": [], "speed": 1.0},
+            "zooms": [], "smooth_cursor": false, "click_ripples": false,
+            "show_keystrokes": false, "cursor_scale": 1.0
+        });
+        if let (Some(obj), Some(more)) = (raw.as_object_mut(), extra.as_object()) {
+            obj.extend(more.clone());
+        }
+        raw
+    }
+
+    #[test]
+    fn a_save_keeps_fields_a_newer_build_wrote() {
+        let root = std::env::temp_dir().join(format!("reaper-extra-{}", Uuid::new_v4()));
+        let future = serde_json::json!({
+            "annotations": [{"id": "r1", "kind": "blur", "x1": 0.1, "y1": 0.1, "x2": 0.4,
+                "y2": 0.3, "color": "#000", "stroke_width": 0, "start_ms": 0, "end_ms": 900,
+                "anchor": "screen", "redact_style": "solid"}],
+            "a_field_from_2030": {"nested": [1, 2, {"deep": true}]},
+        });
+        let project: ReaperProject =
+            serde_json::from_value(minimal_video("vid-x", future.clone())).unwrap();
+        save_project(&root, &project).unwrap();
+        let ReaperProject::Video(mut v) = load_project(&root, "vid-x").unwrap() else {
+            unreachable!()
+        };
+        assert!(
+            !v.extra.contains_key("kind"),
+            "the tag is not an unknown field"
+        );
+        v.title = "renamed".into();
+        save_project(&root, &ReaperProject::Video(v)).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("vid-x.reaper.json")).unwrap()).unwrap();
+        assert_eq!(stored["title"], "renamed");
+        assert_eq!(stored["annotations"], future["annotations"]);
+        assert_eq!(stored["a_field_from_2030"], future["a_field_from_2030"]);
+        assert_eq!(stored["kind"], "video");
+        let text = fs::read_to_string(root.join("vid-x.reaper.json")).unwrap();
+        assert_eq!(text.matches("\"kind\": \"video\"").count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_take_from_a_newer_build_is_never_saved_or_exported_here() {
+        let root = std::env::temp_dir().join(format!("reaper-newer-{}", Uuid::new_v4()));
+        let newer = serde_json::json!({ "min_reader": READER_VERSION + 1 });
+        let project: ReaperProject = serde_json::from_value(minimal_video("vid-n", newer)).unwrap();
+        let err = save_project(&root, &project).unwrap_err();
+        assert_eq!(err.to_string(), NEWER_TAKE);
+        assert!(!root.join("vid-n.reaper.json").exists());
+
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("vid-n.reaper.json"),
+            serde_json::to_vec(&minimal_video(
+                "vid-n",
+                serde_json::json!({ "min_reader": READER_VERSION + 1 }),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let stripped: ReaperProject =
+            serde_json::from_value(minimal_video("vid-n", serde_json::json!({}))).unwrap();
+        assert!(
+            save_project(&root, &stripped).is_err(),
+            "the copy on disk is newer"
+        );
+
+        let ReaperProject::Video(v) = project else {
+            unreachable!()
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opts = crate::export::ExportOptions {
+            preset: crate::export::ExportPreset::Sharp,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
+        };
+        let failure = crate::export::export_video_checked(&v, &opts, true, &cancel, |_| {})
+            .err()
+            .map(|e| e.message());
+        assert_eq!(failure.as_deref(), Some(NEWER_TAKE));
+        let current: ReaperProject = serde_json::from_value(minimal_video(
+            "vid-c",
+            serde_json::json!({ "min_reader": READER_VERSION }),
+        ))
+        .unwrap();
+        assert!(save_project(&root, &current).is_ok());
         let _ = fs::remove_dir_all(&root);
     }
 

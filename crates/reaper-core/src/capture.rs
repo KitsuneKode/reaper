@@ -1961,6 +1961,8 @@ fn recover_take(
         telemetry: None,
         format: None,
         watermark: None,
+        min_reader: 0,
+        extra: serde_json::Map::new(),
     };
     match crate::project::create_project(pdir, &ReaperProject::Video(proj.clone())) {
         Ok(true) => {
@@ -3157,6 +3159,8 @@ impl RecorderController {
             telemetry: Some(sidecar),
             format: None,
             watermark: None,
+            min_reader: 0,
+            extra: serde_json::Map::new(),
         };
         save_project(&projects_dir(), &ReaperProject::Video(proj.clone()))
             .map_err(|e| e.to_string())?;
