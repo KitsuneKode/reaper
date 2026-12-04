@@ -3,13 +3,17 @@
  * Quick Annotate (Cairo) all draw from these numbers; `tests/fixtures/mark-spec.json` is the
  * same table for the Rust side, and `tests/markSpec.test.ts` keeps the two equal.
  *
- * Lengths are in units of `u = max(width, height) / unitBasis` of the source image, so a mark
- * keeps its size relative to the screenshot at any resolution. Colours are sRGB.
+ * Lengths are in units of `u = max(max(width, height) / unitBasis, unitMin)` of the picture the
+ * marks sit on, so a mark keeps its size relative to the screenshot at any resolution and stays
+ * legible on a small one. `stroke_width` (3, 4 or 6) is a mark's size: it sets the stroke, and
+ * text and step numbers scale their whole box by `sizes`. Colours are sRGB.
  */
 export const MARK_SPEC = {
   unitBasis: 1440,
+  unitMin: 0.75,
   strokePerWidth: 1.5,
   strokeWidths: { thin: 3, regular: 4, bold: 6 },
+  sizes: { thin: 0.75, regular: 1, bold: 1.4 },
   shadow: { dy: 1.1, alpha: 0.32 },
   arrow: {
     head: 4.2,
@@ -47,6 +51,7 @@ export const MARK_SPEC = {
     ringColor: "#FFFFFF",
     fontSize: 17,
     fontWeight: 700,
+    longNumberScale: 0.78,
     baselineNudge: 1,
     shadows: [
       { spread: 2.4, alpha: 0.1 },
@@ -59,7 +64,7 @@ export const MARK_SPEC = {
   },
   text: {
     fontSize: 20,
-    fontWeight: 600,
+    lineHeight: 25,
     height: 38,
     padX: 12,
     radius: 9,
@@ -71,9 +76,16 @@ export const MARK_SPEC = {
     ],
     sheenTop: 0.16,
     sheenStop: 0.6,
+    outline: { color: "rgba(0, 0, 0, 0.55)", widthOfFont: 0.16 },
+    faces: {
+      sans: { label: "Sans", weight: 600, tracking: -0.01, mono: false },
+      display: { label: "Bold", weight: 800, tracking: -0.025, mono: false },
+      mono: { label: "Mono", weight: 600, tracking: 0, mono: true },
+    },
   },
   ink: { lumaThreshold: 0.6, dark: "#0A0A0A", light: "#FFFFFF" },
   fontFamily: `"Geist Variable", "Geist", "Inter", ui-sans-serif, system-ui, sans-serif`,
+  monoFamily: `"Geist Mono Variable", "Geist Mono", ui-monospace, monospace`,
   colors: [
     { value: "#F5A524", label: "Amber" },
     { value: "#FF453A", label: "Red" },

@@ -1,4 +1,5 @@
 import "@fontsource-variable/geist/index.css";
+import "@fontsource-variable/geist-mono/index.css";
 import "../../src/styles/app.css";
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";

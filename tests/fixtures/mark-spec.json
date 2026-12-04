@@ -1,10 +1,16 @@
 {
   "unitBasis": 1440,
+  "unitMin": 0.75,
   "strokePerWidth": 1.5,
   "strokeWidths": {
     "thin": 3,
     "regular": 4,
     "bold": 6
+  },
+  "sizes": {
+    "thin": 0.75,
+    "regular": 1,
+    "bold": 1.4
   },
   "shadow": {
     "dy": 1.1,
@@ -51,6 +57,7 @@
     "ringColor": "#FFFFFF",
     "fontSize": 17,
     "fontWeight": 700,
+    "longNumberScale": 0.78,
     "baselineNudge": 1,
     "shadows": [
       {
@@ -72,7 +79,7 @@
   },
   "text": {
     "fontSize": 20,
-    "fontWeight": 600,
+    "lineHeight": 25,
     "height": 38,
     "padX": 12,
     "radius": 9,
@@ -95,7 +102,31 @@
       }
     ],
     "sheenTop": 0.16,
-    "sheenStop": 0.6
+    "sheenStop": 0.6,
+    "outline": {
+      "color": "rgba(0, 0, 0, 0.55)",
+      "widthOfFont": 0.16
+    },
+    "faces": {
+      "sans": {
+        "label": "Sans",
+        "weight": 600,
+        "tracking": -0.01,
+        "mono": false
+      },
+      "display": {
+        "label": "Bold",
+        "weight": 800,
+        "tracking": -0.025,
+        "mono": false
+      },
+      "mono": {
+        "label": "Mono",
+        "weight": 600,
+        "tracking": 0,
+        "mono": true
+      }
+    }
   },
   "ink": {
     "lumaThreshold": 0.6,
@@ -103,6 +134,7 @@
     "light": "#FFFFFF"
   },
   "fontFamily": "\"Geist Variable\", \"Geist\", \"Inter\", ui-sans-serif, system-ui, sans-serif",
+  "monoFamily": "\"Geist Mono Variable\", \"Geist Mono\", ui-monospace, monospace",
   "colors": [
     {
       "value": "#F5A524",

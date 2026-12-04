@@ -68,12 +68,59 @@
         "radius": 8
       },
       "highlightRadius": 4,
-      "stepRadius": 17,
-      "stepFontPx": 17,
-      "textFontPx": 20,
-      "textHeight": 38,
-      "textPadX": 12,
+      "spotlightRadius": 10,
+      "sizes": {
+        "thin": {
+          "stepRadius": 12.75,
+          "stepFontPx": 13,
+          "stepFontPxLong": 10,
+          "textFontPx": 15,
+          "textPadX": 9,
+          "textPadY": 4.875,
+          "textLineHeight": 18.75,
+          "textRadius": 6.75,
+          "textTop": 255.75,
+          "textHeight": 28.5,
+          "textTwoLineTop": 246.375,
+          "textTwoLineHeight": 47.25
+        },
+        "regular": {
+          "stepRadius": 17,
+          "stepFontPx": 17,
+          "stepFontPxLong": 13,
+          "textFontPx": 20,
+          "textPadX": 12,
+          "textPadY": 6.5,
+          "textLineHeight": 25,
+          "textRadius": 9,
+          "textTop": 251,
+          "textHeight": 38,
+          "textTwoLineTop": 238.5,
+          "textTwoLineHeight": 63
+        },
+        "bold": {
+          "stepRadius": 23.8,
+          "stepFontPx": 24,
+          "stepFontPxLong": 19,
+          "textFontPx": 28,
+          "textPadX": 16.8,
+          "textPadY": 9.1,
+          "textLineHeight": 35,
+          "textRadius": 12.6,
+          "textTop": 243.4,
+          "textHeight": 53.2,
+          "textTwoLineTop": 225.9,
+          "textTwoLineHeight": 88.2
+        }
+      },
       "redactRadius": 6,
+      "redactShape": {
+        "x": 285.015,
+        "y": 267.015,
+        "w": 581.971,
+        "h": 230.971,
+        "r": 8.985
+      },
       "redactCells": {
         "pixelate": [72, 45],
         "blurCoarse": [60, 38],
@@ -115,12 +162,59 @@
         "radius": 14.222
       },
       "highlightRadius": 7.111,
-      "stepRadius": 30.222,
-      "stepFontPx": 30,
-      "textFontPx": 36,
-      "textHeight": 67.556,
-      "textPadX": 21.333,
+      "spotlightRadius": 17.778,
+      "sizes": {
+        "thin": {
+          "stepRadius": 22.667,
+          "stepFontPx": 23,
+          "stepFontPxLong": 18,
+          "textFontPx": 27,
+          "textPadX": 16,
+          "textPadY": 8.667,
+          "textLineHeight": 33.333,
+          "textRadius": 12,
+          "textTop": 454.667,
+          "textHeight": 50.667,
+          "textTwoLineTop": 438,
+          "textTwoLineHeight": 84
+        },
+        "regular": {
+          "stepRadius": 30.222,
+          "stepFontPx": 30,
+          "stepFontPxLong": 24,
+          "textFontPx": 36,
+          "textPadX": 21.333,
+          "textPadY": 11.556,
+          "textLineHeight": 44.444,
+          "textRadius": 16,
+          "textTop": 446.222,
+          "textHeight": 67.556,
+          "textTwoLineTop": 424,
+          "textTwoLineHeight": 112
+        },
+        "bold": {
+          "stepRadius": 42.311,
+          "stepFontPx": 42,
+          "stepFontPxLong": 33,
+          "textFontPx": 50,
+          "textPadX": 29.867,
+          "textPadY": 16.178,
+          "textLineHeight": 62.222,
+          "textRadius": 22.4,
+          "textTop": 432.711,
+          "textHeight": 94.578,
+          "textTwoLineTop": 401.6,
+          "textTwoLineHeight": 156.8
+        }
+      },
       "redactRadius": 10.667,
+      "redactShape": {
+        "x": 507.082,
+        "y": 475.082,
+        "w": 1033.837,
+        "h": 409.837,
+        "r": 15.585
+      },
       "redactCells": {
         "pixelate": [72, 45],
         "blurCoarse": [60, 38],
@@ -162,12 +256,59 @@
         "radius": 28.444
       },
       "highlightRadius": 14.222,
-      "stepRadius": 60.444,
-      "stepFontPx": 60,
-      "textFontPx": 71,
-      "textHeight": 135.111,
-      "textPadX": 42.667,
+      "spotlightRadius": 35.556,
+      "sizes": {
+        "thin": {
+          "stepRadius": 45.333,
+          "stepFontPx": 45,
+          "stepFontPxLong": 35,
+          "textFontPx": 53,
+          "textPadX": 32,
+          "textPadY": 17.333,
+          "textLineHeight": 66.667,
+          "textRadius": 24,
+          "textTop": 381.333,
+          "textHeight": 101.333,
+          "textTwoLineTop": 348,
+          "textTwoLineHeight": 168
+        },
+        "regular": {
+          "stepRadius": 60.444,
+          "stepFontPx": 60,
+          "stepFontPxLong": 47,
+          "textFontPx": 71,
+          "textPadX": 42.667,
+          "textPadY": 23.111,
+          "textLineHeight": 88.889,
+          "textRadius": 32,
+          "textTop": 364.444,
+          "textHeight": 135.111,
+          "textTwoLineTop": 320,
+          "textTwoLineHeight": 224
+        },
+        "bold": {
+          "stepRadius": 84.622,
+          "stepFontPx": 85,
+          "stepFontPxLong": 66,
+          "textFontPx": 100,
+          "textPadX": 59.733,
+          "textPadY": 32.356,
+          "textLineHeight": 124.444,
+          "textRadius": 44.8,
+          "textTop": 337.422,
+          "textHeight": 189.156,
+          "textTwoLineTop": 275.2,
+          "textTwoLineHeight": 313.6
+        }
+      },
       "redactRadius": 21.333,
+      "redactShape": {
+        "x": 1014.663,
+        "y": 422.663,
+        "w": 2066.673,
+        "h": 378.673,
+        "r": 30.67
+      },
       "redactCells": {
         "pixelate": [72, 20],
         "blurCoarse": [60, 17],
@@ -176,49 +317,96 @@
     },
     {
       "size": [800, 600],
-      "unit": 0.556,
+      "unit": 0.75,
       "stroke": {
-        "thin": 2.5,
-        "regular": 3.333,
-        "bold": 5
+        "thin": 3.375,
+        "regular": 4.5,
+        "bold": 6.75
       },
-      "shadowDy": 0.611,
+      "shadowDy": 0.825,
       "arrow": [
-        [159.689, 180.664],
-        [468.391, 326.399],
-        [462.719, 329.262],
+        [159.58, 180.896],
+        [464.328, 325.139],
+        [456.671, 329.004],
         [480, 330],
-        [468.378, 317.19],
-        [469.806, 323.381],
-        [160.311, 179.336]
+        [464.311, 312.706],
+        [466.238, 321.064],
+        [160.42, 179.104]
       ],
       "shortArrow": [
-        [159.789, 180.702],
-        [161.457, 182.177],
-        [160.402, 183.253],
+        [159.716, 180.948],
+        [161.289, 182.736],
+        [160.1, 184.258],
         [164, 181.2],
-        [162.126, 177.506],
-        [162.415, 178.984],
-        [160.211, 179.298]
+        [162.428, 176.5],
+        [162.583, 178.426],
+        [160.284, 179.052]
       ],
       "rect": {
         "x": 160,
         "y": 180,
         "w": 320,
         "h": 150,
-        "radius": 4.444
+        "radius": 6
       },
-      "highlightRadius": 2.222,
-      "stepRadius": 9.444,
-      "stepFontPx": 9,
-      "textFontPx": 11,
-      "textHeight": 21.111,
-      "textPadX": 6.667,
-      "redactRadius": 3.333,
+      "highlightRadius": 3,
+      "spotlightRadius": 7.5,
+      "sizes": {
+        "thin": {
+          "stepRadius": 9.563,
+          "stepFontPx": 10,
+          "stepFontPxLong": 7,
+          "textFontPx": 11,
+          "textPadX": 6.75,
+          "textPadY": 3.656,
+          "textLineHeight": 14.063,
+          "textRadius": 5.063,
+          "textTop": 169.313,
+          "textHeight": 21.375,
+          "textTwoLineTop": 162.281,
+          "textTwoLineHeight": 35.438
+        },
+        "regular": {
+          "stepRadius": 12.75,
+          "stepFontPx": 13,
+          "stepFontPxLong": 10,
+          "textFontPx": 15,
+          "textPadX": 9,
+          "textPadY": 4.875,
+          "textLineHeight": 18.75,
+          "textRadius": 6.75,
+          "textTop": 165.75,
+          "textHeight": 28.5,
+          "textTwoLineTop": 156.375,
+          "textTwoLineHeight": 47.25
+        },
+        "bold": {
+          "stepRadius": 17.85,
+          "stepFontPx": 18,
+          "stepFontPxLong": 14,
+          "textFontPx": 21,
+          "textPadX": 12.6,
+          "textPadY": 6.825,
+          "textLineHeight": 26.25,
+          "textRadius": 9.45,
+          "textTop": 160.05,
+          "textHeight": 39.9,
+          "textTwoLineTop": 146.925,
+          "textTwoLineHeight": 66.15
+        }
+      },
+      "redactRadius": 4.5,
+      "redactShape": {
+        "x": 157.636,
+        "y": 177.636,
+        "w": 324.728,
+        "h": 154.728,
+        "r": 6.864
+      },
       "redactCells": {
-        "pixelate": [67, 50],
-        "blurCoarse": [60, 45],
-        "blurFine": [133, 100]
+        "pixelate": [53, 40],
+        "blurCoarse": [44, 33],
+        "blurFine": [107, 80]
       }
     }
   ]

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useEditorNote } from "../hooks/useEditorNote";
 import { mediaUrl } from "../lib/bridge";
-import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../lib/types";
+import type { AnnotationItem, AnnotationTool, ScreenshotProject, TextFace } from "../lib/types";
 import {
   demoArtwork,
   privacySignature,
@@ -60,6 +60,8 @@ export function ScreenshotEditor({
   const [color, setColor] = useState(DEFAULT_COLOR);
   const [strokeWidth, setStrokeWidth] = useState(4);
   const [redactStyle, setRedactStyle] = useState<RedactStyle>("pixelate");
+  const [textFace, setTextFace] = useState<TextFace>("sans");
+  const [textPill, setTextPill] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const projectRef = useRef(project);
 
@@ -81,6 +83,8 @@ export function ScreenshotEditor({
     color,
     strokeWidth,
     redactStyle,
+    textFace,
+    textPill,
     W,
     H,
     u: dims.u,
@@ -154,13 +158,26 @@ export function ScreenshotEditor({
           dims={dims}
           tool={tool}
           color={color}
+          textFace={textFace}
+          textPill={textPill}
           selected={selected}
           drawing={drawing}
         />
         <ShotInspector
           project={project}
           selected={selected}
-          style={{ color, strokeWidth, redactStyle, setColor, setStrokeWidth, setRedactStyle }}
+          style={{
+            color,
+            strokeWidth,
+            redactStyle,
+            textFace,
+            textPill,
+            setColor,
+            setStrokeWidth,
+            setRedactStyle,
+            setTextFace,
+            setTextPill,
+          }}
           onChange={onChange}
           onPatchSelected={patchSelected}
           onDeleteSelected={() => void deleteSelected()}

@@ -13,7 +13,7 @@ export interface Rect {
 
 export function selectionRect(a: AnnotationItem, W: number, H: number, u: number): Rect {
   if (a.kind === "step") {
-    const r = stepRadius(u);
+    const r = stepRadius(a, u);
     return { x: a.x1 * W - r, y: a.y1 * H - r, w: r * 2, h: r * 2 };
   }
   if (a.kind === "text") {

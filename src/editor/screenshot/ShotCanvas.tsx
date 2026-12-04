@@ -1,9 +1,11 @@
 import { ImageOff, RotateCcw } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { useFitBox } from "../../hooks/useFitBox";
-import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../../lib/types";
+import type { AnnotationItem, AnnotationTool, ScreenshotProject, TextFace } from "../../lib/types";
 import { frameRadius, inkOn, needsRedactionCells, type RedactionCells } from "../annotations";
+import { MARK_SPEC } from "../markSpec";
 import { onBackdropImageReady } from "../composite";
 import { ShotPainter, shotFontsReady, type ShotSource } from "../shotRender";
 import { AnnotationShape, DraftOutline, SelectionOutline } from "./AnnotationShape";
@@ -28,6 +30,8 @@ interface ShotCanvasProps {
   dims: ShotDims;
   tool: AnnotationTool;
   color: string;
+  textFace: TextFace;
+  textPill: boolean;
   selected: AnnotationItem | null;
   drawing: ShotDrawing;
 }
@@ -49,20 +53,27 @@ function shotInset(_el: HTMLElement, width: number): number {
   return width < 520 ? 16 : 48;
 }
 
+interface TextLook {
+  color: string;
+  face: TextFace;
+  pill: boolean;
+}
+
 function TextEditor({
   drawing,
   dims,
-  color,
+  look,
 }: {
   drawing: ShotDrawing;
   dims: ShotDims;
-  color: string;
+  look: TextLook;
 }) {
   const te = drawing.textEdit;
   if (!te) return null;
   const { W, H, pad, outW, outH } = dims;
-  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
+  const face = MARK_SPEC.text.faces[look.face];
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       drawing.commitText();
     } else if (e.key === "Escape") {
@@ -80,17 +91,26 @@ function TextEditor({
         transform: "translateY(-50%)",
       }}
     >
-      <input
+      <textarea
         ref={drawing.textInputRef}
         value={te.value}
+        rows={1}
         onChange={(e) => drawing.setTextEdit({ ...te, value: e.target.value })}
         onKeyDown={onKeyDown}
         onBlur={drawing.commitText}
         placeholder="Label"
         aria-label="Label text"
         maxLength={240}
-        className="h-8 min-w-40 max-w-105 rounded-md border-0 px-2.5 text-sm font-semibold outline-none"
-        style={{ background: color, color: inkOn(color), boxShadow: "var(--shadow-pop)" }}
+        className={cn(
+          "block min-h-8 min-w-40 max-w-105 resize-none rounded-md border-0 px-2.5 py-1.5 text-sm leading-5 outline-none field-sizing-content",
+          face.mono && "font-mono",
+        )}
+        style={{
+          fontWeight: face.weight,
+          background: look.pill ? look.color : "var(--elevated)",
+          color: look.pill ? inkOn(look.color) : look.color,
+          boxShadow: "var(--shadow-pop)",
+        }}
       />
     </div>
   );
@@ -135,6 +155,8 @@ export function ShotCanvas({
   dims,
   tool,
   color,
+  textFace,
+  textPill,
   selected,
   drawing,
 }: ShotCanvasProps) {
@@ -149,7 +171,10 @@ export function ShotCanvas({
   const clipId = `shot-clip-${project.id.replace(/[^\w-]/g, "")}`;
   const itemCursor = tool === "select" ? "move" : "crosshair";
   const editingId = drawing.textEdit?.id ?? null;
-  const editingColor = project.annotations.find((a) => a.id === editingId)?.color ?? color;
+  const editing = project.annotations.find((a) => a.id === editingId);
+  const textLook: TextLook = editing
+    ? { color: editing.color, face: editing.font ?? "sans", pill: editing.pill !== false }
+    : { color, face: textFace, pill: textPill };
   const draft = drawing.draft;
   const scaleRef = useRef({ key: "", at: 0 });
   const ready =
@@ -255,7 +280,7 @@ export function ShotCanvas({
             {selected && <SelectionOutline a={selected} project={project} W={W} H={H} u={u} />}
           </g>
         </svg>
-        <TextEditor drawing={drawing} dims={dims} color={editingColor} />
+        <TextEditor drawing={drawing} dims={dims} look={textLook} />
       </div>
       {imageState === "failed" && (
         <div className="shot-missing" role="alert">

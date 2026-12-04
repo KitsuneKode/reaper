@@ -1,5 +1,11 @@
 import { drawDemoReleasePage } from "../lib/artwork";
-import type { AnnotationItem, AnnotationPoint, RedactStyle, ScreenshotProject } from "../lib/types";
+import type {
+  AnnotationItem,
+  AnnotationPoint,
+  RedactStyle,
+  ScreenshotProject,
+  TextFace,
+} from "../lib/types";
 import { MARK_SPEC as S } from "./markSpec";
 
 export type { RedactStyle };
@@ -34,7 +40,28 @@ export function privacySignature(p: Pick<ScreenshotProject, "annotations" | "cro
 }
 
 export function shotUnit(w: number, h: number): number {
-  return Math.max(w, h) / S.unitBasis;
+  return Math.max(Math.max(w, h) / S.unitBasis, S.unitMin);
+}
+
+export type MarkSize = keyof typeof S.sizes;
+
+/** A mark's size from its `stroke_width`: thin (3 or less), bold (6 or more), else regular. */
+export function markSize(a: Pick<AnnotationItem, "stroke_width">): MarkSize {
+  if (a.stroke_width <= S.strokeWidths.thin) return "thin";
+  if (a.stroke_width >= S.strokeWidths.bold) return "bold";
+  return "regular";
+}
+
+export function sizeScale(a: Pick<AnnotationItem, "stroke_width">): number {
+  return S.sizes[markSize(a)];
+}
+
+export function textFace(a: Pick<AnnotationItem, "font">): TextFace {
+  return a.font === "display" || a.font === "mono" ? a.font : "sans";
+}
+
+export function isPill(a: Pick<AnnotationItem, "pill">): boolean {
+  return a.pill !== false;
 }
 
 export function shotGeometry(p: Pick<ScreenshotProject, "width" | "height" | "frame">) {
@@ -151,16 +178,49 @@ export function pointsBounds(points: readonly AnnotationPoint[]) {
   return { x1, y1, x2, y2 };
 }
 
-export function stepRadius(u: number) {
-  return S.step.radius * u;
+export function stepRadius(a: Pick<AnnotationItem, "stroke_width">, u: number) {
+  return S.step.radius * sizeScale(a) * u;
 }
 
-export function textFont(u: number) {
-  return `${S.text.fontWeight} ${Math.round(S.text.fontSize * u)}px ${FONT_STACK}`;
+/** The numeral's size in pixels: three digits and up set smaller to stay inside the badge. */
+export function stepFontPx(a: Pick<AnnotationItem, "stroke_width" | "step_number">, u: number) {
+  const long = String(a.step_number ?? 1).length > 2 ? S.step.longNumberScale : 1;
+  return Math.round(S.step.fontSize * sizeScale(a) * long * u);
 }
 
-export function stepFont(u: number) {
-  return `${S.step.fontWeight} ${Math.round(S.step.fontSize * u)}px ${FONT_STACK}`;
+export function stepFont(a: Pick<AnnotationItem, "stroke_width" | "step_number">, u: number) {
+  return `${S.step.fontWeight} ${stepFontPx(a, u)}px ${FONT_STACK}`;
+}
+
+export function textFontPx(a: Pick<AnnotationItem, "stroke_width">, u: number) {
+  return Math.round(S.text.fontSize * sizeScale(a) * u);
+}
+
+export function textFont(a: Pick<AnnotationItem, "stroke_width" | "font">, u: number) {
+  const face = S.text.faces[textFace(a)];
+  const family = face.mono ? S.monoFamily : FONT_STACK;
+  return `${face.weight} ${textFontPx(a, u)}px ${family}`;
+}
+
+/** Every face a mark can be set in, at a size, for loading before the first paint. */
+export function markFonts(px: number): string[] {
+  return [
+    ...(Object.keys(S.text.faces) as TextFace[]).map((font) =>
+      textFont({ font, stroke_width: S.strokeWidths.regular }, px / S.text.fontSize),
+    ),
+    `${S.step.fontWeight} ${px}px ${FONT_STACK}`,
+  ];
+}
+
+export function textLines(a: Pick<AnnotationItem, "text">): string[] {
+  return (a.text ?? "").split("\n");
+}
+
+function setTextStyle(ctx: Ctx2D, a: AnnotationItem, u: number) {
+  ctx.font = textFont(a, u);
+  if ("letterSpacing" in ctx) {
+    ctx.letterSpacing = `${S.text.faces[textFace(a)].tracking * textFontPx(a, u)}px`;
+  }
 }
 
 let measureCtx: Ctx2D | null = null;
@@ -174,17 +234,33 @@ function measurer(): Ctx2D | null {
   return measureCtx;
 }
 
+/**
+ * A text mark's box: anchored at its left edge, centred on (x1, y1). Pill or outlined, the box
+ * is the same, so a label never moves when it changes style.
+ */
 export function textBox(a: AnnotationItem, W: number, H: number, u: number) {
-  const label = a.text ?? "";
+  const k = sizeScale(a) * u;
+  const lines = textLines(a);
   const ctx = measurer();
-  let tw = label.length * 11 * u;
+  let tw = Math.max(...lines.map((l) => l.length)) * S.text.fontSize * 0.55 * k;
   if (ctx) {
-    ctx.font = textFont(u);
-    tw = ctx.measureText(label).width;
+    setTextStyle(ctx, a, u);
+    tw = Math.max(...lines.map((l) => ctx.measureText(l).width));
   }
-  const padX = S.text.padX * u;
-  const h = S.text.height * u;
-  return { x: a.x1 * W, y: a.y1 * H - h / 2, w: tw + padX * 2, h, padX, r: S.text.radius * u };
+  const padX = S.text.padX * k;
+  const lineH = S.text.lineHeight * k;
+  const h = (S.text.height + (lines.length - 1) * S.text.lineHeight) * k;
+  const padY = ((S.text.height - S.text.lineHeight) / 2) * k;
+  return {
+    x: a.x1 * W,
+    y: a.y1 * H - h / 2,
+    w: tw + padX * 2,
+    h,
+    padX,
+    padY,
+    lineH,
+    r: S.text.radius * k,
+  };
 }
 
 export function inkOn(color: string): string {
@@ -335,12 +411,13 @@ function drawArrow(ctx: Ctx2D, a: AnnotationItem, W: number, H: number, u: numbe
 
 function drawStep(ctx: Ctx2D, a: AnnotationItem, W: number, H: number, u: number) {
   const k = S.step;
-  const rad = stepRadius(u);
+  const rad = stepRadius(a, u);
+  const z = sizeScale(a) * u;
   const cx = a.x1 * W;
   const cy = a.y1 * H;
   for (const s of k.shadows) {
     ctx.beginPath();
-    ctx.arc(cx, cy + k.shadowDy * u, rad + s.spread * u, 0, Math.PI * 2);
+    ctx.arc(cx, cy + k.shadowDy * z, rad + s.spread * z, 0, Math.PI * 2);
     ctx.fillStyle = `rgba(0, 0, 0, ${s.alpha})`;
     ctx.fill();
   }
@@ -350,38 +427,59 @@ function drawStep(ctx: Ctx2D, a: AnnotationItem, W: number, H: number, u: number
   ctx.fill();
   ctx.fillStyle = sheen(ctx, cy - rad, cy + rad, k.sheenTop, k.sheenStop);
   ctx.fill();
-  ctx.lineWidth = k.ring * u;
+  ctx.lineWidth = k.ring * z;
   ctx.strokeStyle = k.ringColor;
   ctx.stroke();
   ctx.fillStyle = inkOn(a.color);
-  ctx.font = stepFont(u);
+  ctx.font = stepFont(a, u);
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(String(a.step_number ?? 1), cx, cy + k.baselineNudge * u);
+  ctx.fillText(String(a.step_number ?? 1), cx, cy + k.baselineNudge * z);
 }
 
 function drawText(ctx: Ctx2D, a: AnnotationItem, W: number, H: number, u: number) {
   if (!a.text) return;
   const k = S.text;
+  const z = sizeScale(a) * u;
   const b = textBox(a, W, H, u);
-  for (const s of k.shadows) {
-    const d = s.spread * u;
+  const pill = isPill(a);
+  if (pill) {
+    for (const s of k.shadows) {
+      const d = s.spread * z;
+      ctx.beginPath();
+      ctx.roundRect(b.x - d, b.y - d + s.dy * z, b.w + d * 2, b.h + d * 2, b.r + d);
+      ctx.fillStyle = `rgba(0, 0, 0, ${s.alpha})`;
+      ctx.fill();
+    }
     ctx.beginPath();
-    ctx.roundRect(b.x - d, b.y - d + s.dy * u, b.w + d * 2, b.h + d * 2, b.r + d);
-    ctx.fillStyle = `rgba(0, 0, 0, ${s.alpha})`;
+    ctx.roundRect(b.x, b.y, b.w, b.h, b.r);
+    ctx.fillStyle = a.color;
+    ctx.fill();
+    ctx.fillStyle = sheen(ctx, b.y, b.y + b.h, k.sheenTop, k.sheenStop);
     ctx.fill();
   }
-  ctx.beginPath();
-  ctx.roundRect(b.x, b.y, b.w, b.h, b.r);
-  ctx.fillStyle = a.color;
-  ctx.fill();
-  ctx.fillStyle = sheen(ctx, b.y, b.y + b.h, k.sheenTop, k.sheenStop);
-  ctx.fill();
-  ctx.fillStyle = inkOn(a.color);
-  ctx.font = textFont(u);
+  setTextStyle(ctx, a, u);
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(a.text, b.x + b.padX, b.y + b.h / 2 + k.baselineNudge * u);
+  ctx.lineJoin = "round";
+  ctx.lineWidth = k.outline.widthOfFont * textFontPx(a, u);
+  ctx.strokeStyle = k.outline.color;
+  ctx.fillStyle = pill ? inkOn(a.color) : a.color;
+  textLines(a).forEach((line, i) => {
+    const y = b.y + b.padY + b.lineH * (i + 0.5) + k.baselineNudge * z;
+    if (!pill) ctx.strokeText(line, b.x + b.padX, y);
+    ctx.fillText(line, b.x + b.padX, y);
+  });
+}
+
+/**
+ * The rounded box a redaction paints: grown just enough that its corners still cover every
+ * pixel of the box that was drawn, so rounding never leaves an original pixel showing.
+ */
+export function redactionShape(r: { x: number; y: number; w: number; h: number }, radius: number) {
+  const rad = Math.max(0, Math.min(radius, r.w / 2, r.h / 2));
+  const grow = rad > 0 ? rad * (Math.SQRT2 - 1) + 0.5 : 0;
+  return { x: r.x - grow, y: r.y - grow, w: r.w + grow * 2, h: r.h + grow * 2, r: rad + grow };
 }
 
 export function drawRedaction(
@@ -391,12 +489,12 @@ export function drawRedaction(
   H: number,
   cells: RedactionCells | null,
 ) {
-  const u = shotUnit(W, H);
   const r = rectOf(a, W, H);
   if (r.w <= 0 || r.h <= 0) return;
+  const shape = redactionShape(r, S.redact.radius * shotUnit(W, H));
   ctx.save();
   ctx.beginPath();
-  ctx.roundRect(r.x, r.y, r.w, r.h, Math.min(S.redact.radius * u, r.w / 2, r.h / 2));
+  ctx.roundRect(shape.x, shape.y, shape.w, shape.h, shape.r);
   ctx.clip();
   const style = redactStyleOf(a);
   const layer = cells && style !== "solid" ? cells[style] : null;
@@ -406,7 +504,7 @@ export function drawRedaction(
     ctx.drawImage(layer, 0, 0, W, H);
   } else {
     ctx.fillStyle = style === "solid" ? S.redact.solid : S.redact.pending;
-    ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.fillRect(shape.x, shape.y, shape.w, shape.h);
   }
   ctx.restore();
 }

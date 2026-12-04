@@ -122,7 +122,7 @@ function StepHit({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
       style={{ cursor }}
       cx={a.x1 * W}
       cy={a.y1 * H}
-      r={stepRadius(u)}
+      r={stepRadius(a, u)}
       fill={HIT}
     />
   );

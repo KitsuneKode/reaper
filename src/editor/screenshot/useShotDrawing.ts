@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../../lib/types";
+import type { AnnotationItem, AnnotationTool, ScreenshotProject, TextFace } from "../../lib/types";
 import { frameToSource, type RedactStyle } from "../annotations";
 import { newAnnotationId } from "./constants";
 import {
@@ -39,6 +39,8 @@ interface DrawingDeps {
   color: string;
   strokeWidth: number;
   redactStyle: RedactStyle;
+  textFace: TextFace;
+  textPill: boolean;
   W: number;
   H: number;
   u: number;
@@ -80,6 +82,8 @@ export function useShotDrawing({
   color,
   strokeWidth,
   redactStyle,
+  textFace,
+  textPill,
   W,
   H,
   u,
@@ -94,7 +98,7 @@ export function useShotDrawing({
   const drawPointerRef = useRef<number | null>(null);
   const dragRef = useRef<DragSession | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-  const textInputRef = useRef<HTMLInputElement>(null);
+  const textInputRef = useRef<HTMLTextAreaElement>(null);
   const { commit, checkpoint } = history;
 
   const setDraft = useCallback((next: AnnotationItem | null) => {
@@ -139,7 +143,7 @@ export function useShotDrawing({
     const te = textEditRef.current;
     if (!te) return;
     setTextEdit(null);
-    const value = te.value.trim();
+    const value = te.value.replace(/^\s*\n|\s+$/g, "");
     const anns = projectRef.current.annotations;
     if (te.id) {
       const existing = anns.find((a) => a.id === te.id);
@@ -152,10 +156,10 @@ export function useShotDrawing({
       return;
     }
     if (!value) return;
-    const item = newItem("text", te.x, te.y, { text: value });
+    const item = newItem("text", te.x, te.y, { text: value, font: textFace, pill: textPill });
     commit([...anns, item]);
     setSelectedId(item.id);
-  }, [commit, newItem, projectRef, setSelectedId, setTextEdit]);
+  }, [commit, newItem, projectRef, setSelectedId, setTextEdit, textFace, textPill]);
 
   const cancelText = useCallback(() => setTextEdit(null), [setTextEdit]);
 

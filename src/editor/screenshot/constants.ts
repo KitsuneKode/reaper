@@ -10,8 +10,9 @@ import {
   Square,
   Type,
 } from "lucide-react";
-import type { AnnotationTool } from "../../lib/types";
+import type { AnnotationTool, TextFace } from "../../lib/types";
 import type { RedactStyle } from "../annotations";
+import { MARK_SPEC } from "../markSpec";
 
 export const TOOLS: {
   id: AnnotationTool;
@@ -31,22 +32,20 @@ export const TOOLS: {
   { id: "step", label: "Step", key: "N", Icon: Hash },
 ];
 
-export const COLORS = [
-  { value: "#F5A524", label: "Amber" },
-  { value: "#FF453A", label: "Red" },
-  { value: "#7FBF7A", label: "Green" },
-  { value: "#9D8CF0", label: "Iris" },
-  { value: "#0A0A0A", label: "Black" },
-  { value: "#FFFFFF", label: "White" },
-];
+export const COLORS = MARK_SPEC.colors;
 
-export const DEFAULT_COLOR = "#F5A524";
+export const DEFAULT_COLOR: string = MARK_SPEC.colors[0].value;
 
 export const STROKES = [
-  { value: 3, label: "Thin" },
-  { value: 4, label: "Regular" },
-  { value: 6, label: "Bold" },
+  { value: MARK_SPEC.strokeWidths.thin, label: "Thin" },
+  { value: MARK_SPEC.strokeWidths.regular, label: "Regular" },
+  { value: MARK_SPEC.strokeWidths.bold, label: "Bold" },
 ];
+
+export const TEXT_FACES = (Object.keys(MARK_SPEC.text.faces) as TextFace[]).map((value) => ({
+  value,
+  label: MARK_SPEC.text.faces[value].label,
+}));
 
 export const REDACT_OPTIONS: { value: RedactStyle; label: string }[] = [
   { value: "pixelate", label: "Pixelate" },

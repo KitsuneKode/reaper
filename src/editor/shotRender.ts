@@ -5,14 +5,13 @@ import {
   drawAnnotation,
   drawRedaction,
   frameRadius,
+  markFonts,
   needsRedactionCells,
   privacySignature,
   type RedactionCells,
   redactionCellSizes,
   type ShotGeometry,
   shotGeometry,
-  stepFont,
-  textFont,
 } from "./annotations";
 import { paintBackdrop, whenBackdropReady } from "./composite";
 
@@ -361,7 +360,7 @@ export function readyRedactionCells(src: ShotSource | null, W: number, H: number
 /** Resolves once the faces the marks are set in can draw, or after `timeoutMs`. */
 export async function shotFontsReady(timeoutMs = 1500): Promise<boolean> {
   if (typeof document === "undefined" || !("fonts" in document)) return true;
-  const load = Promise.all([document.fonts.load(textFont(1)), document.fonts.load(stepFont(1))])
+  const load = Promise.all(markFonts(20).map((f) => document.fonts.load(f)))
     .then(() => true)
     .catch(() => false);
   const timeout = new Promise<boolean>((r) => window.setTimeout(() => r(false), timeoutMs));

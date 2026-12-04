@@ -6,18 +6,22 @@ import { cn } from "@/lib/utils";
 import { Section, SegmentedControl, SliderField, SwitchRow } from "../../components/fields";
 import { Hint } from "../../components/hint";
 import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../lib/presets";
-import type { AnnotationItem, FrameStyle, ScreenshotProject } from "../../lib/types";
-import { type RedactStyle, redactStyleOf } from "../annotations";
-import { COLORS, REDACT_OPTIONS, SHOT_SHORTCUTS, STROKES } from "./constants";
+import type { AnnotationItem, FrameStyle, ScreenshotProject, TextFace } from "../../lib/types";
+import { isPill, type RedactStyle, redactStyleOf, textFace } from "../annotations";
+import { COLORS, REDACT_OPTIONS, SHOT_SHORTCUTS, STROKES, TEXT_FACES } from "./constants";
 import { cropOrNull } from "./geometry";
 
 export interface MarkStyle {
   color: string;
   strokeWidth: number;
   redactStyle: RedactStyle;
+  textFace: TextFace;
+  textPill: boolean;
   setColor: (c: string) => void;
   setStrokeWidth: (w: number) => void;
   setRedactStyle: (s: RedactStyle) => void;
+  setTextFace: (f: TextFace) => void;
+  setTextPill: (p: boolean) => void;
 }
 
 interface ShotInspectorProps {
@@ -29,12 +33,49 @@ interface ShotInspectorProps {
   onDeleteSelected: () => void;
 }
 
+function TextRows({
+  selected,
+  style,
+  onPatchSelected,
+}: Pick<ShotInspectorProps, "selected" | "style" | "onPatchSelected">) {
+  const text = selected?.kind === "text" ? selected : null;
+  return (
+    <>
+      <div className="row">
+        <span>Text</span>
+        <SegmentedControl<TextFace>
+          label="Text face"
+          size="xs"
+          value={text ? textFace(text) : style.textFace}
+          onChange={(v) => {
+            style.setTextFace(v);
+            if (text) onPatchSelected({ font: v });
+          }}
+          options={TEXT_FACES}
+        />
+      </div>
+      <SwitchRow
+        label="Text on a pill"
+        checked={text ? isPill(text) : style.textPill}
+        onChange={(v) => {
+          style.setTextPill(v);
+          if (text) onPatchSelected({ pill: v });
+        }}
+      />
+    </>
+  );
+}
+
 function MarksSection({
+  project,
   selected,
   style,
   onPatchSelected,
   onDeleteSelected,
-}: Pick<ShotInspectorProps, "selected" | "style" | "onPatchSelected" | "onDeleteSelected">) {
+}: Pick<
+  ShotInspectorProps,
+  "project" | "selected" | "style" | "onPatchSelected" | "onDeleteSelected"
+>) {
   const redactValue = selected?.kind === "blur" ? redactStyleOf(selected) : style.redactStyle;
   const activeColor = selected && selected.kind !== "blur" ? selected.color : style.color;
   const activeStroke = selected ? selected.stroke_width : style.strokeWidth;
@@ -104,6 +145,13 @@ function MarksSection({
           options={REDACT_OPTIONS}
         />
       </div>
+      {project.baked_redactions && (
+        <p className="m-0 text-2xs text-ink-3">
+          Redactions made in Quick Annotate are part of this picture. They can’t be moved or
+          removed.
+        </p>
+      )}
+      <TextRows selected={selected} style={style} onPatchSelected={onPatchSelected} />
     </Section>
   );
 }
@@ -202,6 +250,7 @@ export function ShotInspector({
       aria-label="Inspector"
     >
       <MarksSection
+        project={project}
         selected={selected}
         style={style}
         onPatchSelected={onPatchSelected}

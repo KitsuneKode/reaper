@@ -6,9 +6,12 @@ import {
   type RedactionCells,
   penPathData,
   REDACT_SOLID_FILL,
+  redactionShape,
   redactStyleOf,
+  shotUnit,
   tracePen,
 } from "../src/editor/annotations";
+import { MARK_SPEC } from "../src/editor/markSpec";
 import { REDACT_OPTIONS, TOOLS, toolForKey } from "../src/editor/screenshot/constants";
 import {
   constrainSquare,
@@ -247,8 +250,36 @@ describe("redact styles", () => {
     expect(names(calls)).not.toContain("drawImage");
     expect(argsOf(calls, "set:fillStyle")).toContainEqual([REDACT_SOLID_FILL]);
     expect(REDACT_SOLID_FILL).toBe("#000000");
+    const drawn = { x: 0.1 * W, y: 0.2 * H, w: 0.4 * W, h: 0.4 * H };
+    const shape = redactionShape(drawn, MARK_SPEC.redact.radius * shotUnit(W, H));
     const [box] = argsOf(calls, "fillRect");
-    [0.1 * W, 0.2 * H, 0.4 * W, 0.4 * H].forEach((v, i) => expect(box?.[i]).toBeCloseTo(v, 6));
+    [shape.x, shape.y, shape.w, shape.h].forEach((v, i) => expect(box?.[i]).toBeCloseTo(v, 6));
+    const [clip] = argsOf(calls, "roundRect");
+    [shape.x, shape.y, shape.w, shape.h, shape.r].forEach((v, i) =>
+      expect(clip?.[i]).toBeCloseTo(v, 6),
+    );
+  });
+
+  test("a redaction's rounded corners still cover every corner of the box that was drawn", () => {
+    for (const [w, h, radius] of [
+      [400, 300, 6],
+      [40, 30, 18],
+      [12, 900, 9],
+      [200, 200, 0],
+    ]) {
+      const drawn = { x: 10, y: 20, w, h };
+      const s = redactionShape(drawn, radius);
+      expect(s.x).toBeLessThanOrEqual(drawn.x);
+      expect(s.x + s.w).toBeGreaterThanOrEqual(drawn.x + drawn.w);
+      const cx = s.x + s.r;
+      const cy = s.y + s.r;
+      if (radius > 0) {
+        expect(Math.hypot(cx - drawn.x, cy - drawn.y) + 0.5).toBeLessThanOrEqual(s.r + 1e-9);
+      } else {
+        expect(s).toEqual({ ...drawn, r: 0 });
+      }
+      expect(s.x).toBeGreaterThanOrEqual(drawn.x - radius);
+    }
   });
 
   test("redaction cells are only built when a pixelate or blur redaction needs them", () => {

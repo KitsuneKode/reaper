@@ -205,7 +205,13 @@ export interface AnnotationItem {
   step_number?: number;
   points?: AnnotationPoint[];
   redact_style?: RedactStyle;
+  /** Text face; absent is "sans". */
+  font?: TextFace;
+  /** Text on a filled pill (absent or true) or outlined ink on the picture (false). */
+  pill?: boolean;
 }
+
+export type TextFace = "sans" | "display" | "mono";
 
 export interface CursorSample {
   t_ms: number;
@@ -279,6 +285,8 @@ export interface ScreenshotProject {
   demo_seed?: "dashboard" | "code";
   picture_path?: string | null;
   ocr_text?: string | null;
+  /** Redactions burned into `image_path` (Quick Annotate); they are pixels, not marks. */
+  baked_redactions?: boolean;
 }
 
 export interface VideoTrimRange {

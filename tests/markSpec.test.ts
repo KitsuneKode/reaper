@@ -3,11 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   arrowGeometry,
+  markSize,
   rectOf,
   redactionCellSizes,
+  redactionShape,
   shotUnit,
+  stepFontPx,
   stepRadius,
   strokeOf,
+  textBox,
+  textFontPx,
 } from "../src/editor/annotations";
 import { MARK_SPEC } from "../src/editor/markSpec";
 import type { AnnotationItem } from "../src/lib/types";
@@ -68,12 +73,35 @@ function agreement(W: number, H: number) {
       radius: round(Math.min(MARK_SPEC.rect.radius * u, r.w / 2, r.h / 2)),
     },
     highlightRadius: round(MARK_SPEC.highlight.radius * u),
-    stepRadius: round(stepRadius(u)),
-    stepFontPx: Math.round(MARK_SPEC.step.fontSize * u),
-    textFontPx: Math.round(MARK_SPEC.text.fontSize * u),
-    textHeight: round(MARK_SPEC.text.height * u),
-    textPadX: round(MARK_SPEC.text.padX * u),
+    spotlightRadius: round(MARK_SPEC.spotlight.radius * u),
+    sizes: Object.fromEntries(
+      Object.values(MARK_SPEC.strokeWidths).map((stroke_width) => {
+        const step = mark("step", { stroke_width, step_number: 7 });
+        const one = textBox(mark("text", { stroke_width, text: "x" }), W, H, u);
+        const two = textBox(mark("text", { stroke_width, text: "x\ny" }), W, H, u);
+        return [
+          markSize({ stroke_width }),
+          {
+            stepRadius: round(stepRadius(step, u)),
+            stepFontPx: stepFontPx(step, u),
+            stepFontPxLong: stepFontPx({ ...step, step_number: 128 }, u),
+            textFontPx: textFontPx(step, u),
+            textPadX: round(one.padX),
+            textPadY: round(one.padY),
+            textLineHeight: round(one.lineH),
+            textRadius: round(one.r),
+            textTop: round(one.y),
+            textHeight: round(one.h),
+            textTwoLineTop: round(two.y),
+            textTwoLineHeight: round(two.h),
+          },
+        ];
+      }),
+    ),
     redactRadius: round(MARK_SPEC.redact.radius * u),
+    redactShape: Object.fromEntries(
+      Object.entries(redactionShape(r, MARK_SPEC.redact.radius * u)).map(([k, v]) => [k, round(v)]),
+    ),
     redactCells: redactionCellSizes(W, H),
   };
 }
@@ -93,6 +121,19 @@ describe("mark spec", () => {
       },
       cases: SIZES.map(([W, H]) => agreement(W, H)),
     });
+  });
+
+  test("a size maps from any stroke width the way Cairo maps S, M and L", () => {
+    expect([1, 3, 3.5, 4, 5, 6, 9].map((stroke_width) => markSize({ stroke_width }))).toEqual([
+      "thin",
+      "thin",
+      "regular",
+      "regular",
+      "regular",
+      "bold",
+      "bold",
+    ]);
+    expect(shotUnit(640, 400)).toBe(MARK_SPEC.unitMin);
   });
 
   test("a short arrow keeps a visible head", () => {
