@@ -289,7 +289,7 @@ export function useVideoPlayer({
     if (!c || c.width === 0) return;
     drawCountRef.current += 1;
     if (compareRef.current) {
-      drawRawFrame(c, videoRef.current);
+      drawRawFrame(c, videoRef.current, p, ms);
       return;
     }
     drawVideoComposite(

@@ -153,10 +153,12 @@ export function useTimelineHover(
     if (!c) return;
     const p = projectRef.current;
     const sprite = spriteRef.current;
+    const tile = sprite ? spriteTileAt(sprite, msRef.current) : 0;
     const still = sprite
       ? {
           source: sprite.image,
-          region: spriteTileRect(sprite, spriteTileAt(sprite, msRef.current)),
+          region: spriteTileRect(sprite, tile),
+          atMs: tile * sprite.intervalMs,
         }
       : null;
     drawVideoComposite(c, p, msRef.current, { still, webcam: webcamVideoRef.current });

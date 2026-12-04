@@ -1,0 +1,236 @@
+{
+  "cases": [
+    {
+      "fps": 24,
+      "redactions": [
+        {
+          "fromMs": 958.333333,
+          "id": "p",
+          "monitor": null,
+          "rect": [0.31, 0.3, 0.52, 0.5],
+          "style": "pixelate",
+          "toMs": 2125.0
+        },
+        {
+          "fromMs": 1958.333333,
+          "id": "m",
+          "monitor": "DP-3",
+          "rect": [0.5, 0.5, 0.7, 0.6],
+          "style": "blur",
+          "toMs": 2541.666667
+        },
+        {
+          "fromMs": -41.666667,
+          "id": "s",
+          "monitor": null,
+          "rect": [0.1, 0.2, 0.4, 0.4],
+          "style": "solid",
+          "toMs": 1041.666667
+        },
+        {
+          "fromMs": -41.666667,
+          "id": "legacy",
+          "monitor": null,
+          "rect": [0.05, 0.05, 0.1, 0.1],
+          "style": "solid",
+          "toMs": 83.333333
+        }
+      ]
+    },
+    {
+      "fps": 30,
+      "redactions": [
+        {
+          "fromMs": 1000.0,
+          "id": "p",
+          "monitor": null,
+          "rect": [0.31, 0.3, 0.52, 0.5],
+          "style": "pixelate",
+          "toMs": 2133.333333
+        },
+        {
+          "fromMs": 1966.666667,
+          "id": "m",
+          "monitor": "DP-3",
+          "rect": [0.5, 0.5, 0.7, 0.6],
+          "style": "blur",
+          "toMs": 2533.333333
+        },
+        {
+          "fromMs": -33.333333,
+          "id": "s",
+          "monitor": null,
+          "rect": [0.1, 0.2, 0.4, 0.4],
+          "style": "solid",
+          "toMs": 1033.333333
+        },
+        {
+          "fromMs": -33.333333,
+          "id": "legacy",
+          "monitor": null,
+          "rect": [0.05, 0.05, 0.1, 0.1],
+          "style": "solid",
+          "toMs": 66.666667
+        }
+      ]
+    },
+    {
+      "fps": 60,
+      "redactions": [
+        {
+          "fromMs": 1016.666667,
+          "id": "p",
+          "monitor": null,
+          "rect": [0.31, 0.3, 0.52, 0.5],
+          "style": "pixelate",
+          "toMs": 2100.0
+        },
+        {
+          "fromMs": 1983.333333,
+          "id": "m",
+          "monitor": "DP-3",
+          "rect": [0.5, 0.5, 0.7, 0.6],
+          "style": "blur",
+          "toMs": 2516.666667
+        },
+        {
+          "fromMs": -16.666667,
+          "id": "s",
+          "monitor": null,
+          "rect": [0.1, 0.2, 0.4, 0.4],
+          "style": "solid",
+          "toMs": 1016.666667
+        },
+        {
+          "fromMs": -16.666667,
+          "id": "legacy",
+          "monitor": null,
+          "rect": [0.05, 0.05, 0.1, 0.1],
+          "style": "solid",
+          "toMs": 50.0
+        }
+      ]
+    }
+  ],
+  "marks": [
+    {
+      "anchor": "screen",
+      "color": "#000000",
+      "end_ms": 1000,
+      "id": "s",
+      "kind": "blur",
+      "redact_style": "solid",
+      "start_ms": 0,
+      "step_number": null,
+      "stroke_width": 0.0,
+      "text": null,
+      "x1": 0.4,
+      "x2": 0.1,
+      "y1": 0.4,
+      "y2": 0.2
+    },
+    {
+      "anchor": "screen",
+      "color": "#000000",
+      "end_ms": 2083,
+      "id": "p",
+      "kind": "blur",
+      "redact_style": "pixelate",
+      "start_ms": 1041,
+      "step_number": null,
+      "stroke_width": 0.0,
+      "text": null,
+      "x1": 0.31,
+      "x2": 0.52,
+      "y1": 0.3,
+      "y2": 0.5
+    },
+    {
+      "anchor": "screen",
+      "color": "#000000",
+      "end_ms": 1000,
+      "id": "flat",
+      "kind": "blur",
+      "redact_style": "blur",
+      "start_ms": 0,
+      "step_number": null,
+      "stroke_width": 0.0,
+      "text": null,
+      "x1": 0.2,
+      "x2": 0.2,
+      "y1": 0.2,
+      "y2": 0.6
+    },
+    {
+      "anchor": "screen",
+      "color": "#000000",
+      "end_ms": 2500,
+      "id": "m",
+      "kind": "blur",
+      "monitor": "DP-3",
+      "redact_style": "blur",
+      "start_ms": 2000,
+      "step_number": null,
+      "stroke_width": 0.0,
+      "text": null,
+      "x1": 0.5,
+      "x2": 0.7,
+      "y1": 0.5,
+      "y2": 0.6
+    },
+    {
+      "anchor": "screen",
+      "color": "#000000",
+      "end_ms": 20,
+      "id": "legacy",
+      "kind": "blur",
+      "start_ms": 10,
+      "step_number": null,
+      "stroke_width": 0.0,
+      "text": "solid",
+      "x1": 0.05,
+      "x2": 0.1,
+      "y1": 0.05,
+      "y2": 0.1
+    }
+  ],
+  "note": "Written by reaper-core's redact tests (REAPER_UPDATE_FIXTURES=1); the studio must agree.",
+  "sizes": [
+    {
+      "blur": [60, 34],
+      "cellsX": [22, 38],
+      "cellsXBlur": [17, 33],
+      "edges": [0, 187, 373, 560, 747, 933, 1120, 1307, 1493, 1680, 1867],
+      "pixelate": [72, 41],
+      "pixels": [595, 324, 999, 540],
+      "size": [1920, 1080]
+    },
+    {
+      "blur": [60, 38],
+      "cellsX": [22, 38],
+      "cellsXBlur": [17, 33],
+      "edges": [0, 249, 498, 747, 996, 1244, 1493, 1742, 1991, 2240, 2489],
+      "pixelate": [72, 45],
+      "pixels": [793, 480, 1332, 800],
+      "size": [2560, 1600]
+    },
+    {
+      "blur": [60, 34],
+      "cellsX": [22, 38],
+      "cellsXBlur": [17, 33],
+      "edges": [0, 133, 266, 398, 531, 664, 797, 930, 1062, 1195, 1328],
+      "pixelate": [72, 40],
+      "pixels": [423, 230, 711, 384],
+      "size": [1366, 768]
+    },
+    {
+      "blur": [44, 33],
+      "cellsX": [16, 28],
+      "cellsXBlur": [12, 24],
+      "edges": [0, 106, 211, 317, 423, 528, 634, 740],
+      "pixelate": [53, 40],
+      "pixels": [248, 180, 416, 300],
+      "size": [800, 600]
+    }
+  ]
+}

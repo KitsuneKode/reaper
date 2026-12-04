@@ -213,6 +213,18 @@ export interface AnnotationItem {
 
 export type TextFace = "sans" | "display" | "mono";
 
+/**
+ * A mark on a take (docs/ANNOTATIONS.md), mirrored from Rust's `VideoAnnotation`: the
+ * screenshot mark, shown from `start_ms` to `end_ms` on the source clock. Only redactions
+ * (`kind: "blur"`) are drawn so far.
+ */
+export interface VideoAnnotation extends AnnotationItem {
+  start_ms: number;
+  end_ms: number;
+  anchor: "screen" | "frame";
+  monitor?: string;
+}
+
 export interface CursorSample {
   t_ms: number;
   x: number;
@@ -429,6 +441,8 @@ export interface VideoProject {
   kind: "video";
   id: string;
   revision?: number;
+  /** Marks on the take; redactions replace the recording's pixels in every renderer. */
+  annotations?: VideoAnnotation[];
   title: string;
   created_at: string;
   video_path: string;

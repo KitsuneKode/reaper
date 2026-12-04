@@ -14,6 +14,7 @@ import {
   markRect,
 } from "../lib/format";
 import { monitorTransitionAt } from "../lib/monitorTransition";
+import { activeAt, drawRedactions, type PictureSource, redactionsOf } from "./video/redactions";
 import { reframeTrackFor, viewRectAt } from "../lib/reframe";
 import {
   activeCaptionAt,
@@ -447,8 +448,15 @@ function drawCursor(
 
 export interface CompositeMedia {
   video?: HTMLVideoElement | null;
-  /** A still of the screen (a filmstrip tile) drawn in place of the video. */
-  still?: { source: CanvasImageSource; region: [number, number, number, number] } | null;
+  /**
+   * A still of the screen (a filmstrip tile) drawn in place of the video. `atMs` is the
+   * moment the still shows; a redaction active then or at the drawn time is drawn solid.
+   */
+  still?: {
+    source: CanvasImageSource;
+    region: [number, number, number, number];
+    atMs?: number;
+  } | null;
   webcam?: HTMLVideoElement | null;
   monitors?: Record<string, HTMLVideoElement | null>;
 }
@@ -496,12 +504,23 @@ function cameraSource(
   return packed ? { el: packed.source, region: packed.camera } : null;
 }
 
-function drawContained(ctx: CanvasRenderingContext2D, v: HTMLVideoElement, W: number, H: number) {
+function drawContained(
+  ctx: CanvasRenderingContext2D,
+  v: HTMLVideoElement,
+  W: number,
+  H: number,
+): [number, number, number, number] {
   const s = Math.min(W / v.videoWidth, H / v.videoHeight);
   const w = v.videoWidth * s;
   const h = v.videoHeight * s;
   ctx.drawImage(v, (W - w) / 2, (H - h) / 2, w, h);
+  return [(W - w) / 2, (H - h) / 2, w, h];
 }
+
+const wholeVideo = (v: HTMLVideoElement): PictureSource => ({
+  el: v,
+  region: [0, 0, v.videoWidth, v.videoHeight],
+});
 
 function drawMonitorLayers(
   ctx: CanvasRenderingContext2D,
@@ -522,15 +541,29 @@ function drawMonitorLayers(
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, W, H);
     ctx.translate(layer.dx * W, layer.dy * H);
-    drawContained(ctx, v, W, H);
+    const rect = drawContained(ctx, v, W, H);
+    const live = activeAt(redactionsOf(project), tMs, layer.monitor);
+    if (live.length > 0) {
+      const track = project.monitor_tracks?.find((t) => t.name === layer.monitor);
+      const [recW, recH] = track ? [track.width, track.height] : [v.videoWidth, v.videoHeight];
+      drawRedactions(ctx, live, rect, recW, recH, wholeVideo(v));
+    }
     ctx.restore();
     drew = true;
   }
   return drew;
 }
 
-/** The recording as captured, letterboxed on black: the "before" of an A/B compare. */
-export function drawRawFrame(canvas: HTMLCanvasElement, video: HTMLVideoElement | null) {
+/**
+ * The recording as captured, letterboxed on black: the "before" of an A/B compare. The
+ * take's redactions stay on; the compare is of effects, not privacy.
+ */
+export function drawRawFrame(
+  canvas: HTMLCanvasElement,
+  video: HTMLVideoElement | null,
+  project: Pick<VideoProject, "annotations" | "fps" | "width" | "height">,
+  tMs: number,
+) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   ctx.save();
@@ -538,7 +571,11 @@ export function drawRawFrame(canvas: HTMLCanvasElement, video: HTMLVideoElement 
   ctx.globalAlpha = 1;
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  if (isReady(video)) drawContained(ctx, video, canvas.width, canvas.height);
+  if (isReady(video)) {
+    const rect = drawContained(ctx, video, canvas.width, canvas.height);
+    const live = activeAt(redactionsOf(project), tMs);
+    drawRedactions(ctx, live, rect, project.width, project.height, wholeVideo(video));
+  }
   ctx.restore();
 }
 
@@ -909,6 +946,20 @@ function paintComposite(
   } else {
     ctx.fillStyle = "#0B0B0D";
     ctx.fillRect(0, 0, fullW, fullH);
+  }
+  if (!drewMonitors) {
+    const reds = redactionsOf(project);
+    const stillAt = media.still?.atMs;
+    const live =
+      stillAt === undefined
+        ? activeAt(reds, tMs)
+        : reds.filter((r) => activeAt([r], tMs).length > 0 || activeAt([r], stillAt).length > 0);
+    const source: PictureSource | null = packed
+      ? { el: packed.source, region: packed.screen }
+      : !media.still && isReady(vid)
+        ? wholeVideo(vid)
+        : null;
+    drawRedactions(ctx, live, [0, 0, fullW, fullH], project.width, project.height, source);
   }
 
   if (samples.length > 0) {

@@ -27,6 +27,7 @@ import { migrateTakes } from "./voiceover";
 import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
 import type { FilmSprite } from "./media";
+import { redactionsOf } from "./redactions";
 
 const FOCUS_TRIES = 8;
 
@@ -144,6 +145,8 @@ export const VideoTimeline = memo(function VideoTimeline({
     }),
     [totalDur, trackWidth, trim.start_ms, trim.end_ms],
   );
+  const { annotations, fps } = project;
+  const redactions = useMemo(() => redactionsOf({ annotations, fps }), [annotations, fps]);
   const wave = useMemo(
     () => buildWave(peaks, geo.trimWidthPx, trim, totalDur),
     [peaks, geo.trimWidthPx, trim, totalDur],
@@ -267,6 +270,7 @@ export const VideoTimeline = memo(function VideoTimeline({
               trim={trim}
               geo={geo}
               filmstrip={filmstrip}
+              redactions={redactions}
               switches={view.monitorSwitches}
               handlers={trimHandlers}
               dragConfig={dragConfig}

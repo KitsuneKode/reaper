@@ -39,6 +39,7 @@ import {
 } from "./voiceover";
 import { TL_ZOOM_MAX, VIDEO_TRACK_H, WAVE_H } from "./constants";
 import { type FilmSprite, spriteTileAt, spriteTileStyle } from "./media";
+import { activeAt, type Redaction } from "./redactions";
 import {
   type BlockDragMode,
   buildRuler,
@@ -306,6 +307,22 @@ export const TimelineRuler = memo(function TimelineRuler({
   );
 });
 
+/** Black boxes over a tile wherever a redaction is active at the moment it shows. */
+function TileRedactions({ list }: { list: readonly Redaction[] }) {
+  return list.map((r) => (
+    <span
+      key={r.id}
+      className="absolute bg-redact"
+      style={{
+        left: `${r.rect[0] * 100}%`,
+        top: `${r.rect[1] * 100}%`,
+        width: `${(r.rect[2] - r.rect[0]) * 100}%`,
+        height: `${(r.rect[3] - r.rect[1]) * 100}%`,
+      }}
+    />
+  ));
+}
+
 function FilmStrip({
   tiles,
   sprite,
@@ -313,6 +330,7 @@ function FilmStrip({
   prefix,
   className,
   style,
+  redactions,
 }: {
   tiles: (number | null)[];
   sprite: FilmSprite | null;
@@ -320,18 +338,23 @@ function FilmStrip({
   prefix: string;
   className: string;
   style?: CSSProperties;
+  redactions: readonly Redaction[];
 }) {
   return (
     <div className={className} style={style} aria-hidden="true">
       {tiles.map((tile, i) => (
         <span
           key={`${prefix}-${Math.round((i / Math.max(1, tiles.length)) * 10000)}`}
-          className="ve-film-tile"
+          className="ve-film-tile relative overflow-hidden"
           style={{
             width: tileW,
             ...(sprite && tile !== null ? spriteTileStyle(sprite, tile, tileW, VIDEO_TRACK_H) : {}),
           }}
-        />
+        >
+          {sprite && tile !== null && redactions.length > 0 && (
+            <TileRedactions list={activeAt(redactions, tile * sprite.intervalMs)} />
+          )}
+        </span>
       ))}
     </div>
   );
@@ -441,7 +464,9 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   dragConfig,
   onRestoreCut,
   onUpdateRamp,
+  redactions,
 }: {
+  redactions: readonly Redaction[];
   width: number;
   height: number;
   trim: VideoTrimRange;
@@ -473,6 +498,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
         tileW={tileW}
         prefix="ghost"
         className="ve-film is-ghost"
+        redactions={redactions}
       />
       <div className="ve-clip" style={{ left: trimStartPx, width: trimWidthPx }}>
         <FilmStrip
@@ -480,6 +506,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
           sprite={filmstrip}
           tileW={tileW}
           prefix="clip"
+          redactions={redactions}
           className="ve-film"
           style={{ width: trackWidth, transform: `translate3d(${-trimStartPx}px,0,0)` }}
         />

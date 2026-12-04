@@ -406,6 +406,70 @@ mod tests {
         serde_json::from_value(raw).unwrap()
     }
 
+    /// `tests/fixtures/redaction-golden.json`: what this module makes of a few takes, which
+    /// `tests/redactions.test.ts` holds the studio to.
+    #[test]
+    fn the_studio_draws_the_same_redactions() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/redaction-golden.json"
+        );
+        let mut with_monitor = annotation("m", [0.5, 0.5, 0.7, 0.6], "blur", (2000, 2500));
+        with_monitor.monitor = Some("DP-3".into());
+        let mut legacy = annotation("legacy", [0.05, 0.05, 0.1, 0.1], "x", (10, 20));
+        legacy.mark.redact_style = None;
+        legacy.mark.text = Some("solid".into());
+        let marks = vec![
+            annotation("s", [0.4, 0.4, 0.1, 0.2], "solid", (0, 1000)),
+            annotation("p", [0.31, 0.3, 0.52, 0.5], "pixelate", (1041, 2083)),
+            annotation("flat", [0.2, 0.2, 0.2, 0.6], "blur", (0, 1000)),
+            with_monitor,
+            legacy,
+        ];
+        let round = |v: f64| (v * 1e6).round() / 1e6;
+        let mut cases = Vec::new();
+        for fps in [24u32, 30, 60] {
+            let list: Vec<_> = redactions_of(&project(fps, marks.clone()))
+                .into_iter()
+                .map(|r| {
+                    serde_json::json!({"id": r.id, "rect": r.rect, "style": format!("{:?}", r.style).to_lowercase(),
+                        "fromMs": round(r.from_ms), "toMs": round(r.to_ms), "monitor": r.monitor})
+                })
+                .collect();
+            cases.push(serde_json::json!({"fps": fps, "redactions": list}));
+        }
+        let mut sizes = Vec::new();
+        for (w, h) in [(1920u32, 1080u32), (2560, 1600), (1366, 768), (800, 600)] {
+            let r = &redactions_of(&project(30, vec![marks[1].clone()]))[0];
+            let [x0, y0, x1, y1] = r.pixels(w, h);
+            let (pc, pr) = grid(RedactStyle::Pixelate, w, h);
+            let (bc, br) = grid(RedactStyle::Blur, w, h);
+            sizes.push(serde_json::json!({
+                "size": [w, h], "pixels": [x0, y0, x1, y1],
+                "pixelate": [pc, pr], "blur": [bc, br],
+                "cellsX": cells_over(x0, x1, pc, w, 0), "cellsXBlur": cells_over(x0, x1, bc, w, 1),
+                "edges": (0..=pc).step_by(7).map(|k| cell_edge(k, pc, w)).collect::<Vec<_>>(),
+            }));
+        }
+        let got = serde_json::json!({
+            "note": "Written by reaper-core's redact tests (REAPER_UPDATE_FIXTURES=1); the studio must agree.",
+            "marks": marks, "cases": cases, "sizes": sizes,
+        });
+        if std::env::var("REAPER_UPDATE_FIXTURES").as_deref() == Ok("1") {
+            std::fs::write(
+                path,
+                format!("{}\n", serde_json::to_string_pretty(&got).unwrap()),
+            )
+            .unwrap();
+        }
+        let want: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            got, want,
+            "run with REAPER_UPDATE_FIXTURES=1 after a deliberate change"
+        );
+    }
+
     #[test]
     fn the_grid_is_the_screenshot_editors() {
         let raw: serde_json::Value =
