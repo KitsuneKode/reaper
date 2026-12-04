@@ -1,5 +1,5 @@
 import { Captions, Download, FolderOpen, Music, Plus, Trash2, Wand2, X } from "lucide-react";
-import { type FormEvent, useId, useRef, useState } from "react";
+import { type FormEvent, useCallback, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
@@ -13,6 +13,7 @@ import {
   DEFAULT_CAPTION_STYLE,
 } from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+import { TranscriptPanel } from "./TranscriptPanel";
 import { retimeCueText } from "../../../lib/captionText";
 import type { CaptionCue } from "../../../lib/types";
 
@@ -504,6 +505,24 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   );
 }
 
+function TranscriptGroup({ project, player, edits }: InspectorContext) {
+  const { updateProject } = edits;
+  const { projectRef, playheadRef, seekTo } = player;
+  const onChangeCuts = useCallback(
+    (cuts: [number, number][]) => updateProject({ trim: { ...projectRef.current.trim, cuts } }),
+    [projectRef, updateProject],
+  );
+  return (
+    <TranscriptPanel
+      captions={project.captions ?? []}
+      cuts={project.trim.cuts}
+      playheadRef={playheadRef}
+      onSeek={seekTo}
+      onChangeCuts={onChangeCuts}
+    />
+  );
+}
+
 export function AudioTab(ctx: InspectorContext) {
   return (
     <>
@@ -512,6 +531,7 @@ export function AudioTab(ctx: InspectorContext) {
       <MusicGroup {...ctx} />
       <StudioMixGroup {...ctx} />
       <CaptionsGroup {...ctx} />
+      <TranscriptGroup {...ctx} />
       <PreviewGroup {...ctx} />
     </>
   );
