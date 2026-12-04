@@ -438,6 +438,10 @@ export function snapTargetsOf(project: VideoProject, playheadMs: number): number
   for (const r of project.trim.speed_ramps ?? []) pts.add(r.end_ms);
   for (const c of project.captions ?? []) pts.add(c.end_ms);
   for (const kf of project.webcam?.keyframes ?? []) pts.add(kf.end_ms);
+  for (const m of project.annotations ?? []) {
+    pts.add(m.start_ms);
+    pts.add(m.end_ms);
+  }
   pts.add(Math.round(playheadMs));
   return [...pts].toSorted((a, b) => a - b);
 }

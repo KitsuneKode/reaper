@@ -1,6 +1,13 @@
 # Video annotations: the plan
 
-Nothing here is built yet. This page is the contract the build follows: what a
+**Built so far** (`feat/batch3-reconcile`): phase 1 (unknown fields pass through;
+`min_reader` refuses saves and exports of a newer take), phase 2 (redactions in the
+preview, GPU export and fallback, with the leak, frame-edge, monitor and round-trip tests),
+and placing redactions in the studio (the Marks lane, stage handles, the Canvas inspector's
+"Hidden regions"). Not yet: the marks of phase 3 and phase 4. Phase 1 ships in a release
+of its own before any build writes `annotations`.
+
+This page is the contract the build follows: what a
 mark on a take is, where it sits among the layers, how a redaction keeps a
 secret through every renderer, and what happens at the edges. It covers what
 Neon's review asked of §3 (phase 4): the schema, the z-order contract,

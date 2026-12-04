@@ -222,6 +222,30 @@ describe("quiet spans and range drags", () => {
     for (const z of p.zooms) expect(targets).toContain(z.end_ms);
     expect(targets).toEqual(targets.toSorted((a, b) => a - b));
   });
+
+  test("a hidden region's start and end are snap targets", () => {
+    const p = {
+      ...createDemoVideoProject(),
+      annotations: [
+        {
+          id: "m",
+          kind: "blur" as const,
+          x1: 0.1,
+          y1: 0.1,
+          x2: 0.2,
+          y2: 0.2,
+          color: "#000000",
+          stroke_width: 0,
+          start_ms: 2_345,
+          end_ms: 5_432,
+          anchor: "screen" as const,
+        },
+      ],
+    };
+    const targets = snapTargetsOf(p, 0);
+    expect(targets).toContain(2_345);
+    expect(targets).toContain(5_432);
+  });
 });
 
 const range = (start_ms: number, end_ms: number) => ({ start_ms, end_ms });
