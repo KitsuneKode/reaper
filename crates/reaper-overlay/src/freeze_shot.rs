@@ -18,6 +18,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const NATIVE_CAPTURE_BUDGET: Duration = Duration::from_millis(1500);
@@ -25,6 +27,13 @@ const NATIVE_CAPTURE_BUDGET: Duration = Duration::from_millis(1500);
 /// too, and the capture worker is joined, so this is what keeps a freeze-shot bounded.
 const GRIM_BUDGET: Duration = Duration::from_secs(4);
 const CHILD_POLL: Duration = Duration::from_millis(20);
+
+const PROBE_UNKNOWN: u8 = 0;
+const PROBE_ALLOWED: u8 = 1;
+const PROBE_BLOCKED: u8 = 2;
+
+static NATIVE_PROBE: AtomicU8 = AtomicU8::new(PROBE_UNKNOWN);
+static NATIVE_PROBE_LOCK: Mutex<()> = Mutex::new(());
 
 const DRAG_THRESHOLD: f64 = 8.0;
 type Point = (f64, f64);
@@ -246,6 +255,64 @@ impl Pixels {
         })
     }
 
+    fn from_ppm(bytes: &[u8]) -> Result<Self> {
+        let mut cursor = 0usize;
+        let next_token = |cur: &mut usize| -> Option<&[u8]> {
+            while *cur < bytes.len() {
+                if bytes[*cur] == b'#' {
+                    while *cur < bytes.len() && bytes[*cur] != b'\n' {
+                        *cur += 1;
+                    }
+                } else if bytes[*cur].is_ascii_whitespace() {
+                    *cur += 1;
+                } else {
+                    break;
+                }
+            }
+            let start = *cur;
+            while *cur < bytes.len() && !bytes[*cur].is_ascii_whitespace() && bytes[*cur] != b'#' {
+                *cur += 1;
+            }
+            (*cur > start).then_some(&bytes[start..*cur])
+        };
+        let magic = next_token(&mut cursor).context("empty PPM")?;
+        if magic != b"P6" {
+            bail!("unsupported PPM magic");
+        }
+        let width_tok = next_token(&mut cursor).context("missing PPM width")?;
+        let height_tok = next_token(&mut cursor).context("missing PPM height")?;
+        let maxval_tok = next_token(&mut cursor).context("missing PPM maxval")?;
+        let width: i32 = std::str::from_utf8(width_tok)?.parse()?;
+        let height: i32 = std::str::from_utf8(height_tok)?.parse()?;
+        let maxval: u32 = std::str::from_utf8(maxval_tok)?.parse()?;
+        if width <= 0 || height <= 0 || maxval != 255 {
+            bail!("unsupported PPM dimensions or maxval");
+        }
+        if cursor >= bytes.len() || !bytes[cursor].is_ascii_whitespace() {
+            bail!("missing PPM header separator");
+        }
+        cursor += 1;
+        let rowstride = width.checked_mul(3).context("PPM capture too wide")?;
+        let expected = usize::try_from(rowstride)?
+            .checked_mul(usize::try_from(height)?)
+            .context("PPM capture too large")?;
+        let payload = bytes
+            .get(cursor..cursor + expected)
+            .context("truncated PPM pixel data")?;
+        Ok(Self {
+            bytes: glib::Bytes::from(payload),
+            width,
+            height,
+            rowstride,
+            alpha: false,
+        })
+    }
+
+    fn load_ppm(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).context("read frozen PPM")?;
+        Self::from_ppm(&bytes)
+    }
+
     fn pixbuf(&self) -> Pixbuf {
         Pixbuf::from_bytes(
             &self.bytes,
@@ -288,6 +355,7 @@ impl TempCapture {
 
 impl Drop for TempCapture {
     fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("frame.ppm"));
         let _ = fs::remove_file(self.0.join("frame.png"));
         let _ = fs::remove_dir(&self.0);
     }
@@ -332,32 +400,149 @@ fn status_within(command: &mut Command, budget: Duration) -> Result<ExitStatus> 
     }
 }
 
+fn hypr_permissions_enforced() -> bool {
+    let Some(opt) = crate::hypr::option_json("ecosystem:enforce_permissions") else {
+        return false;
+    };
+    opt.get("bool").and_then(serde_json::Value::as_bool) == Some(true)
+        || opt.get("int").and_then(serde_json::Value::as_i64) == Some(1)
+}
+
+fn native_capture_session_identity() -> Option<(String, String)> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        .ok()
+        .filter(|s| !s.is_empty() && !s.contains('\t') && !s.contains('\n'))?;
+    let exe = fs::canonicalize("/proc/self/exe").ok()?;
+    let exe = exe.to_string_lossy();
+    if exe.contains('\t') || exe.contains('\n') {
+        return None;
+    }
+    Some((sig.clone(), format!("{sig}\t{exe}")))
+}
+
+fn native_capture_blocked_path() -> PathBuf {
+    crate::bridge_client::runtime_dir().join("native-capture-blocked")
+}
+
+fn is_native_capture_blocked_in(path: &Path, key: &str) -> bool {
+    fs::read_to_string(path)
+        .map(|body| body.lines().any(|line| line == key))
+        .unwrap_or(false)
+}
+
+fn record_native_capture_blocked_in(path: &Path, sig: &str, key: &str) {
+    let prefix = format!("{sig}\t");
+    let mut lines: Vec<String> = fs::read_to_string(path)
+        .ok()
+        .map(|body| {
+            body.lines()
+                .filter(|line| line.starts_with(&prefix))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !lines.iter().any(|line| line == key) {
+        lines.push(key.to_string());
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let tmp = parent.join(format!(
+        ".native-capture-blocked.{}",
+        glib::uuid_string_random()
+    ));
+    if let Ok(mut file) = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+    {
+        let content = format!("{}\n", lines.join("\n"));
+        if file.write_all(content.as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, path);
+            return;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn looks_like_permission_timeout(err: &anyhow::Error) -> bool {
+    err.to_string().contains("timed out waiting for the frame")
+}
+
+fn capture_output_grim(name: &str) -> Result<Pixels> {
+    let temp = TempCapture::new()?;
+    let ppm_path = temp.0.join("frame.ppm");
+    let status = status_within(
+        Command::new("grim")
+            .args(["-t", "ppm", "-o", name])
+            .arg(&ppm_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null()),
+        GRIM_BUDGET,
+    )
+    .context("run grim")?;
+    if !status.success() {
+        bail!("grim couldn't capture {name}");
+    }
+    Pixels::load_ppm(&ppm_path).or_else(|_| Pixels::load(&ppm_path))
+}
+
 /// One output's pixels: straight from the compositor over `ext_image_copy_capture_v1`
-/// into shared memory, or through `grim` when the compositor doesn't offer it.
+/// into shared memory, or through `grim` when the compositor doesn't offer it or hasn't
+/// allowlisted this executable for the active Hyprland session.
 fn capture_output(name: &str) -> Result<Pixels> {
+    if crate::executable_is_deleted() {
+        eprintln!("reaper-overlay: executable replaced on disk; using grim until re-exec");
+        return capture_output_grim(name);
+    }
+    let session_id = native_capture_session_identity();
+    if NATIVE_PROBE.load(Ordering::Acquire) == PROBE_BLOCKED {
+        return capture_output_grim(name);
+    }
+    if let Some((_, ref key)) = session_id {
+        if is_native_capture_blocked_in(&native_capture_blocked_path(), key) {
+            NATIVE_PROBE.store(PROBE_BLOCKED, Ordering::Release);
+            return capture_output_grim(name);
+        }
+    }
+
+    let _probe_guard = if NATIVE_PROBE.load(Ordering::Acquire) == PROBE_UNKNOWN {
+        Some(
+            NATIVE_PROBE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    } else {
+        None
+    };
+
+    if NATIVE_PROBE.load(Ordering::Acquire) == PROBE_BLOCKED {
+        return capture_output_grim(name);
+    }
+    if crate::executable_is_deleted() {
+        return capture_output_grim(name);
+    }
+
     match reaper_capture::shm_capture::capture_output_rgba_within(
         name,
         false,
         NATIVE_CAPTURE_BUDGET,
     ) {
-        Ok(frame) => Pixels::from_rgba(frame.width, frame.height, frame.pixels),
+        Ok(frame) => {
+            NATIVE_PROBE.store(PROBE_ALLOWED, Ordering::Release);
+            Pixels::from_rgba(frame.width, frame.height, frame.pixels)
+        }
         Err(native) => {
             eprintln!("reaper-overlay: native capture unavailable ({native:#}); using grim");
-            let temp = TempCapture::new()?;
-            let path = temp.0.join("frame.png");
-            let status = status_within(
-                Command::new("grim")
-                    .args(["-o", name, "-l", "1"])
-                    .arg(&path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null()),
-                GRIM_BUDGET,
-            )
-            .context("run grim")?;
-            if !status.success() {
-                bail!("grim couldn't capture {name}");
+            let pixels = capture_output_grim(name)?;
+            if looks_like_permission_timeout(&native) && hypr_permissions_enforced() {
+                NATIVE_PROBE.store(PROBE_BLOCKED, Ordering::Release);
+                if let Some((ref sig, ref key)) = session_id {
+                    record_native_capture_blocked_in(&native_capture_blocked_path(), sig, key);
+                }
             }
-            Pixels::load(&path)
+            Ok(pixels)
         }
     }
 }
@@ -668,6 +853,11 @@ fn show_selector(
     hint.set_halign(Align::Center);
     hint.set_valign(Align::End);
     hint.set_margin_bottom(24);
+    hint.set_margin_start(12);
+    hint.set_margin_end(12);
+    hint.set_wrap(true);
+    hint.set_wrap_mode(pango::WrapMode::WordChar);
+    hint.set_justify(gtk4::Justification::Center);
     hint.set_can_target(false);
     layers.add_overlay(&hint);
     win.set_child(Some(&layers));
@@ -1909,5 +2099,67 @@ mod tests {
             scroll_hud_placement(region(1440 + 50, 300), (0, 1440, 1280, 800)),
             (Edge::Bottom, false)
         );
+    }
+
+    #[test]
+    fn ppm_parser_decodes_binary_p6_and_rejects_malformed_input() -> Result<()> {
+        let mut raw = b"P6\n# grim capture\n2 1\n255\n".to_vec();
+        raw.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        let pixels = Pixels::from_ppm(&raw)?;
+        assert_eq!((pixels.width, pixels.height, pixels.rowstride), (2, 1, 6));
+        assert!(!pixels.alpha);
+        assert_eq!(pixels.bytes.as_ref(), &[10, 20, 30, 40, 50, 60]);
+
+        assert!(Pixels::from_ppm(b"P3\n1 1\n255\n0 0 0").is_err());
+        assert!(Pixels::from_ppm(b"P6\n2 1\n255\n123").is_err());
+        assert!(Pixels::from_ppm(b"P6\n1 1\n65535\n123456").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_capture_block_cache_is_scoped_to_hyprland_session_and_exe() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("reaper-perm-cache-{}", glib::uuid_string_random()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("native-capture-blocked");
+
+        let sig_old = "abc_100";
+        let sig_new = "def_200";
+        let key_old = format!("{sig_old}\t/home/u/.local/bin/reaper-overlay");
+        let key_dev = format!("{sig_old}\t/home/u/reaper/target/release/reaper-overlay");
+        let key_new = format!("{sig_new}\t/home/u/.local/bin/reaper-overlay");
+
+        assert!(!is_native_capture_blocked_in(&path, &key_old));
+        record_native_capture_blocked_in(&path, sig_old, &key_old);
+        assert!(is_native_capture_blocked_in(&path, &key_old));
+        assert!(!is_native_capture_blocked_in(&path, &key_dev));
+        assert!(!is_native_capture_blocked_in(&path, &key_new));
+
+        // Same session, second executable preserves the first entry.
+        record_native_capture_blocked_in(&path, sig_old, &key_dev);
+        assert!(is_native_capture_blocked_in(&path, &key_old));
+        assert!(is_native_capture_blocked_in(&path, &key_dev));
+
+        // New Hyprland session (relogin) prunes stale session entries.
+        record_native_capture_blocked_in(&path, sig_new, &key_new);
+        assert!(is_native_capture_blocked_in(&path, &key_new));
+        assert!(!is_native_capture_blocked_in(&path, &key_old));
+        assert!(!is_native_capture_blocked_in(&path, &key_dev));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn permission_timeout_classifier_matches_only_frame_wait_timeouts() {
+        assert!(looks_like_permission_timeout(&anyhow!(
+            "Wayland capture timed out waiting for the frame"
+        )));
+        assert!(!looks_like_permission_timeout(&anyhow!(
+            "Wayland output 'DP-1' not found"
+        )));
+        assert!(!looks_like_permission_timeout(&anyhow!(
+            "compositor has no ext_image_copy_capture_manager_v1"
+        )));
     }
 }

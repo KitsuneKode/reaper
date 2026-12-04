@@ -89,6 +89,8 @@ pub struct MonitorInfo {
     pub scale: f64,
     #[serde(default)]
     pub transform: i32,
+    #[serde(default)]
+    pub reserved: [i32; 4],
 }
 
 fn one() -> f64 {
@@ -118,6 +120,22 @@ impl MonitorInfo {
 
 pub fn monitors() -> Vec<MonitorInfo> {
     json("monitors").unwrap_or_default()
+}
+
+/// The island sometimes has no exclusive zone (for example when its bar is tucked).
+pub fn has_kuwai_island(connector: &str) -> bool {
+    let Some(outputs) = json::<serde_json::Value>("layers") else {
+        return false;
+    };
+    outputs[connector]["levels"]
+        .as_object()
+        .is_some_and(|levels| {
+            levels
+                .values()
+                .filter_map(serde_json::Value::as_array)
+                .flatten()
+                .any(|layer| layer["namespace"].as_str() == Some("kuwai-islandbar"))
+        })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -360,6 +378,7 @@ mod tests {
             height: 1440,
             scale: 1.25,
             transform: 0,
+            reserved: [0; 4],
         };
         assert_eq!(m.logical_size(), (2048, 1152));
         let r = MonitorInfo { transform: 1, ..m };
@@ -377,6 +396,7 @@ mod tests {
             height: 0,
             scale: 0.0,
             transform: 0,
+            reserved: [0; 4],
         });
         assert_eq!(parsed.logical_rect(), (2048, 0, 1920, 1080));
     }

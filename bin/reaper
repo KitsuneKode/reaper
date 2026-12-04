@@ -119,22 +119,37 @@ ensure_bridge() {
 }
 
 api_call() {
-    local method=$1 path=$2 body=${3:-}
-    ensure_bridge
-    local tok payload
-    tok="$(cat "$TOKEN_FILE")"
-    if [ "$method" = "GET" ]; then
-        printf 'header = "X-Reaper-Token: %s"\n' "$tok" \
-            | curl -fsS -K - "http://127.0.0.1:${PORT}${path}"
-    else
-        payload='{}'
-        if [ -n "$body" ]; then
-            payload="$body"
-        fi
-        printf 'header = "X-Reaper-Token: %s"\nheader = "Content-Type: application/json"\n' "$tok" \
-            | curl -fsS -K - -X "$method" "http://127.0.0.1:${PORT}${path}" \
-                -d "$payload"
+    local method=$1 path=$2 body=${3:-} idle_action=${4:-}
+    ensure_bridge || return 1
+    local tok response status reason
+    tok="$(cat "$TOKEN_FILE" 2>/dev/null)" || {
+        echo "Couldn't read the Reaper bridge token." >&2
+        return 1
+    }
+    local -a args=(--silent --write-out $'\n%{http_code}' -K - -X "$method")
+    if [ "$method" != "GET" ]; then
+        [ -n "$body" ] || body='{}'
+        args+=(-d "$body")
     fi
+    if ! response=$(printf 'header = "X-Reaper-Token: %s"\nheader = "Content-Type: application/json"\n' "$tok" \
+        | curl "${args[@]}" "http://127.0.0.1:${PORT}${path}" 2>/dev/null); then
+        echo "Couldn't reach the Reaper bridge." >&2
+        return 1
+    fi
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [[ "$status" == 2?? ]]; then
+        printf '%s\n' "$response"
+        return 0
+    fi
+    if [[ -n "$idle_action" && "$response" == '{"error":"no active recording"}' ]]; then
+        printf 'No recording to %s.\n' "$idle_action" >&2
+        return 3
+    fi
+    reason=$(jq -r '.error | select(type == "string")' <<< "$response" 2>/dev/null || true)
+    [ -n "$reason" ] || reason="Couldn't complete the Reaper request."
+    printf '%s\n' "$reason" >&2
+    return 1
 }
 
 overlay_bin() {
@@ -568,6 +583,24 @@ restart_idle_bridge() {
     systemctl --user try-restart reaper-bridge.service >/dev/null 2>&1 || true
 }
 
+regex_escape() {
+    printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'
+}
+
+notify_overlay_update() {
+    if [ -S "$RT_DIR/overlay.sock" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$RT_DIR/overlay.sock" <<'PY_UPDATE' >/dev/null 2>&1 || true
+import socket
+import sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+    connection.settimeout(1)
+    connection.connect(sys.argv[1])
+    connection.sendall(b"update-executable\n")
+    connection.recv(64)
+PY_UPDATE
+    fi
+}
+
 install_cmd() {
     local prefix="${HOME}/.local"
     while [ $# -gt 0 ]; do
@@ -605,8 +638,11 @@ install_cmd() {
             echo "reaper install: missing release binary $b (run: cd $ROOT && cargo build --release -p reaper-bridge -p reaper-overlay -p reaper-render -p reaper-mcp)" >&2
             return 1
         fi
+    done
+    for b in reaper-bridge reaper-overlay reaper-render reaper-mcp; do
         install -m755 "$ROOT/target/release/$b" "$bindir/$b"
     done
+    notify_overlay_update
     install -m755 "$ROOT/bin/reaper" "$bindir/reaper-studio"
     if [ -x "$ROOT/bin/reaper-iphone-cam" ]; then
         install -m755 "$ROOT/bin/reaper-iphone-cam" "$bindir/reaper-iphone-cam"
@@ -682,26 +718,18 @@ install_cmd() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$appdir" >/dev/null 2>&1 || true
     fi
-    if [ -S "$RT_DIR/overlay.sock" ] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$RT_DIR/overlay.sock" <<'PY_UPDATE' >/dev/null 2>&1 || true
-import socket
-import sys
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-    connection.settimeout(1)
-    connection.connect(sys.argv[1])
-    connection.sendall(b"update-executable\n")
-    connection.recv(64)
-PY_UPDATE
-    fi
     restart_idle_bridge
     echo "Installed Reaper into ${bindir} (CLI: ${bindir}/reaper-studio)"
     if [ -L "$bindir/reaper" ] && [ "$(readlink "$bindir/reaper")" = "reaper-studio" ]; then
         echo "  Alias symlink: ${bindir}/reaper -> reaper-studio"
     fi
-    echo "If Hyprland ecosystem:enforce_permissions is enabled, add to hyprland.conf (loaded on compositor start):"
-    echo "  permission = ^${bindir}/reaper-overlay$, screencopy, allow"
-    echo "  permission = ^/usr/bin/gpu-screen-recorder$, screencopy, allow"
-    echo "  (In an already-running Hyprland session, click 'Allow and remember' once.)"
+    local esc_bindir lua_bindir
+    esc_bindir=$(regex_escape "$bindir")
+    lua_bindir=${esc_bindir//\\/\\\\}
+    echo "If Hyprland ecosystem:enforce_permissions is enabled, allowlist these binaries in your Hyprland config (read once at compositor start — log out and back in to activate):"
+    echo "  Lua (Hyprland 0.57+): hl.permission({ binary = \"${lua_bindir}/reaper-overlay\", type = \"screencopy\", mode = \"allow\" })"
+    echo "  Legacy hyprland.conf: permission = ^${esc_bindir}/reaper-overlay$, screencopy, allow"
+    echo "                        permission = ^/usr/bin/gpu-screen-recorder$, screencopy, allow"
 }
 
 json_escape() {
@@ -819,7 +847,9 @@ setup_cmd() {
         local perm_state
         perm_state=$(hyprctl getoption ecosystem:enforce_permissions 2>/dev/null || true)
         if [[ "$perm_state" == *"bool: true"* || "$perm_state" == *"int: 1"* ]]; then
-            perm_block=$'\n# ── Hyprland Screencopy Permissions (least privilege) ──────────────────────\n'"permission = ^${obin}\$, screencopy, allow"$'\n'"permission = ^/usr/bin/gpu-screen-recorder\$, screencopy, allow"$'\n'
+            local esc_obin
+            esc_obin=$(regex_escape "$obin")
+            perm_block=$'\n# ── Hyprland Screencopy Permissions (least privilege) ──────────────────────\n'"permission = ^${esc_obin}\$, screencopy, allow"$'\n'"permission = ^/usr/bin/gpu-screen-recorder\$, screencopy, allow"$'\n'
         fi
     fi
 
@@ -984,26 +1014,22 @@ case "$cmd" in
         last_cmd "$@"
         ;;
     pause)
-        api_call POST "/api/record/pause" '{"paused":true}'
+        api_call POST "/api/record/pause" '{"paused":true}' pause
         ;;
     resume)
-        api_call POST "/api/record/pause" '{"paused":false}'
+        api_call POST "/api/record/pause" '{"paused":false}' resume
         ;;
     toggle-record)
         toggle_pill --toggle-record
         ;;
     toggle-pause)
-        api_call POST "/api/record/pause" "{}"
+        api_call POST "/api/record/pause" "{}" "pause or resume"
         ;;
     stop)
-        if [ -S "$RT_DIR/overlay.sock" ] && obin=$(overlay_bin); then
-            exec_overlay "$obin" --stop
-        fi
-        ensure_bridge
-        stop_json=$(api_call POST "/api/record/stop" "{}")
+        stop_json=$(api_call POST "/api/record/stop" "{}" stop)
         proj_id=$(printf '%s' "$stop_json" | sed -n 's/.*"id":"\([A-Za-z0-9_-]*\)".*/\1/p')
         if [ -n "$proj_id" ]; then
-            open_studio --project "$proj_id"
+            open_studio --project "$proj_id" >/dev/null &
         fi
         ;;
     studio)
