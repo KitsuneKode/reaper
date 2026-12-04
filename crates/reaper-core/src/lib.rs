@@ -7,6 +7,7 @@ pub mod export;
 pub mod filmstrip;
 pub mod format;
 pub mod hypr;
+pub mod keystroke_privacy;
 pub mod preview;
 pub mod project;
 pub mod render_plan;

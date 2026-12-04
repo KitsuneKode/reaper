@@ -2,6 +2,7 @@ use crate::hypr::{
     active_window, cursor_position, find_window_by_address, focused_monitor, list_monitors,
     list_visible_windows, HyprClient, HyprMonitor, Rect,
 };
+use crate::keystroke_privacy::{keep_keystroke, FocusedWindow};
 use crate::project::{
     exports_dir, media_dir, new_id, now_iso, projects_dir, save_project, save_project_cas,
     write_file_durable, BackdropConfig, CaptionStyle, FrameStyle, MonitorSwitch, MonitorTrack,
@@ -1428,6 +1429,7 @@ fn spawn_hypr_event_listener(
         return;
     };
     thread::spawn(move || {
+        let mut focus = FocusedWindow::Unknown;
         while !stop.load(Ordering::Relaxed) {
             let Ok(stream) = UnixStream::connect(&sock_path) else {
                 thread::sleep(Duration::from_millis(200));
@@ -1435,16 +1437,18 @@ fn spawn_hypr_event_listener(
             };
             let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
             let mut reader = BufReader::new(stream);
+            // A read that times out mid-line keeps what it read, and the next read finishes
+            // the line, so the buffer is only emptied once a whole line has been taken.
             let mut line = String::new();
             while !stop.load(Ordering::Relaxed) {
-                line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) => {
+                        let event = std::mem::take(&mut line);
                         if paused.load(Ordering::Relaxed) {
                             continue;
                         }
-                        let trimmed = line.trim();
+                        let trimmed = event.trim();
                         if let Some(rest) = trimmed.strip_prefix("focusedmon>>") {
                             if let Some(mon_name) = rest.split(',').next().map(str::trim) {
                                 if !mon_name.is_empty()
@@ -1459,6 +1463,7 @@ fn spawn_hypr_event_listener(
                             continue;
                         }
                         if let Some(win_info) = trimmed.strip_prefix("activewindow>>") {
+                            focus = FocusedWindow::from_event(win_info);
                             let win_class = win_info.split(',').next().unwrap_or("");
                             let inferred = infer_cursor_shape(win_class, false);
                             if let Ok(mut cur) = cursor_shape_state.lock() {
@@ -1543,7 +1548,9 @@ fn spawn_hypr_event_listener(
                             }
                         } else if let Some(label) = key_payload {
                             let clean = label.trim();
-                            if !clean.is_empty() {
+                            if keep_keystroke(clean, &focus, || {
+                                active_window().map(|w| (w.class, w.title))
+                            }) {
                                 if let Ok(mut list) = keystrokes.lock() {
                                     list.push(TimedKeystroke {
                                         realtime_us: now_realtime_us(),
