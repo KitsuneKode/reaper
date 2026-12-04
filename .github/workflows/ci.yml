@@ -65,6 +65,12 @@ jobs:
           bun run build
           bunx react-doctor . --no-dead-code
 
+      - name: Site static build
+        working-directory: site
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
       - name: Shell script lint & ephemeral bridge contract
         run: |
           shellcheck -x bin/reaper bin/reaper-gate bin/reaper-rehearse \

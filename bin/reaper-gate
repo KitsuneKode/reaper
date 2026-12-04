@@ -37,6 +37,23 @@ bun test
 step "Frontend production build"
 bun run build
 
+step "Site static build"
+(
+  cd site
+  if [ -x node_modules/.bin/next ]; then
+    bun run build
+  elif install_log=$(bun install --frozen-lockfile --offline 2>&1); then
+    printf '%s\n' "$install_log"
+    bun run build
+  elif [[ "$install_log" == *"Offline mode"* || "$install_log" == *"OfflineMode"* || "$install_log" == *"not in cache"* || "$install_log" == *"MissingPackageFromCache"* ]]; then
+    printf '%s\n' "$install_log"
+    echo "Skipping the site build because Bun's local cache lacks site dependencies. Run bun install --frozen-lockfile in site/ with network access."
+  else
+    printf '%s\n' "$install_log" >&2
+    exit 1
+  fi
+)
+
 step "Screenshot preview == saved PNG (headless Chrome)"
 bun run scripts/shot-parity.ts
 

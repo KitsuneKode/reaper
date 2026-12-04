@@ -853,6 +853,11 @@ fn show_selector(
     hint.set_halign(Align::Center);
     hint.set_valign(Align::End);
     hint.set_margin_bottom(24);
+    hint.set_margin_start(12);
+    hint.set_margin_end(12);
+    hint.set_wrap(true);
+    hint.set_wrap_mode(pango::WrapMode::WordChar);
+    hint.set_justify(gtk4::Justification::Center);
     hint.set_can_target(false);
     layers.add_overlay(&hint);
     win.set_child(Some(&layers));

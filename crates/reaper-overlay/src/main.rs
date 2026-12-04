@@ -11,6 +11,7 @@ mod pins_tray;
 mod provenance;
 mod quick_annotate;
 mod sfx;
+mod text_scale;
 mod toast;
 #[allow(dead_code)] // The generator emits the full shared palette for native painting.
 mod tokens_gen;
@@ -26,10 +27,10 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio};
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, CssProvider,
-    DrawingArea, EventControllerKey, EventSequenceState, GestureClick, Label, Orientation,
-    Overflow, Overlay, Picture, Popover, PositionType, Stack, StackTransitionType, StateFlags,
-    Switch, Widget, STYLE_PROVIDER_PRIORITY_USER,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, DrawingArea,
+    EventControllerKey, EventSequenceState, GestureClick, Label, Orientation, Overflow, Overlay,
+    Picture, Popover, PositionType, Stack, StackTransitionType, StateFlags, Switch, Widget,
+    STYLE_PROVIDER_PRIORITY_USER,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use icons::{Icon, IconView};
@@ -56,7 +57,7 @@ const OVERLAY_CSS: &str = concat!(
     "\n",
     include_str!("theme.css")
 );
-const DEFAULT_BOTTOM: i32 = 18;
+const DEFAULT_BOTTOM: i32 = 28;
 const TRAY_GAP: i32 = 10;
 const SLIDE_MS: f64 = tokens_gen::DUR_BASE_MS as f64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,12 +318,60 @@ fn save_pill_pos(path: &Path, pos: Option<PillPos>, monitor: Option<&gdk::Monito
     }
 }
 
-/// Keeps the whole pill on its monitor.
-fn clamp_pos(pos: PillPos, monitor: (i32, i32), size: (i32, i32)) -> PillPos {
-    PillPos {
-        left: pos.left.clamp(0, (monitor.0 - size.0).max(0)),
-        bottom: pos.bottom.clamp(0, (monitor.1 - size.1).max(0)),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PillViewport {
+    rect: gdk::Rectangle,
+    reserved: [i32; 4],
+}
+
+impl PillViewport {
+    fn bounds(self, size: (i32, i32), gap: i32) -> (PillPos, PillPos) {
+        let [left, top, right, bottom] = self.reserved;
+        let width = (self.rect.width() - size.0).max(0);
+        let height = (self.rect.height() - size.1).max(0);
+        let axis = |extent: i32, start: i32, end: i32| {
+            let lo = start.clamp(0, extent);
+            let hi = (extent - end).clamp(lo, extent);
+            let gap = gap.min((hi - lo) / 2);
+            (lo + gap, hi - gap)
+        };
+        let (left, right) = axis(width, left, right);
+        let (bottom, top) = axis(height, bottom, top);
+        (
+            PillPos { left, bottom },
+            PillPos {
+                left: right,
+                bottom: top,
+            },
+        )
     }
+
+    fn clamp(self, pos: PillPos, size: (i32, i32)) -> PillPos {
+        let (min, max) = self.bounds(size, 0);
+        PillPos {
+            left: pos.left.clamp(min.left, max.left),
+            bottom: pos.bottom.clamp(min.bottom, max.bottom),
+        }
+    }
+}
+
+fn pill_viewport(monitor: &gdk::Monitor) -> Option<PillViewport> {
+    let connector = monitor.connector()?;
+    let output = hypr::monitors().into_iter().find(|m| m.name == connector)?;
+    let (x, y, width, height) = output.logical_rect();
+    let mut reserved = output.reserved.map(|inset| inset.max(0));
+    // A resting island without a reservation still occupies the top strip.
+    if reserved[1] == 0 && hypr::has_kuwai_island(&connector) {
+        reserved[1] = 64;
+    }
+    Some(PillViewport {
+        rect: gdk::Rectangle::new(x, y, width, height),
+        reserved,
+    })
+}
+
+fn window_pill_viewport(win: &ApplicationWindow) -> Option<PillViewport> {
+    pill_viewport(&LayerShell::monitor(win).or_else(|| pill_monitor(win))?)
 }
 
 fn pill_monitor(win: &ApplicationWindow) -> Option<gdk::Monitor> {
@@ -457,8 +506,8 @@ fn move_pill_to_monitor(
         win.set_visible(false);
     }
     win.set_monitor(Some(target));
-    let applied = if let Some((p, g)) = pos.get().zip(monitor_layout(target)) {
-        let clamped = clamp_pos(p, (g.width(), g.height()), pill_extent(win));
+    let applied = if let Some((p, viewport)) = pos.get().zip(pill_viewport(target)) {
+        let clamped = viewport.clamp(p, pill_extent(win));
         pos.set(Some(clamped));
         place_pill(win, Some(clamped));
         Some(clamped)
@@ -477,18 +526,20 @@ fn move_pill_to_monitor(
 }
 
 fn place_pill(win: &ApplicationWindow, pos: Option<PillPos>) {
-    match pos {
-        Some(p) => {
-            win.set_anchor(Edge::Left, true);
-            win.set_margin(Edge::Left, p.left);
-            win.set_margin(Edge::Bottom, p.bottom);
-        }
-        None => {
-            win.set_anchor(Edge::Left, false);
-            win.set_margin(Edge::Left, 0);
-            win.set_margin(Edge::Bottom, DEFAULT_BOTTOM);
-        }
-    }
+    let pos = pos.or_else(|| {
+        let viewport = window_pill_viewport(win)?;
+        let (min, max) = viewport.bounds(pill_extent(win), 0);
+        Some(PillPos {
+            left: (min.left + max.left) / 2,
+            bottom: (min.bottom + DEFAULT_BOTTOM).min(max.bottom),
+        })
+    });
+    win.set_anchor(Edge::Left, pos.is_some());
+    win.set_margin(Edge::Left, pos.map_or(0, |point| point.left));
+    win.set_margin(
+        Edge::Bottom,
+        pos.map_or(DEFAULT_BOTTOM, |point| point.bottom),
+    );
 }
 
 /// Where the pill was before a recording moved it out of frame, and whether the recording
@@ -644,14 +695,14 @@ fn apply_parking(
         park::Park::Stay => return None,
         park::Park::Monitor(name) => {
             let monitor = monitor_named(name)?;
-            let geometry = monitor_layout(&monitor)?;
-            let size = pill_extent(win);
+            let viewport = pill_viewport(&monitor)?;
+            let (min, max) = viewport.bounds(pill_extent(win), 0);
             let finish = PillPos {
-                left: (geometry.width() - size.0) / 2,
-                bottom: DEFAULT_BOTTOM,
+                left: (min.left + max.left) / 2,
+                bottom: (min.bottom + DEFAULT_BOTTOM).min(max.bottom),
             };
             let start = PillPos {
-                bottom: 0,
+                bottom: min.bottom,
                 ..finish
             };
             win.set_visible(false);
@@ -791,6 +842,7 @@ struct Ui {
     tray: Rc<PinsTray>,
     settings: Option<gio::Settings>,
     look_monitors: RefCell<Vec<gio::FileMonitor>>,
+    _text_scale: Option<Rc<text_scale::TextScale>>,
     captures_changed: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -2355,19 +2407,6 @@ impl Slide {
     }
 }
 
-fn install_css() {
-    glass::read_motion_setting();
-    let provider = CssProvider::new();
-    provider.load_from_string(OVERLAY_CSS);
-    if let Some(display) = gdk::Display::default() {
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            STYLE_PROVIDER_PRIORITY_USER + 10,
-        );
-    }
-}
-
 fn replacement_executable() -> Option<PathBuf> {
     let executable = fs::read_link("/proc/self/exe").ok()?;
     let path = executable
@@ -2387,7 +2426,8 @@ fn build_ui(
     idle_exit_secs: u64,
     initial: Option<IpcCommand>,
 ) {
-    install_css();
+    glass::read_motion_setting();
+    let text_scale = text_scale::TextScale::install(OVERLAY_CSS, STYLE_PROVIDER_PRIORITY_USER + 10);
     match quick_annotate::recover_pending_save() {
         Ok(true) => {
             thread::spawn(|| BridgeClient::from_env().signal_catalog_change());
@@ -2442,15 +2482,13 @@ fn build_ui(
         .and_then(monitor_named)
         .or_else(focused_gdk_monitor);
     let pos = Rc::new(Cell::new(load_pill_pos(&pos_path, home_monitor.as_ref())));
-    place_pill(&window, pos.get());
     if let Some(monitor) = home_monitor.as_ref() {
         window.set_monitor(Some(monitor));
-        if let Some((p, g)) = pos.get().zip(monitor_layout(monitor)) {
-            let clamped = clamp_pos(p, (g.width(), g.height()), (420, glass::PILL_HEIGHT as i32));
-            pos.set(Some(clamped));
-            place_pill(&window, Some(clamped));
+        if let Some((p, viewport)) = pos.get().zip(pill_viewport(monitor)) {
+            pos.set(Some(viewport.clamp(p, pill_extent(&window))));
         }
     }
+    place_pill(&window, pos.get());
 
     let placement: Box<dyn Fn() -> Placement> = {
         let win = window.downgrade();
@@ -2504,6 +2542,7 @@ fn build_ui(
         tray: Rc::clone(&tray),
         settings,
         look_monitors: RefCell::new(Vec::new()),
+        _text_scale: text_scale,
         captures_changed: RefCell::new(None),
     });
     UI.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&shared)));
@@ -2968,12 +3007,14 @@ fn build_ui(
         let pos = Rc::clone(&pos);
         let last_region = Rc::clone(&last_input_region);
         glass_bg.connect_resize(move |_, _, _| {
-            if let (Some(p), Some(m)) = (pos.get(), monitor_size(&win)) {
-                let clamped = clamp_pos(p, m, (win.width(), win.height()));
+            if let (Some(p), Some(viewport)) = (pos.get(), window_pill_viewport(&win)) {
+                let clamped = viewport.clamp(p, pill_extent(&win));
                 if clamped != p {
                     pos.set(Some(clamped));
                     place_pill(&win, Some(clamped));
                 }
+            } else if pos.get().is_none() {
+                place_pill(&win, None);
             }
             let win = win.clone();
             let hit = hit.clone();
@@ -4180,6 +4221,9 @@ fn build_ui(
         let pins_c = Rc::clone(&record_pins);
         let bridge_hidden = Rc::clone(&bridge_hidden_pill);
         let tick = Cell::new(0u32);
+        let path = pos_path.clone();
+        let dragged_content = glass_overlay.downgrade();
+        let last_viewport = RefCell::new(None::<(glib::GString, PillViewport)>);
         let last_notice = Rc::new(RefCell::new(None));
         let prepare = Rc::clone(&prepare_executable);
         glib::timeout_add_local(Duration::from_millis(500), move || {
@@ -4198,6 +4242,40 @@ fn build_ui(
             tick.set(tick.get().wrapping_add(1));
             if !is_rec && !lost && tick.get().is_multiple_of(4) {
                 prepare(None);
+            }
+            if !is_rec
+                && !st_c.borrow().starting
+                && win_c.is_visible()
+                && parked_c.borrow().is_none()
+                && dragged_content
+                    .upgrade()
+                    .is_some_and(|content| content.opacity() == 1.0)
+            {
+                if let Some((monitor, connector, viewport)) = LayerShell::monitor(&win_c)
+                    .or_else(|| pill_monitor(&win_c))
+                    .and_then(|monitor| {
+                        Some((
+                            monitor.clone(),
+                            monitor.connector()?,
+                            pill_viewport(&monitor)?,
+                        ))
+                    })
+                {
+                    let previous = last_viewport.replace(Some((connector.clone(), viewport)));
+                    if let Some((_, prior)) = previous.filter(|(name, _)| *name == connector) {
+                        if prior != viewport {
+                            let saved = if prior.rect != viewport.rect {
+                                load_pill_pos(&path, Some(&monitor))
+                            } else {
+                                pos_c.get()
+                            };
+                            let clamped =
+                                saved.map(|point| viewport.clamp(point, pill_extent(&win_c)));
+                            pos_c.set(clamped);
+                            place_pill(&win_c, clamped);
+                        }
+                    }
+                }
             }
             let plan = poll_tick(is_rec, lost, tick.get());
             if plan == PollTick::Ask {
@@ -4536,14 +4614,16 @@ mod tests {
     #[test]
     fn pill_position_clamps_inside_the_monitor_and_round_trips() -> std::io::Result<()> {
         let size = (430, 44);
-        let mon = (1920, 1080);
+        let mon = PillViewport {
+            rect: gdk::Rectangle::new(0, 0, 1920, 1080),
+            reserved: [0; 4],
+        };
         assert_eq!(
-            clamp_pos(
+            mon.clamp(
                 PillPos {
                     left: -40,
                     bottom: 5000
                 },
-                mon,
                 size
             ),
             PillPos {
@@ -4552,12 +4632,11 @@ mod tests {
             }
         );
         assert_eq!(
-            clamp_pos(
+            mon.clamp(
                 PillPos {
                     left: 1800,
                     bottom: -3
                 },
-                mon,
                 size
             ),
             PillPos {
@@ -4566,12 +4645,15 @@ mod tests {
             }
         );
         assert_eq!(
-            clamp_pos(
+            PillViewport {
+                rect: gdk::Rectangle::new(0, 0, 300, 30),
+                reserved: [0; 4]
+            }
+            .clamp(
                 PillPos {
                     left: 10,
                     bottom: 10
                 },
-                (300, 30),
                 size
             ),
             PillPos { left: 0, bottom: 0 }

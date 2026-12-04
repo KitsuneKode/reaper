@@ -244,13 +244,20 @@ pub fn show_thumbnail(
     pills.append(&copy_b);
     pills.append(&save_b);
     controls.add_overlay(&pills);
+    controls.set_measure_overlay(&pills, true);
     root.add_overlay(&controls);
+    root.set_measure_overlay(&controls, true);
 
     let note = Label::new(None);
     note.add_css_class("ct-flash");
     note.set_halign(Align::Center);
     note.set_valign(Align::End);
     note.set_margin_bottom(10);
+    note.set_margin_start(6);
+    note.set_margin_end(6);
+    note.set_wrap(true);
+    note.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    note.set_justify(gtk4::Justification::Center);
     note.set_can_target(false);
     root.add_overlay(&note);
 
