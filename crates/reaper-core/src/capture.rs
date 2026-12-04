@@ -5608,6 +5608,66 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// Whether `pid` has finished becoming the fake recorder: its own argv, not a parent's
+    /// copy (before exec) or the empty command line the kernel shows while exec runs.
+    fn is_fake_recorder(pid: u32) -> bool {
+        fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|b| b.starts_with(b"gpu-screen-recorder\0"))
+    }
+
+    /// A process that looks like gpu-screen-recorder to `is_gsr_pid_alive`, returned only once
+    /// its exec has finished, so its command line can't change under the test.
+    fn fake_recorder() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let child = Command::new("sleep")
+            .arg0("gpu-screen-recorder")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !is_fake_recorder(child.id()) {
+            assert!(Instant::now() < deadline, "the fake recorder never exec'd");
+            thread::yield_now();
+        }
+        child
+    }
+
+    /// The race the reclaim test used to lose under load: a shell that will exec into the
+    /// recorder already matches `is_gsr_pid_alive` (its own `-c` argument names it), and
+    /// during the exec its command line is empty, so a check there sees no recorder.
+    #[test]
+    fn a_shell_about_to_exec_a_recorder_is_not_yet_one() {
+        let mut shell = Command::new("bash")
+            .args(["-c", "read -r _; exec -a gpu-screen-recorder sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = shell.id();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !is_gsr_pid_alive(pid) {
+            assert!(Instant::now() < deadline, "bash never started");
+            thread::yield_now();
+        }
+        assert!(
+            !is_fake_recorder(pid),
+            "still bash, blocked before its exec"
+        );
+        drop(shell.stdin.take());
+        while !is_fake_recorder(pid) {
+            assert!(Instant::now() < deadline, "bash never exec'd");
+            thread::yield_now();
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
+
+        for _ in 0..50 {
+            let mut fake = fake_recorder();
+            assert!(journal_recorder_alive(fake.id(), None));
+            let _ = fake.kill();
+            let _ = fake.wait();
+        }
+    }
+
     #[test]
     fn startup_reclaim_stops_a_live_orphaned_recorder_and_salvages_it() {
         let base =
@@ -5640,16 +5700,8 @@ mod tests {
         let telemetry_path = mdir.join("vid-orphan-1.kcap.json");
         fs::write(&telemetry_path, "{}").unwrap();
 
-        let mut fake = Command::new("bash")
-            .args(["-c", "exec -a gpu-screen-recorder sleep 30"])
-            .spawn()
-            .unwrap();
+        let mut fake = fake_recorder();
         let pid = fake.id();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !is_gsr_pid_alive(pid) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(is_gsr_pid_alive(pid));
 
         let sidecar_path = mdir.join("vid-orphan-1.active.json");
         let sidecar = ActiveRecordingSidecar {
