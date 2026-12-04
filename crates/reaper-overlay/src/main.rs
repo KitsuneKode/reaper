@@ -4,6 +4,7 @@ mod freeze_shot;
 mod glass;
 mod hypr;
 mod icons;
+mod mark_spec;
 mod park;
 mod pill_drag;
 mod pins_tray;

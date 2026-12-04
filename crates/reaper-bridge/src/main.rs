@@ -2946,6 +2946,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                 frame: FrameStyle::default(),
                                 annotations: Vec::new(),
                                 crop: None,
+                                baked_redactions: false,
                             };
                             save_project_cas(&projects_dir(), &ReaperProject::Screenshot(proj), None)
                                 .map_err(|e| (500, e.to_string()))

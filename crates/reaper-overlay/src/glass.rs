@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use crate::tokens_gen as tokens;
 
+#[cfg(test)]
 pub const DARK_ACCENT: Rgba = Rgba::from_token(tokens::DARK.primary);
 
 /// Logical height of the idle and recording pill.

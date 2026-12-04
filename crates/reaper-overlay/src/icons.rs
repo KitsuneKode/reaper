@@ -48,11 +48,12 @@ pub enum Icon {
     Ellipse,
     Pen,
     TextPill,
+    Spotlight,
 }
 
 #[cfg(test)]
 impl Icon {
-    pub const ALL: [Icon; 36] = [
+    pub const ALL: [Icon; 37] = [
         Icon::GripDots,
         Icon::SourceArea,
         Icon::SourceWindow,
@@ -89,6 +90,7 @@ impl Icon {
         Icon::Ellipse,
         Icon::Pen,
         Icon::TextPill,
+        Icon::Spotlight,
     ];
 }
 
@@ -457,6 +459,22 @@ fn draw_glyph(cr: &cairo::Context, icon: Icon, color: Rgba) -> Result<(), cairo:
             cr.line_to(9.85, 10.6);
             cr.line_to(14.0, 10.35);
             cr.close_path();
+            cr.stroke()?;
+        }
+        Icon::Spotlight => {
+            for (x, y, sx, sy) in [
+                (2.5, 2.5, 1.0, 1.0),
+                (15.5, 2.5, -1.0, 1.0),
+                (2.5, 15.5, 1.0, -1.0),
+                (15.5, 15.5, -1.0, -1.0),
+            ] {
+                cr.move_to(x, y + 3.5 * sy);
+                cr.line_to(x, y);
+                cr.line_to(x + 3.5 * sx, y);
+                cr.stroke()?;
+            }
+            cr.new_sub_path();
+            cr.arc(9.0, 9.0, 3.0, 0.0, TAU);
             cr.stroke()?;
         }
         Icon::Ellipse => {

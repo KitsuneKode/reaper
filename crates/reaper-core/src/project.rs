@@ -274,6 +274,9 @@ pub struct ScreenshotProject {
     pub annotations: Vec<AnnotationItem>,
     #[serde(default)]
     pub crop: Option<CropFrame>,
+    /// Redactions burned into `image_path` (Quick Annotate): pixels, not marks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baked_redactions: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1495,6 +1498,7 @@ mod tests {
                 pill: None,
             }],
             crop: None,
+            baked_redactions: false,
         });
         save_project(&tmp, &shot).unwrap();
         let loaded = load_project(&tmp, "shot-1").unwrap();
@@ -1525,6 +1529,7 @@ mod tests {
             frame: FrameStyle::default(),
             annotations: vec![],
             crop: None,
+            baked_redactions: false,
         });
         let saved1 = save_project_cas(&tmp, &shot, None).unwrap();
         assert_eq!(saved1.revision(), 1);
@@ -1566,6 +1571,7 @@ mod tests {
             frame: FrameStyle::default(),
             annotations: vec![],
             crop: None,
+            baked_redactions: false,
         });
         let saved = save_project_cas(&tmp, &shot, None).unwrap();
         let mut handles = Vec::new();
@@ -1785,6 +1791,7 @@ mod tests {
             frame: FrameStyle::default(),
             annotations: vec![],
             crop: None,
+            baked_redactions: false,
         });
         save_project_cas(&tmp, &shot, None).unwrap();
         let snap = tmp.join("revisions/shot-del-1-r00000001.json");

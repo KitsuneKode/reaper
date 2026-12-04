@@ -98,9 +98,14 @@ mod tests {
     #[test]
     fn text_faces_and_theme_name_the_bundled_families() {
         use crate::quick_annotate::TextFont;
-        assert_eq!(TextFont::Sans.primary(), GEIST);
-        assert_eq!(TextFont::Display.primary(), GEIST);
-        assert_eq!(TextFont::Mono.primary(), GEIST_MONO);
+        for (face, bundled) in [
+            (TextFont::Sans, GEIST),
+            (TextFont::Display, GEIST),
+            (TextFont::Mono, GEIST_MONO),
+        ] {
+            assert!(face.primary().starts_with(bundled), "{face:?}");
+            assert!(face.family().split(", ").any(|f| f == bundled), "{face:?}");
+        }
         let css = include_str!("theme.css");
         for line in css.lines().filter(|l| l.contains("font-family")) {
             let first = line

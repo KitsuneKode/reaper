@@ -5,6 +5,7 @@ use crate::bridge_client::{runtime_dir, BridgeClient};
 use crate::glass::{self, GlassTheme, Rgba};
 use crate::hypr;
 use crate::icons::{Icon, IconView};
+use crate::mark_spec::SPEC;
 use crate::pins_tray;
 use crate::provenance::{self, Source};
 use crate::sfx::{self, Sound};
@@ -48,12 +49,13 @@ const HISTORY_CAP: usize = 200;
 /// Arrow-key nudges of one mark that follow each other this closely are one undo step.
 const NUDGE_BURST: Duration = Duration::from_millis(500);
 
-/// The mark colours the toolbar offers, in shortcut order.
-pub const SWATCHES: [(&str, Rgba); 5] = [
+/// The mark colours the toolbar offers, in shortcut order: the studio's (`MARK_SPEC.colors`).
+pub const SWATCHES: [(&str, Rgba); 6] = [
+    ("Amber", Rgba::rgb8(0xf5, 0xa5, 0x24, 1.0)),
     ("Red", Rgba::rgb8(0xff, 0x45, 0x3a, 1.0)),
-    ("Yellow", Rgba::rgb8(0xff, 0xd6, 0x0a, 1.0)),
-    ("Indigo", glass::DARK_ACCENT),
-    ("Green", Rgba::rgb8(0x30, 0xd1, 0x58, 1.0)),
+    ("Green", Rgba::rgb8(0x7f, 0xbf, 0x7a, 1.0)),
+    ("Iris", Rgba::rgb8(0x9d, 0x8c, 0xf0, 1.0)),
+    ("Black", Rgba::rgb8(0x0a, 0x0a, 0x0a, 1.0)),
     ("White", Rgba::rgb8(0xff, 0xff, 0xff, 1.0)),
 ];
 
@@ -65,6 +67,7 @@ pub enum Tool {
     Ellipse,
     Pen,
     Highlight,
+    Spotlight,
     Redact,
     Text,
     Step,
@@ -72,13 +75,14 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 10] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Select,
         Tool::Arrow,
         Tool::Rect,
         Tool::Ellipse,
         Tool::Pen,
         Tool::Highlight,
+        Tool::Spotlight,
         Tool::Redact,
         Tool::Text,
         Tool::Step,
@@ -93,6 +97,7 @@ impl Tool {
             'o' => Some(Self::Ellipse),
             'p' => Some(Self::Pen),
             'h' => Some(Self::Highlight),
+            'l' => Some(Self::Spotlight),
             'b' => Some(Self::Redact),
             't' => Some(Self::Text),
             'n' => Some(Self::Step),
@@ -109,6 +114,7 @@ impl Tool {
             Self::Ellipse => Icon::Ellipse,
             Self::Pen => Icon::Pen,
             Self::Highlight => Icon::Highlight,
+            Self::Spotlight => Icon::Spotlight,
             Self::Redact => Icon::Blur,
             Self::Text => Icon::Text,
             Self::Step => Icon::Step,
@@ -124,6 +130,7 @@ impl Tool {
             Self::Ellipse => "Ellipse  O",
             Self::Pen => "Pen  P",
             Self::Highlight => "Highlight  H",
+            Self::Spotlight => "Spotlight  L",
             Self::Redact => "Redact  B",
             Self::Text => "Text  T",
             Self::Step => "Step  N",
@@ -139,6 +146,7 @@ impl Tool {
             Self::Ellipse => "Drag to draw · Hold Shift for a circle",
             Self::Pen => "Drag to draw freehand",
             Self::Highlight => "Drag across what matters",
+            Self::Spotlight => "Drag around what matters · the rest dims",
             Self::Redact => "Drag over anything private · gone for good on export",
             Self::Text => "Click to add text · Double-click to edit",
             Self::Step => "Click to drop the next number",
@@ -171,14 +179,14 @@ impl Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Redact {
+    #[default]
     Pixelate,
     Blur,
-    #[default]
     Solid,
 }
 
 impl Redact {
-    pub const ALL: [Redact; 3] = [Redact::Solid, Redact::Pixelate, Redact::Blur];
+    pub const ALL: [Redact; 3] = [Redact::Pixelate, Redact::Blur, Redact::Solid];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -209,44 +217,51 @@ pub enum TextFont {
 impl TextFont {
     pub const ALL: [TextFont; 3] = [TextFont::Sans, TextFont::Display, TextFont::Mono];
 
-    pub fn family(self) -> &'static str {
+    fn face(self) -> &'static crate::mark_spec::Face {
+        let faces = &SPEC.text.faces;
         match self {
-            Self::Sans | Self::Display => "Geist, Inter, Adwaita Sans, sans-serif",
-            Self::Mono => "Geist Mono, JetBrains Mono, Fira Code, Adwaita Mono, monospace",
+            Self::Sans => &faces.sans,
+            Self::Display => &faces.display,
+            Self::Mono => &faces.mono,
         }
+    }
+
+    pub fn family(self) -> String {
+        pango_family(if self.face().mono {
+            &SPEC.mono_family
+        } else {
+            &SPEC.font_family
+        })
     }
 
     #[cfg(test)]
     pub fn primary(self) -> &'static str {
-        self.family().split(',').next().map_or("", str::trim)
+        let stack = if self.face().mono {
+            &SPEC.mono_family
+        } else {
+            &SPEC.font_family
+        };
+        stack
+            .split(',')
+            .next()
+            .map_or("", |f| f.trim().trim_matches('"'))
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Sans => "Sans",
-            Self::Display => "Bold",
-            Self::Mono => "Mono",
-        }
+        self.face().label.as_str()
     }
 
     pub fn weight(self) -> pango::Weight {
-        match self {
-            Self::Sans | Self::Mono => pango::Weight::Semibold,
-            Self::Display => pango::Weight::Heavy,
-        }
+        pango_weight(self.face().weight)
     }
 
     pub fn tracking(self) -> f64 {
-        match self {
-            Self::Sans => -0.01,
-            Self::Display => -0.025,
-            Self::Mono => 0.0,
-        }
+        self.face().tracking
     }
 
     pub fn description(self, px: f64) -> pango::FontDescription {
         let mut d = pango::FontDescription::new();
-        d.set_family(self.family());
+        d.set_family(&self.family());
         d.set_weight(self.weight());
         d.set_absolute_size(px * f64::from(pango::SCALE));
         d
@@ -286,20 +301,60 @@ impl Size {
         }
     }
 
-    fn stroke(self) -> f64 {
+    /// The studio's `stroke_width` for this size: thin, regular, bold.
+    pub fn stroke_width(self) -> f64 {
+        let w = &SPEC.stroke_widths;
         match self {
-            Self::Small => 3.0,
-            Self::Medium => 5.0,
-            Self::Large => 8.0,
+            Self::Small => w.thin,
+            Self::Medium => w.regular,
+            Self::Large => w.bold,
         }
     }
 
-    fn font(self) -> f64 {
-        match self {
-            Self::Small => 18.0,
-            Self::Medium => 26.0,
-            Self::Large => 38.0,
+    /// The size a studio `stroke_width` stands for, the way the studio reads it.
+    pub fn from_stroke_width(width: f64) -> Self {
+        let w = &SPEC.stroke_widths;
+        if width <= w.thin {
+            Self::Small
+        } else if width >= w.bold {
+            Self::Large
+        } else {
+            Self::Medium
         }
+    }
+
+    fn stroke(self) -> f64 {
+        self.stroke_width() * SPEC.stroke_per_width
+    }
+
+    /// How much text and step badges scale their whole box.
+    pub fn scale(self) -> f64 {
+        let k = &SPEC.sizes;
+        match self {
+            Self::Small => k.thin,
+            Self::Medium => k.regular,
+            Self::Large => k.bold,
+        }
+    }
+}
+
+/// A CSS font stack as a Pango family list.
+fn pango_family(css: &str) -> String {
+    css.split(',')
+        .map(|f| f.trim().trim_matches('"'))
+        .filter(|f| !matches!(*f, "ui-sans-serif" | "system-ui" | "ui-monospace"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn pango_weight(weight: i32) -> pango::Weight {
+    match weight {
+        ..=450 => pango::Weight::Normal,
+        451..=550 => pango::Weight::Medium,
+        551..=650 => pango::Weight::Semibold,
+        651..=750 => pango::Weight::Bold,
+        751..=850 => pango::Weight::Ultrabold,
+        _ => pango::Weight::Heavy,
     }
 }
 
@@ -495,6 +550,8 @@ pub enum Shape {
     Rect(Area),
     Ellipse(Area),
     Highlight(Area),
+    /// Dims everything outside the area.
+    Spotlight(Area),
     Pen(Vec<(f64, f64)>),
     Redact {
         area: Area,
@@ -521,6 +578,7 @@ impl Shape {
             Tool::Rect => Some(Self::Rect(Area::between(a, b))),
             Tool::Ellipse => Some(Self::Ellipse(Area::between(a, b))),
             Tool::Highlight => Some(Self::Highlight(Area::between(a, b))),
+            Tool::Spotlight => Some(Self::Spotlight(Area::between(a, b))),
             Tool::Pen => Some(Self::Pen(if a == b { vec![a] } else { vec![a, b] })),
             Tool::Redact => Some(Self::Redact {
                 area: Area::between(a, b),
@@ -537,6 +595,7 @@ impl Shape {
             Self::Rect(a)
             | Self::Ellipse(a)
             | Self::Highlight(a)
+            | Self::Spotlight(a)
             | Self::Redact { area: a, .. } => a.w >= min && a.h >= min,
             Self::Pen(points) => path_length(points) >= min,
             Self::Text { text, .. } => !text.trim().is_empty(),
@@ -557,6 +616,7 @@ impl Shape {
             Self::Rect(a)
             | Self::Ellipse(a)
             | Self::Highlight(a)
+            | Self::Spotlight(a)
             | Self::Redact { area: a, .. } => {
                 a.x += dx;
                 a.y += dy;
@@ -592,7 +652,10 @@ impl Shape {
                 };
                 *a = Area::between(fixed, p);
             }
-            (Self::Highlight(a) | Self::Redact { area: a, .. }, Handle::Corner(i)) => {
+            (
+                Self::Highlight(a) | Self::Spotlight(a) | Self::Redact { area: a, .. },
+                Handle::Corner(i),
+            ) => {
                 *a = Area::between(a.corner(i ^ 3), p);
             }
             (Self::Pen(points), Handle::Corner(i)) => {
@@ -636,7 +699,7 @@ impl Mark {
         match &self.shape {
             Shape::Arrow { from, to } => Area::between(*from, *to).inflate(w * 2.2),
             Shape::Rect(a) | Shape::Ellipse(a) => a.inflate(w * 0.5),
-            Shape::Highlight(a) | Shape::Redact { area: a, .. } => *a,
+            Shape::Highlight(a) | Shape::Spotlight(a) | Shape::Redact { area: a, .. } => *a,
             Shape::Pen(points) => Area::bbox(points)
                 .unwrap_or(Area {
                     x: 0.0,
@@ -685,6 +748,7 @@ impl Mark {
                 }
             }
             Shape::Highlight(a) | Shape::Redact { area: a, .. } => edge(a.contains(p, tol)),
+            Shape::Spotlight(a) => edge(rect_edge_distance(p, *a).abs() <= w * 0.5 + tol),
             Shape::Text { .. } => edge(self.bounds(unit).contains(p, tol)),
             Shape::Step { at, .. } => {
                 edge((p.0 - at.0).hypot(p.1 - at.1) <= step_radius(self.size, unit) + tol)
@@ -699,6 +763,7 @@ impl Mark {
             Shape::Rect(a)
             | Shape::Ellipse(a)
             | Shape::Highlight(a)
+            | Shape::Spotlight(a)
             | Shape::Redact { area: a, .. } => corners(*a),
             Shape::Pen(points) => Area::bbox(points)
                 .filter(|a| a.w > 1.0 && a.h > 1.0)
@@ -995,162 +1060,219 @@ impl Image {
         )?)
     }
 
-    /// The pixels with every redaction already burned in.
-    fn redacted(&self, redactions: &[(Area, Redact)]) -> Vec<u8> {
-        let mut data = self.data.clone();
-        let unit = unit_for(self.width, self.height);
-        for (area, style) in redactions {
-            let Some(px) = area.pixels(self.width, self.height) else {
-                continue;
-            };
-            let block = block_size(*area, unit);
-            match style {
-                Redact::Pixelate => pixelate(&mut data, self.stride, px, block),
-                Redact::Blur => frost(&mut data, self.stride, px, block),
-                Redact::Solid => blackout(&mut data, self.stride, px),
+    /// The pixels with every redaction burned in, painted the studio's way from `cells`
+    /// (made here when none are given and a redaction needs them).
+    fn redacted(
+        &self,
+        redactions: &[(Area, Redact)],
+        cells: Option<&RedactionCells>,
+    ) -> Result<cairo::ImageSurface> {
+        let surface = self.surface_from(self.data.clone())?;
+        if redactions.is_empty() {
+            return Ok(surface);
+        }
+        let made;
+        let cells = match cells {
+            Some(c) => Some(c),
+            None if redactions.iter().any(|(_, s)| *s != Redact::Solid) => {
+                made = RedactionCells::new(self)?;
+                Some(&made)
+            }
+            None => None,
+        };
+        {
+            let cr = cairo::Context::new(&surface)?;
+            let unit = unit_for(self.width, self.height);
+            for (area, style) in redactions {
+                draw_redaction(&cr, *area, *style, cells, unit)?;
             }
         }
-        data
+        surface.flush();
+        Ok(surface)
     }
 }
 
-/// How big marks are drawn for this image: screenshots from HiDPI outputs get thicker ink.
+/// How big marks are drawn on a `width`×`height` picture: the studio's unit, so a mark is
+/// the same size in either editor. HiDPI screenshots get thicker ink; small ones stay legible.
 pub fn unit_for(width: i32, height: i32) -> f64 {
-    (f64::from(width.max(height)) / 1600.0).clamp(0.75, 3.0)
+    (f64::from(width.max(height)) / SPEC.unit_basis).max(SPEC.unit_min)
 }
 
-/// Mosaic blocks at least as tall as a line of UI text, so no glyph survives.
-pub fn block_size(area: Area, unit: f64) -> usize {
-    let short = area.w.min(area.h);
-    ((14.0 * unit).max(short / 3.0).round() as usize).max(8)
+/// The grids a redaction is painted from, the studio's way: the whole picture averaged into
+/// one cell per mosaic block, and a coarse grid smoothed up to a fine one for the blur.
+/// Cells cover the whole image, so moving a redaction never reshuffles its blocks.
+pub struct RedactionCells {
+    pixelate: cairo::ImageSurface,
+    blur: cairo::ImageSurface,
+    size: (f64, f64),
 }
 
-fn region(data: &[u8], stride: usize, px: [i32; 4]) -> Option<[usize; 4]> {
-    let [x0, y0, w, h] = px.map(|v| usize::try_from(v).unwrap_or(0));
-    (w > 0 && h > 0 && data.len() >= (y0 + h - 1) * stride + (x0 + w) * 4).then_some([x0, y0, w, h])
-}
-
-/// Replaces every pixel in `px` with its block's mean, pulled 35% towards the whole area's
-/// mean, in place. The original pixels are gone from `data` afterwards.
-pub fn pixelate(data: &mut [u8], stride: usize, px: [i32; 4], block: usize) {
-    let Some([x0, y0, w, h]) = region(data, stride, px) else {
-        return;
+/// Columns and rows of the pixelate, coarse-blur and fine-blur grids for a `w`×`h` picture.
+pub fn redaction_cell_sizes(w: i32, h: i32) -> [(i32, i32); 3] {
+    let u = unit_for(w, h);
+    let r = &SPEC.redact;
+    let cells = |side: f64| {
+        (
+            (f64::from(w) / side).round().max(1.0) as i32,
+            (f64::from(h) / side).round().max(1.0) as i32,
+        )
     };
-    let block = block.max(1);
-    let mean = |data: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
-        let mut sum = [0u64; 4];
-        let mut n = 0u64;
-        for y in ys {
-            let row = &data[y * stride + xs.start * 4..y * stride + xs.end * 4];
-            for p in row.as_chunks::<4>().0 {
-                for (s, c) in sum.iter_mut().zip(p) {
-                    *s += u64::from(*c);
-                }
-                n += 1;
-            }
+    [
+        cells(r.pixelate_cell_min.max(r.pixelate_cell * u)),
+        cells(r.blur_coarse_min.max(r.blur_coarse * u)),
+        cells(r.blur_fine_min.max(r.blur_fine * u)),
+    ]
+}
+
+impl RedactionCells {
+    pub fn new(img: &Image) -> Result<Self> {
+        let [pixelate, coarse, fine] = redaction_cell_sizes(img.width, img.height);
+        let coarse = average_down(img, coarse)?;
+        let blur = cairo::ImageSurface::create(cairo::Format::ARgb32, fine.0, fine.1)?;
+        {
+            let cr = cairo::Context::new(&blur)?;
+            cr.scale(
+                f64::from(fine.0) / f64::from(coarse.width()),
+                f64::from(fine.1) / f64::from(coarse.height()),
+            );
+            cr.set_source_surface(&coarse, 0.0, 0.0)?;
+            cr.source().set_filter(cairo::Filter::Bilinear);
+            cr.source().set_extend(cairo::Extend::Pad);
+            cr.set_operator(cairo::Operator::Source);
+            cr.paint()?;
         }
-        sum.map(|s| s.checked_div(n).unwrap_or(0) as f64)
-    };
-    let whole = mean(data, x0..x0 + w, y0..y0 + h);
-    for by in (y0..y0 + h).step_by(block) {
-        let ys = by..(by + block).min(y0 + h);
-        for bx in (x0..x0 + w).step_by(block) {
-            let xs = bx..(bx + block).min(x0 + w);
-            let local = mean(data, xs.clone(), ys.clone());
-            let mut out = [0u8; 4];
-            for ((o, l), m) in out.iter_mut().zip(local).zip(whole) {
-                *o = (l * 0.65 + m * 0.35).round().clamp(0.0, 255.0) as u8;
-            }
-            for y in ys.clone() {
-                let row = &mut data[y * stride + xs.start * 4..y * stride + xs.end * 4];
-                for p in row.as_chunks_mut::<4>().0 {
-                    *p = out;
-                }
-            }
-        }
+        blur.flush();
+        Ok(Self {
+            pixelate: average_down(img, pixelate)?,
+            blur,
+            size: (f64::from(img.width), f64::from(img.height)),
+        })
     }
 }
 
-pub fn frost(data: &mut [u8], stride: usize, px: [i32; 4], block: usize) {
-    pixelate(data, stride, px, (block / 2).max(4));
-    let radius = block.max(2);
-    for _ in 0..3 {
-        box_blur(data, stride, px, radius, true);
-        box_blur(data, stride, px, radius, false);
+/// `img` shrunk to `cols`×`rows`, each cell the mean of the pixels it covers.
+fn average_down(img: &Image, (cols, rows): (i32, i32)) -> Result<cairo::ImageSurface> {
+    let (w, h) = (img.width.max(1) as usize, img.height.max(1) as usize);
+    let (cols, rows) = (cols.max(1) as usize, rows.max(1) as usize);
+    let mut sums = vec![[0u64; 5]; cols * rows];
+    for y in 0..h {
+        let cy = y * rows / h;
+        let row = &img.data[y * img.stride..y * img.stride + w * 4];
+        for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
+            let cell = &mut sums[cy * cols + x * cols / w];
+            for (s, c) in cell.iter_mut().zip(p) {
+                *s += u64::from(*c);
+            }
+            cell[4] += 1;
+        }
     }
-}
-
-fn box_blur(data: &mut [u8], stride: usize, px: [i32; 4], radius: usize, across: bool) {
-    let Some([x0, y0, w, h]) = region(data, stride, px) else {
-        return;
-    };
-    let (lines, len) = if across { (h, w) } else { (w, h) };
-    let at = |line: usize, i: usize| {
-        if across {
-            (y0 + line) * stride + (x0 + i) * 4
-        } else {
-            (y0 + i) * stride + (x0 + line) * 4
-        }
-    };
-    let last = len as isize - 1;
-    let clamp = |j: isize| j.clamp(0, last) as usize;
-    let r = radius as isize;
-    let n = 2 * radius as u32 + 1;
-    let mut buf = vec![[0u8; 4]; len];
-    for line in 0..lines {
-        for (i, b) in buf.iter_mut().enumerate() {
-            let k = at(line, i);
-            b.copy_from_slice(&data[k..k + 4]);
-        }
-        let mut sum = [0u32; 4];
-        for j in -r..=r {
-            for (s, c) in sum.iter_mut().zip(buf[clamp(j)]) {
-                *s += u32::from(c);
-            }
-        }
-        for i in 0..len {
-            let k = at(line, i);
-            for (c, s) in data[k..k + 4].iter_mut().zip(sum) {
-                *c = ((s + n / 2) / n).min(255) as u8;
-            }
-            let leaving = buf[clamp(i as isize - r)];
-            let entering = buf[clamp(i as isize + r + 1)];
-            for ((s, out), inn) in sum.iter_mut().zip(leaving).zip(entering) {
-                *s = *s + u32::from(inn) - u32::from(out);
+    let mut out = cairo::ImageSurface::create(cairo::Format::ARgb32, cols as i32, rows as i32)?;
+    let stride = usize::try_from(out.stride())?;
+    {
+        let mut data = out.data()?;
+        for (i, cell) in sums.iter().enumerate() {
+            let n = cell[4].max(1);
+            let at = (i / cols) * stride + (i % cols) * 4;
+            for c in 0..4 {
+                data[at + c] = ((cell[c] + n / 2) / n).min(255) as u8;
             }
         }
     }
+    out.mark_dirty();
+    Ok(out)
 }
 
-pub fn blackout(data: &mut [u8], stride: usize, px: [i32; 4]) {
-    let Some([x0, y0, w, h]) = region(data, stride, px) else {
-        return;
-    };
-    for y in y0..y0 + h {
-        let row = &mut data[y * stride + x0 * 4..y * stride + (x0 + w) * 4];
-        for p in row.as_chunks_mut::<4>().0 {
-            *p = u32::to_ne_bytes(0xff00_0000);
+/// One redaction, clipped to its rounded box: mosaic blocks, a frosted blur or a solid bar.
+/// Without cells (still being made) a pixelate or blur shows the studio's pending fill.
+pub fn draw_redaction(
+    cr: &cairo::Context,
+    area: Area,
+    style: Redact,
+    cells: Option<&RedactionCells>,
+    unit: f64,
+) -> Result<(), cairo::Error> {
+    if area.w <= 0.0 || area.h <= 0.0 {
+        return Ok(());
+    }
+    let r = &SPEC.redact;
+    cr.save()?;
+    let (shape, radius) = redaction_shape(area, r.radius * unit);
+    round_rect(cr, shape, radius);
+    cr.clip();
+    let grid = cells.and_then(|c| match style {
+        Redact::Pixelate => Some((&c.pixelate, cairo::Filter::Nearest, c.size)),
+        Redact::Blur => Some((&c.blur, cairo::Filter::Bilinear, c.size)),
+        Redact::Solid => None,
+    });
+    match grid {
+        Some((surface, filter, (w, h))) => {
+            cr.scale(
+                w / f64::from(surface.width()),
+                h / f64::from(surface.height()),
+            );
+            cr.set_source_surface(surface, 0.0, 0.0)?;
+            cr.source().set_filter(filter);
+            cr.source().set_extend(cairo::Extend::Pad);
+            cr.paint()?;
+        }
+        None => {
+            if style == Redact::Solid {
+                r.solid
+            } else {
+                r.pending
+            }
+            .set(cr);
+            cr.paint()?;
         }
     }
+    cr.restore()
 }
 
-fn arrow_path(cr: &cairo::Context, from: (f64, f64), to: (f64, f64), w: f64) -> bool {
+/// The rounded box a redaction paints: grown just enough that its corners still cover every
+/// pixel of the box that was drawn, so rounding never leaves an original pixel showing.
+pub fn redaction_shape(area: Area, radius: f64) -> (Area, f64) {
+    let r = radius.min(area.w * 0.5).min(area.h * 0.5).max(0.0);
+    let grow = if r > 0.0 {
+        r * (std::f64::consts::SQRT_2 - 1.0) + 0.5
+    } else {
+        0.0
+    };
+    (area.inflate(grow), r + grow)
+}
+
+/// A rounded rectangle with circular corners, the shape a canvas `roundRect` draws.
+fn round_rect(cr: &cairo::Context, a: Area, r: f64) {
+    use std::f64::consts::FRAC_PI_2;
+    let r = r.max(0.0).min(a.w * 0.5).min(a.h * 0.5);
+    cr.new_sub_path();
+    cr.arc(a.x + a.w - r, a.y + r, r, -FRAC_PI_2, 0.0);
+    cr.arc(a.x + a.w - r, a.y + a.h - r, r, 0.0, FRAC_PI_2);
+    cr.arc(a.x + r, a.y + a.h - r, r, FRAC_PI_2, 2.0 * FRAC_PI_2);
+    cr.arc(a.x + r, a.y + r, r, 2.0 * FRAC_PI_2, 3.0 * FRAC_PI_2);
+    cr.close_path();
+}
+
+/// The tapered arrow the studio draws: a 7-point outline from tail to tip, `w` the stroke.
+pub fn arrow_outline(from: (f64, f64), to: (f64, f64), w: f64) -> Option<[(f64, f64); 7]> {
+    let k = &SPEC.arrow;
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     let len = dx.hypot(dy);
     if len < 1.0 {
-        return false;
+        return None;
     }
     let (ux, uy) = (dx / len, dy / len);
     let (nx, ny) = (-uy, ux);
-    let head = (w * 4.2).min(len * 0.6);
-    let wing = (w * 2.0).min(len * 0.45).max(w * 0.9);
+    let head = (w * k.head).min(len * k.head_max_of_length);
+    let wing = (w * k.wing)
+        .min(len * k.wing_max_of_length)
+        .max(w * k.wing_min);
     let base = (to.0 - ux * head, to.1 - uy * head);
-    let sweep = head * 0.14;
-    let (tail, neck) = (w * 0.22, w * 0.5);
+    let sweep = head * k.sweep;
+    let (tail, neck) = (w * k.tail, w * k.neck);
     let at = |p: (f64, f64), along: f64, side: f64| {
         (p.0 + ux * along + nx * side, p.1 + uy * along + ny * side)
     };
-    let points = [
+    Some([
         at(from, 0.0, tail),
         at(base, sweep, neck),
         at(base, -sweep, wing),
@@ -1158,7 +1280,13 @@ fn arrow_path(cr: &cairo::Context, from: (f64, f64), to: (f64, f64), w: f64) -> 
         at(base, -sweep, -wing),
         at(base, sweep, -neck),
         at(from, 0.0, -tail),
-    ];
+    ])
+}
+
+fn arrow_path(cr: &cairo::Context, from: (f64, f64), to: (f64, f64), w: f64) -> bool {
+    let Some(points) = arrow_outline(from, to, w) else {
+        return false;
+    };
     cr.new_path();
     cr.move_to(points[0].0, points[0].1);
     for p in &points[1..] {
@@ -1217,9 +1345,9 @@ fn shadowed(
     paint: impl Fn(&cairo::Context) -> Result<(), cairo::Error>,
 ) -> Result<(), cairo::Error> {
     cr.save()?;
-    cr.translate(0.0, 1.2 * unit);
+    cr.translate(0.0, SPEC.shadow.dy * unit);
     path(cr);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.32);
+    cr.set_source_rgba(0.0, 0.0, 0.0, SPEC.shadow.alpha);
     paint(cr)?;
     cr.restore()?;
     Ok(())
@@ -1282,6 +1410,7 @@ fn pixels_of(r: pango::Rectangle) -> (f64, f64, f64, f64) {
     )
 }
 
+/// One line's logical width at `px` in `font`, as the label is set.
 pub fn measure_text(text: &str, font: TextFont, px: f64) -> (f64, f64) {
     let measured = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
         .ok()
@@ -1300,31 +1429,75 @@ pub fn measure_text(text: &str, font: TextFont, px: f64) -> (f64, f64) {
     })
 }
 
-fn pill_pad(px: f64) -> (f64, f64) {
-    (px * 0.42, px * 0.2)
+/// A text mark's type size in pixels.
+pub fn text_px(size: Size, unit: f64) -> f64 {
+    (SPEC.text.font_size * size.scale() * unit).round()
+}
+
+/// A text mark's box, the studio's: anchored at its left edge, centred on `at`, one line
+/// height per line. Pill or outlined, the box is the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextBox {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub pad_x: f64,
+    pub pad_y: f64,
+    pub line_h: f64,
+    pub r: f64,
+}
+
+pub fn text_box(at: (f64, f64), line_widths: &[f64], size: Size, unit: f64) -> TextBox {
+    let t = &SPEC.text;
+    let k = size.scale() * unit;
+    let lines = line_widths.len().max(1) as f64;
+    let width = line_widths.iter().copied().fold(0.0, f64::max);
+    let pad_x = t.pad_x * k;
+    let h = (t.height + (lines - 1.0) * t.line_height) * k;
+    TextBox {
+        x: at.0,
+        y: at.1 - h * 0.5,
+        w: width + pad_x * 2.0,
+        h,
+        pad_x,
+        pad_y: (t.height - t.line_height) * 0.5 * k,
+        line_h: t.line_height * k,
+        r: t.radius * k,
+    }
+}
+
+fn text_box_of(at: (f64, f64), text: &str, font: TextFont, size: Size, unit: f64) -> TextBox {
+    let px = text_px(size, unit);
+    let widths: Vec<f64> = text
+        .split('\n')
+        .map(|l| measure_text(l, font, px).0)
+        .collect();
+    text_box(at, &widths, size, unit)
 }
 
 pub fn text_bounds(
     at: (f64, f64),
     text: &str,
     font: TextFont,
-    pill: bool,
+    _pill: bool,
     size: Size,
     unit: f64,
 ) -> Area {
-    let px = size.font() * unit;
-    let (w, h) = measure_text(text, font, px);
-    let (px_pad, py_pad) = if pill {
-        pill_pad(px)
-    } else {
-        (px * 0.08, px * 0.08)
-    };
+    let b = text_box_of(at, text, font, size, unit);
     Area {
-        x: at.0 - px_pad,
-        y: at.1 - py_pad,
-        w: w + 2.0 * px_pad,
-        h: h + 2.0 * py_pad,
+        x: b.x,
+        y: b.y,
+        w: b.w,
+        h: b.h,
     }
+}
+
+fn sheen(y0: f64, y1: f64, top: f64, stop: f64) -> cairo::LinearGradient {
+    let g = cairo::LinearGradient::new(0.0, y0, 0.0, y1);
+    g.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, top);
+    g.add_color_stop_rgba(stop, 1.0, 1.0, 1.0, 0.0);
+    g
 }
 
 fn draw_text(
@@ -1335,53 +1508,64 @@ fn draw_text(
     mark: &Mark,
     unit: f64,
 ) -> Result<(), cairo::Error> {
-    let px = mark.size.font() * unit;
-    let layout = label_layout(cr, text, font, px)?;
-    let (lx, ly, lw, lh) = pixels_of(layout.extents().1);
-    let origin = (at.0 - lx, at.1 - ly);
-    if pill {
-        let (pad_x, pad_y) = pill_pad(px);
-        let (x, y, w, h) = (
-            at.0 - pad_x,
-            at.1 - pad_y,
-            lw + 2.0 * pad_x,
-            lh + 2.0 * pad_y,
-        );
-        let r = (px * 0.34).min(h * 0.5);
-        for (spread, drop, alpha) in [(3.2, 2.2, 0.05), (1.8, 1.4, 0.08), (0.7, 0.7, 0.12)] {
-            let k = spread * unit;
-            glass::rounded_rect(
-                cr,
-                x - k,
-                y - k + drop * unit,
-                w + 2.0 * k,
-                h + 2.0 * k,
-                r + k,
-            );
-            cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
-            cr.fill()?;
-        }
-        glass::rounded_rect(cr, x, y, w, h, r);
-        mark.color.set(cr);
-        cr.fill_preserve()?;
-        let sheen = cairo::LinearGradient::new(0.0, y, 0.0, y + h);
-        sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.16);
-        sheen.add_color_stop_rgba(0.6, 1.0, 1.0, 1.0, 0.0);
-        cr.set_source(&sheen)?;
-        cr.fill()?;
-        cr.move_to(origin.0, origin.1);
-        step_ink(mark.color).set(cr);
-        pangocairo::functions::show_layout(cr, &layout);
+    if text.is_empty() {
         return Ok(());
     }
-    cr.new_path();
-    cr.move_to(origin.0, origin.1);
-    pangocairo::functions::layout_path(cr, &layout);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
-    cr.set_line_width(px * 0.16);
-    cr.stroke_preserve()?;
-    mark.color.set(cr);
-    cr.fill()
+    let t = &SPEC.text;
+    let k = mark.size.scale() * unit;
+    let px = text_px(mark.size, unit);
+    let b = text_box_of(at, text, font, mark.size, unit);
+    if pill {
+        for s in &t.shadows {
+            let d = s.spread * k;
+            round_rect(
+                cr,
+                Area {
+                    x: b.x - d,
+                    y: b.y - d + s.dy * k,
+                    w: b.w + 2.0 * d,
+                    h: b.h + 2.0 * d,
+                },
+                b.r + d,
+            );
+            cr.set_source_rgba(0.0, 0.0, 0.0, s.alpha);
+            cr.fill()?;
+        }
+        round_rect(
+            cr,
+            Area {
+                x: b.x,
+                y: b.y,
+                w: b.w,
+                h: b.h,
+            },
+            b.r,
+        );
+        mark.color.set(cr);
+        cr.fill_preserve()?;
+        cr.set_source(sheen(b.y, b.y + b.h, t.sheen_top, t.sheen_stop))?;
+        cr.fill()?;
+    }
+    for (i, line) in text.split('\n').enumerate() {
+        let layout = label_layout(cr, line, font, px)?;
+        let (lx, ly, _, lh) = pixels_of(layout.extents().1);
+        let mid = b.y + b.pad_y + b.line_h * (i as f64 + 0.5) + t.baseline_nudge * k;
+        cr.new_path();
+        cr.move_to(b.x + b.pad_x - lx, mid - lh * 0.5 - ly);
+        if pill {
+            ink_on(mark.color).set(cr);
+            pangocairo::functions::show_layout(cr, &layout);
+            continue;
+        }
+        pangocairo::functions::layout_path(cr, &layout);
+        t.outline.color.set(cr);
+        cr.set_line_width(t.outline.width_of_font * px);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.stroke_preserve()?;
+        mark.color.set(cr);
+        cr.fill()?;
+    }
+    Ok(())
 }
 
 /// Draws one vector mark in image pixels. Redactions are burned into the pixels instead.
@@ -1397,7 +1581,7 @@ pub fn draw_mark(cr: &cairo::Context, mark: &Mark, unit: f64) -> Result<(), cair
                 arrow_path(cr, from, to, w);
             };
             shadowed(cr, unit, path, |cr| {
-                cr.set_line_width(1.6 * unit);
+                cr.set_line_width(SPEC.arrow.shadow_spread * unit);
                 cr.fill_preserve()?;
                 cr.stroke()
             })?;
@@ -1408,9 +1592,10 @@ pub fn draw_mark(cr: &cairo::Context, mark: &Mark, unit: f64) -> Result<(), cair
         }
         Shape::Rect(a) => {
             let a = *a;
-            let r = (6.0 * unit).min(a.w * 0.5).min(a.h * 0.5);
+            let r = SPEC.rect.radius * unit;
             stroked(cr, mark, unit, |cr| {
-                glass::rounded_rect(cr, a.x, a.y, a.w, a.h, r)
+                cr.new_path();
+                round_rect(cr, a, r);
             })?;
         }
         Shape::Ellipse(a) => {
@@ -1419,10 +1604,25 @@ pub fn draw_mark(cr: &cairo::Context, mark: &Mark, unit: f64) -> Result<(), cair
         }
         Shape::Pen(points) => stroked(cr, mark, unit, |cr| pen_path(cr, points))?,
         Shape::Highlight(a) => {
-            glass::rounded_rect(cr, a.x, a.y, a.w, a.h, 2.0 * unit);
+            round_rect(cr, *a, SPEC.highlight.radius * unit);
             let c = mark.color;
-            cr.set_source_rgba(c.r, c.g, c.b, 0.38);
+            cr.set_source_rgba(c.r, c.g, c.b, SPEC.highlight.alpha);
             cr.fill()?;
+        }
+        Shape::Spotlight(a) => {
+            let s = &SPEC.spotlight;
+            let r = s.radius * unit;
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            cr.new_path();
+            let far = 1.0e5;
+            cr.rectangle(-far, -far, 2.0 * far, 2.0 * far);
+            round_rect(cr, *a, r);
+            s.dim.set(cr);
+            cr.fill()?;
+            round_rect(cr, *a, r);
+            s.line.set(cr);
+            cr.set_line_width(s.line_width * unit);
+            cr.stroke()?;
         }
         Shape::Redact { .. } => {}
         Shape::Step { at, n } => draw_step(cr, *at, *n, mark, unit)?,
@@ -1438,21 +1638,31 @@ pub fn draw_mark(cr: &cairo::Context, mark: &Mark, unit: f64) -> Result<(), cair
 
 /// Badge radius for a step stamp of `size`.
 pub fn step_radius(size: Size, unit: f64) -> f64 {
-    size.font() * 0.62 * unit
+    SPEC.step.radius * size.scale() * unit
 }
 
-/// White numerals on dark fills, near-black on bright ones (yellow, white).
-fn step_ink(c: Rgba) -> Rgba {
-    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    if luma > 0.62 {
-        Rgba::rgb8(0x14, 0x14, 0x16, 1.0)
+/// The numeral's size in pixels: three digits and up set smaller to stay inside the badge.
+pub fn step_px(size: Size, n: u32, unit: f64) -> f64 {
+    let long = if n > 99 {
+        SPEC.step.long_number_scale
     } else {
-        Rgba::new(1.0, 1.0, 1.0, 1.0)
+        1.0
+    };
+    (SPEC.step.font_size * size.scale() * long * unit).round()
+}
+
+/// Near-black ink on bright fills (amber, white), white on the rest: the studio's rule.
+fn ink_on(c: Rgba) -> Rgba {
+    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if luma > SPEC.ink.luma_threshold {
+        SPEC.ink.dark
+    } else {
+        SPEC.ink.light
     }
 }
 
-/// A crisp circular badge in the swatch colour with a bold centred numeral, a soft
-/// two-step drop shadow and a hairline light rim.
+/// A circular badge in the swatch colour with a bold centred numeral, a soft layered drop
+/// shadow, a top sheen and a white ring.
 fn draw_step(
     cr: &cairo::Context,
     (x, y): (f64, f64),
@@ -1460,37 +1670,32 @@ fn draw_step(
     mark: &Mark,
     unit: f64,
 ) -> Result<(), cairo::Error> {
+    let k = &SPEC.step;
+    let z = mark.size.scale() * unit;
     let r = step_radius(mark.size, unit);
-    for (spread, alpha) in [(2.6, 0.10), (1.4, 0.16), (0.6, 0.22)] {
+    for s in &k.shadows {
         cr.new_sub_path();
-        cr.arc(x, y + 1.6 * unit, r + spread * unit, 0.0, TAU);
-        cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
+        cr.arc(x, y + k.shadow_dy * z, r + s.spread * z, 0.0, TAU);
+        cr.set_source_rgba(0.0, 0.0, 0.0, s.alpha);
         cr.fill()?;
     }
     cr.new_sub_path();
     cr.arc(x, y, r, 0.0, TAU);
     mark.color.set(cr);
     cr.fill_preserve()?;
-    let sheen = cairo::LinearGradient::new(0.0, y - r, 0.0, y + r);
-    sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.22);
-    sheen.add_color_stop_rgba(0.55, 1.0, 1.0, 1.0, 0.0);
-    cr.set_source(&sheen)?;
-    cr.fill()?;
-    cr.new_sub_path();
-    cr.arc(x, y, r - 0.6 * unit, 0.0, TAU);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-    cr.set_line_width(1.2 * unit);
+    cr.set_source(sheen(y - r, y + r, k.sheen_top, k.sheen_stop))?;
+    cr.fill_preserve()?;
+    k.ring_color.set(cr);
+    cr.set_line_width(k.ring * z);
     cr.stroke()?;
-    let label = n.to_string();
-    let mut desc = TextFont::Sans.description(r * if label.len() > 2 { 0.86 } else { 1.12 });
-    desc.set_weight(pango::Weight::Bold);
-    let layout = text_layout(cr, &label, &desc, 0.0)?;
-    let attrs = layout.attributes().unwrap_or_default();
-    attrs.insert(pango::AttrFontFeatures::new("tnum"));
-    layout.set_attributes(Some(&attrs));
-    let (ix, iy, iw, ih) = pixels_of(layout.extents().0);
-    cr.move_to(x - ix - iw * 0.5, y - iy - ih * 0.5);
-    step_ink(mark.color).set(cr);
+    let mut desc = pango::FontDescription::new();
+    desc.set_family(&pango_family(&SPEC.font_family));
+    desc.set_weight(pango_weight(k.font_weight));
+    desc.set_absolute_size(step_px(mark.size, n, unit) * f64::from(pango::SCALE));
+    let layout = text_layout(cr, &n.to_string(), &desc, 0.0)?;
+    let (lx, ly, lw, lh) = pixels_of(layout.extents().1);
+    cr.move_to(x - lx - lw * 0.5, y + k.baseline_nudge * z - ly - lh * 0.5);
+    ink_on(mark.color).set(cr);
     pangocairo::functions::show_layout(cr, &layout);
     Ok(())
 }
@@ -1507,11 +1712,17 @@ fn crop_pixels(img: &Image, snap: &Snapshot) -> [i32; 4] {
         .unwrap_or([0, 0, img.width, img.height])
 }
 
+/// The unit marks are drawn at: the studio's, for the picture as it is saved (cropped).
+fn mark_unit(img: &Image, snap: &Snapshot) -> f64 {
+    let [_, _, w, h] = crop_pixels(img, snap);
+    unit_for(w, h)
+}
+
 fn render_pixels(img: &Image, snap: &Snapshot, with_marks: bool) -> Result<cairo::ImageSurface> {
-    let full = img.surface_from(img.redacted(&snap.redactions()))?;
+    let full = img.redacted(&snap.redactions(), None)?;
     if with_marks {
         let cr = cairo::Context::new(&full)?;
-        let unit = unit_for(img.width, img.height);
+        let unit = mark_unit(img, snap);
         for mark in &snap.marks {
             draw_mark(&cr, mark, unit)?;
         }
@@ -1555,11 +1766,7 @@ fn editable_annotations(snap: &Snapshot, [ox, oy, w, h]: [i32; 4]) -> Vec<Annota
                     channel(mark.color.g),
                     channel(mark.color.b)
                 ),
-                stroke_width: match mark.size {
-                    Size::Small => 3.0,
-                    Size::Medium => 4.0,
-                    Size::Large => 6.0,
-                },
+                stroke_width: mark.size.stroke_width(),
                 text: None,
                 step_number: None,
                 points: None,
@@ -1574,6 +1781,7 @@ fn editable_annotations(snap: &Snapshot, [ox, oy, w, h]: [i32; 4]) -> Vec<Annota
                 Shape::Rect(a) => ("rect", area(*a)),
                 Shape::Ellipse(a) => ("ellipse", area(*a)),
                 Shape::Highlight(a) => ("highlight", area(*a)),
+                Shape::Spotlight(a) => ("spotlight", area(*a)),
                 Shape::Pen(points) => {
                     item.points = Some(points.iter().copied().map(norm).collect());
                     ("pen", area(Area::bbox(points)?))
@@ -1619,6 +1827,7 @@ fn load_mark(item: &AnnotationItem, (w, h): (i32, i32)) -> Option<Mark> {
         "rect" => Shape::Rect(bounds),
         "ellipse" => Shape::Ellipse(bounds),
         "highlight" => Shape::Highlight(bounds),
+        "spotlight" => Shape::Spotlight(bounds),
         "pen" => Shape::Pen(
             item.points
                 .as_ref()?
@@ -1653,13 +1862,7 @@ fn load_mark(item: &AnnotationItem, (w, h): (i32, i32)) -> Option<Mark> {
     Some(Mark {
         shape,
         color: gdk::RGBA::parse(&item.color).map_or(SWATCHES[0].1, Rgba::from),
-        size: if item.stroke_width <= 3.0 {
-            Size::Small
-        } else if item.stroke_width >= 6.0 {
-            Size::Large
-        } else {
-            Size::Medium
-        },
+        size: Size::from_stroke_width(item.stroke_width),
     })
 }
 
@@ -2143,9 +2346,11 @@ fn export(
             frame: Default::default(),
             annotations: Vec::new(),
             crop: None,
+            baked_redactions: false,
         },
     };
     project.annotations = editable_annotations(snap, crop);
+    project.baked_redactions |= !snap.redactions().is_empty();
     project.width = crop[2] as u32;
     project.height = crop[3] as u32;
     project.crop = None;
@@ -2401,6 +2606,8 @@ struct Editor {
     space_down: Cell<bool>,
     pointer: Cell<(f64, f64)>,
     base: RefCell<Option<(Redactions, cairo::ImageSurface)>>,
+    /// The studio's redaction grids for the open picture, made on first need.
+    cells: RefCell<Option<Rc<RedactionCells>>>,
     view_cache: RefCell<Option<ViewCache>>,
     status: Label,
     dims_label: Label,
@@ -2602,9 +2809,19 @@ impl Editor {
         self.status.set_text(hint);
     }
 
+    /// The studio's unit for the picture as it will be saved: the crop, once there is one.
     fn unit(&self) -> f64 {
         let (w, h) = self.dims.get();
-        unit_for(w, h)
+        let crop = self
+            .history
+            .try_borrow()
+            .ok()
+            .and_then(|h| h.current().crop)
+            .and_then(|c| c.pixels(w, h));
+        match crop {
+            Some([_, _, cw, ch]) => unit_for(cw, ch),
+            None => unit_for(w, h),
+        }
     }
 
     fn tolerance(&self) -> f64 {
@@ -2947,6 +3164,7 @@ impl Editor {
         self.text_pop.popdown();
         self.view_cache.borrow_mut().take();
         self.base.borrow_mut().take();
+        self.cells.borrow_mut().take();
         self.image.borrow_mut().take();
         self.draft.borrow_mut().take();
         self.grab.borrow_mut().take();
@@ -3109,10 +3327,10 @@ impl Editor {
         self.editing.set(None);
         self.text_at.set(self.to_image(x, y));
         self.text_entry.buffer().set_text("");
-        let line = self.size.get().font() * self.unit() * 1.25 * self.fit().scale;
+        let line = text_px(self.size.get(), self.unit()) * 1.25 * self.fit().scale;
         self.text_pop.set_pointing_to(Some(&gdk::Rectangle::new(
             x as i32,
-            y as i32,
+            (y - line * 0.5) as i32,
             1,
             (line as i32).max(1),
         )));
@@ -3228,6 +3446,15 @@ impl Editor {
         });
     }
 
+    fn cells(&self, img: &Image) -> Option<Rc<RedactionCells>> {
+        if let Some(c) = self.cells.borrow().as_ref() {
+            return Some(Rc::clone(c));
+        }
+        let made = Rc::new(RedactionCells::new(img).ok()?);
+        *self.cells.borrow_mut() = Some(Rc::clone(&made));
+        Some(made)
+    }
+
     fn redacted_base(&self, img: &Image, blurs: &[(Area, Redact)]) -> Result<cairo::ImageSurface> {
         let mut base = self.base.borrow_mut();
         if let Some((key, surface)) = base.as_ref() {
@@ -3235,7 +3462,8 @@ impl Editor {
                 return Ok(surface.clone());
             }
         }
-        let surface = img.surface_from(img.redacted(blurs))?;
+        let cells = self.cells(img);
+        let surface = img.redacted(blurs, cells.as_deref())?;
         *base = Some((blurs.to_vec(), surface.clone()));
         Ok(surface)
     }
@@ -3385,7 +3613,9 @@ impl Editor {
         if let Some(img) = img {
             let f = self.fit();
             self.paint_image(&img, &f, cr)?;
-            let unit = unit_for(img.width, img.height);
+            let unit = self.unit();
+            let cells = self.cells(&img);
+            let redact = (unit_for(img.width, img.height), cells.as_deref());
             cr.save()?;
             cr.rectangle(f.ox, f.oy, f.view.w * f.scale, f.view.h * f.scale);
             cr.clip();
@@ -3398,14 +3628,16 @@ impl Editor {
                 let nudging = self.nudging.get();
                 for (i, mark) in history.current().marks.iter().enumerate() {
                     match preview.as_ref() {
-                        Some((j, live)) if *j == i => draw_preview(cr, live, unit, f.scale)?,
-                        _ if nudging == Some(i) => draw_preview(cr, mark, unit, f.scale)?,
+                        Some((j, live)) if *j == i => {
+                            draw_preview(cr, live, unit, f.scale, redact)?;
+                        }
+                        _ if nudging == Some(i) => draw_preview(cr, mark, unit, f.scale, redact)?,
                         _ => draw_mark(cr, mark, unit)?,
                     }
                 }
             }
             if let Some(mark) = self.draft.borrow().as_ref() {
-                draw_preview(cr, mark, unit, f.scale)?;
+                draw_preview(cr, mark, unit, f.scale, redact)?;
             }
             cr.restore()?;
             let selected = self.selected.get();
@@ -3437,20 +3669,21 @@ impl Editor {
     }
 }
 
+/// A mark being drawn or moved. A redaction shows its real effect, painted from the cached
+/// grids (no rebuild of the redacted base per frame), under a dashed edge.
 fn draw_preview(
     cr: &cairo::Context,
     mark: &Mark,
     unit: f64,
     scale: f64,
+    (redact_unit, cells): (f64, Option<&RedactionCells>),
 ) -> Result<(), cairo::Error> {
     let Shape::Redact { area: a, style } = mark.shape else {
         return draw_mark(cr, mark, unit);
     };
+    draw_redaction(cr, a, style, cells, redact_unit)?;
     cr.save()?;
     cr.rectangle(a.x, a.y, a.w, a.h);
-    let veil = if style == Redact::Solid { 0.92 } else { 0.35 };
-    cr.set_source_rgba(0.0, 0.0, 0.0, veil);
-    cr.fill_preserve()?;
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
     cr.set_line_width(1.5 / scale);
     cr.set_dash(&[6.0 / scale, 4.0 / scale], 0.0);
@@ -3512,7 +3745,8 @@ fn icon_chip(icon: Icon, label: &str, class: &str) -> Button {
 }
 
 fn swatch(index: usize, current: &Rc<Cell<usize>>) -> (Button, DrawingArea) {
-    let (name, color) = SWATCHES[index];
+    let swatch = &SPEC.colors[index];
+    let (name, color) = (swatch.label.as_str(), swatch.value);
     let area = DrawingArea::new();
     area.set_content_width(22);
     area.set_content_height(22);
@@ -3865,7 +4099,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         let btn = Button::with_label(font.label());
         btn.add_css_class("qa-font");
         btn.add_css_class(font.css());
-        btn.set_tooltip_text(Some(font.family()));
+        btn.set_tooltip_text(Some(font.family().as_str()));
         font_box.append(&btn);
         fonts.push((font, btn));
     }
@@ -3980,6 +4214,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         space_down: Cell::new(false),
         pointer: Cell::new((0.0, 0.0)),
         base: RefCell::new(None),
+        cells: RefCell::new(None),
         view_cache: RefCell::new(None),
         status,
         dims_label,
@@ -4562,7 +4797,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 (true, '0') => ed.set_zoom(None, None),
                 (true, '1') => ed.set_zoom(Some(1.0), None),
                 (false, '0') if !alt => ed.set_zoom(None, None),
-                (false, '1'..='5') if !alt => {
+                (false, '1'..='6') if !alt => {
                     let index = (ch as usize).saturating_sub('1' as usize);
                     if let Some((_, c)) = SWATCHES.get(index) {
                         ed.apply(Restyle::Color(*c));
@@ -4811,11 +5046,15 @@ mod tests {
             crop: None,
         };
         let mut out = flatten(&img, &snap)?;
-        let block = block_size(area, unit_for(64, 48));
-        assert!(block >= 10, "block {block}");
+        let [(cols, _), _, _] = redaction_cell_sizes(64, 48);
+        assert!(64 / cols >= 12, "blocks of {} px", 64 / cols);
         let mut seen = std::collections::HashSet::new();
+        let corner = |x: usize, y: usize| (!(37..=58).contains(&x)) && (!(5..=42).contains(&y));
         for y in 0..48 {
             for x in 32..64 {
+                if corner(x, y) {
+                    continue;
+                }
                 let p = pixel(&mut out, x, y);
                 assert!(
                     p != 0xff00_0000 && p != 0xffff_ffff,
@@ -4841,32 +5080,24 @@ mod tests {
     }
 
     #[test]
-    fn pixelate_fills_each_block_with_one_colour() {
-        let mut img = fixture();
-        pixelate(&mut img.data, img.stride, [32, 0, 32, 48], 16);
-        let at = |x: usize, y: usize| {
-            let i = y * img.stride + x * 4;
-            [
-                img.data[i],
-                img.data[i + 1],
-                img.data[i + 2],
-                img.data[i + 3],
-            ]
-        };
-        for (bx, by) in [(32, 0), (48, 16), (32, 32)] {
-            let first = at(bx, by);
-            for y in by..by + 16 {
-                for x in bx..bx + 16 {
-                    assert_eq!(at(x, y), first);
-                }
-            }
+    fn redaction_cells_are_image_aligned_means() -> Res {
+        let img = fixture();
+        let mut cells = average_down(&img, (4, 3))?;
+        let mut at = |x: usize, y: usize| pixel(&mut cells, x, y);
+        assert_eq!(at(0, 0), 0xffff_0000, "an all-red cell stays red");
+        for (x, y) in [(2, 0), (3, 1), (2, 2)] {
+            let p = at(x, y);
+            assert!(
+                (0x7f..=0x80).contains(&(p & 0xff)),
+                "a checker cell is its mean grey: {p:#x}"
+            );
         }
-        assert_eq!(at(0, 0), u32::to_ne_bytes(0xffff_0000));
+        Ok(())
     }
 
     #[test]
     fn arrow_and_rect_paint_their_colour_where_expected() -> Res {
-        let blue = SWATCHES[2].1;
+        let blue = SWATCHES[3].1;
         let img = Image::from_surface(&cairo::ImageSurface::create(
             cairo::Format::ARgb32,
             400,
@@ -4905,7 +5136,7 @@ mod tests {
         let mut out = flatten(&img, &snap)?;
         let argb = |p: u32| ((p >> 24) as u8, (p >> 16) as u8, (p >> 8) as u8, p as u8);
         let (a, r, g, b) = argb(pixel(&mut out, 200, 150));
-        let ink = glass::DARK_ACCENT;
+        let ink = blue;
         let channel = |value: f64| (value * 255.0).round() as u8;
         assert_eq!(
             (a, r, g, b),
@@ -4999,7 +5230,7 @@ mod tests {
     fn shortcuts_and_tools_round_trip() {
         for (tool, key) in Tool::ALL
             .into_iter()
-            .zip(['v', 'a', 'r', 'o', 'p', 'h', 'b', 't', 'n', 'c'])
+            .zip(['v', 'a', 'r', 'o', 'p', 'h', 'l', 'b', 't', 'n', 'c'])
         {
             assert_eq!(Tool::from_key(key), Some(tool));
             assert!(tool.title().ends_with(key.to_ascii_uppercase()));
@@ -5134,6 +5365,7 @@ mod tests {
             frame: Default::default(),
             annotations,
             crop: None,
+            baked_redactions: false,
         };
         fs::write(&picture, encode_png(&flatten(&img, &Snapshot::default())?)?)?;
         fs::create_dir(&media)?;
@@ -5598,7 +5830,7 @@ mod tests {
                     at: (40.0 + 60.0 * f64::from(n), 60.0),
                     n,
                 },
-                SWATCHES[2].1,
+                SWATCHES[3].1,
             ));
         }
         assert_eq!(snap.next_step(), 4);
@@ -5623,8 +5855,8 @@ mod tests {
         let centre = pixel(&mut out, 100, 60);
         assert_ne!(centre, p, "a numeral is drawn in the middle");
         assert_eq!(pixel(&mut out, 5, 5) >> 24, 0, "nothing far away");
-        assert_eq!(step_ink(SWATCHES[1].1), Rgba::rgb8(0x14, 0x14, 0x16, 1.0));
-        assert_eq!(step_ink(SWATCHES[2].1), Rgba::new(1.0, 1.0, 1.0, 1.0));
+        assert_eq!(ink_on(SWATCHES[0].1), SPEC.ink.dark, "amber takes dark ink");
+        assert_eq!(ink_on(SWATCHES[1].1), SPEC.ink.light, "red takes white ink");
         Ok(())
     }
 
@@ -5897,7 +6129,7 @@ mod tests {
             }
         ));
 
-        let blue = SWATCHES[2].1;
+        let blue = SWATCHES[3].1;
         assert!(h.restyle(step, Restyle::Color(blue)));
         assert!(h.restyle(step, Restyle::Size(Size::Large)));
         assert_eq!(
@@ -6047,6 +6279,159 @@ mod tests {
         .is_empty());
     }
 
+    /// The studio's numbers for the same marks on the same pictures
+    /// (`tests/fixtures/mark-agreement.json`, generated from `src/editor/annotations.ts`).
+    /// Quick Annotate loads the studio's own marks and must land within 0.01 px of every one.
+    #[test]
+    fn cairo_agrees_with_the_studio_on_every_mark() {
+        use serde_json::Value;
+        let table: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/mark-agreement.json"))
+                .expect("agreement table parses");
+        let num = |v: &Value| v.as_f64().expect("a number");
+        let close = |what: &str, got: f64, want: &Value| {
+            let want = num(want);
+            assert!(
+                (got - want).abs() <= 0.01,
+                "{what}: cairo {got}, studio {want}"
+            );
+        };
+        let item = |key: &str| -> AnnotationItem {
+            serde_json::from_value(table["marks"][key].clone()).expect("a studio mark")
+        };
+        let cases = table["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 4);
+        for case in cases {
+            let (w, h) = (
+                case["size"][0].as_i64().expect("width") as i32,
+                case["size"][1].as_i64().expect("height") as i32,
+            );
+            let at = |what: &str| format!("{w}×{h} {what}");
+            let unit = unit_for(w, h);
+            close(&at("unit"), unit, &case["unit"]);
+            for (size, key) in [
+                (Size::Small, "thin"),
+                (Size::Medium, "regular"),
+                (Size::Large, "bold"),
+            ] {
+                close(&at(key), size.stroke() * unit, &case["stroke"][key]);
+            }
+            close(&at("shadow"), SPEC.shadow.dy * unit, &case["shadowDy"]);
+            for key in ["arrow", "shortArrow"] {
+                let mark = load_mark(&item(key), (w, h)).expect("an arrow");
+                let (from, to) = match mark.shape {
+                    Shape::Arrow { from, to } => Some((from, to)),
+                    _ => None,
+                }
+                .expect("an arrow loads as an arrow");
+                let outline = arrow_outline(from, to, mark.size.stroke() * unit);
+                assert!(outline.is_some(), "{} keeps its head", at(key));
+                let outline = outline.unwrap_or_default();
+                for (i, (p, want)) in outline
+                    .iter()
+                    .zip(case[key].as_array().expect("points"))
+                    .enumerate()
+                {
+                    close(&at(&format!("{key}[{i}].x")), p.0, &want[0]);
+                    close(&at(&format!("{key}[{i}].y")), p.1, &want[1]);
+                }
+            }
+            let mark = load_mark(&item("rect"), (w, h)).expect("a rect");
+            let r = match mark.shape {
+                Shape::Rect(r) => Some(r),
+                _ => None,
+            }
+            .expect("a rect loads as a rect");
+            let want = &case["rect"];
+            close(&at("rect.x"), r.x, &want["x"]);
+            close(&at("rect.y"), r.y, &want["y"]);
+            close(&at("rect.w"), r.w, &want["w"]);
+            close(&at("rect.h"), r.h, &want["h"]);
+            let corner = |radius: f64| radius.min(r.w * 0.5).min(r.h * 0.5);
+            close(
+                &at("rect radius"),
+                corner(SPEC.rect.radius * unit),
+                &want["radius"],
+            );
+            close(
+                &at("highlight"),
+                SPEC.highlight.radius * unit,
+                &case["highlightRadius"],
+            );
+            close(
+                &at("spotlight"),
+                SPEC.spotlight.radius * unit,
+                &case["spotlightRadius"],
+            );
+            close(
+                &at("redact radius"),
+                SPEC.redact.radius * unit,
+                &case["redactRadius"],
+            );
+            let (shape, radius) = redaction_shape(r, SPEC.redact.radius * unit);
+            let want = &case["redactShape"];
+            close(&at("redact.x"), shape.x, &want["x"]);
+            close(&at("redact.y"), shape.y, &want["y"]);
+            close(&at("redact.w"), shape.w, &want["w"]);
+            close(&at("redact.h"), shape.h, &want["h"]);
+            close(&at("redact.r"), radius, &want["r"]);
+            let anchor = (r.x, r.y);
+            for (size, key) in [
+                (Size::Small, "thin"),
+                (Size::Medium, "regular"),
+                (Size::Large, "bold"),
+            ] {
+                let want = &case["sizes"][key];
+                let at = |what: &str| at(&format!("{key} {what}"));
+                close(
+                    &at("step radius"),
+                    step_radius(size, unit),
+                    &want["stepRadius"],
+                );
+                close(&at("step px"), step_px(size, 7, unit), &want["stepFontPx"]);
+                close(
+                    &at("step px long"),
+                    step_px(size, 128, unit),
+                    &want["stepFontPxLong"],
+                );
+                close(&at("text px"), text_px(size, unit), &want["textFontPx"]);
+                let one = text_box(anchor, &[10.0], size, unit);
+                let two = text_box(anchor, &[10.0, 20.0], size, unit);
+                close(&at("text pad x"), one.pad_x, &want["textPadX"]);
+                close(&at("text pad y"), one.pad_y, &want["textPadY"]);
+                close(&at("text line"), one.line_h, &want["textLineHeight"]);
+                close(&at("text radius"), one.r, &want["textRadius"]);
+                close(&at("text top"), one.y, &want["textTop"]);
+                close(&at("text height"), one.h, &want["textHeight"]);
+                close(&at("two-line top"), two.y, &want["textTwoLineTop"]);
+                close(&at("two-line height"), two.h, &want["textTwoLineHeight"]);
+                assert_eq!(Size::from_stroke_width(size.stroke_width()), size);
+            }
+            let cells = redaction_cell_sizes(w, h);
+            for (got, key) in cells.iter().zip(["pixelate", "blurCoarse", "blurFine"]) {
+                let want = &case["redactCells"][key];
+                assert_eq!(
+                    (i64::from(got.0), i64::from(got.1)),
+                    (
+                        want[0].as_i64().unwrap_or(-1),
+                        want[1].as_i64().unwrap_or(-1)
+                    ),
+                    "{}",
+                    at(key)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_swatches_are_the_studios() {
+        assert_eq!(SWATCHES.len(), SPEC.colors.len());
+        for ((label, colour), spec) in SWATCHES.iter().zip(&SPEC.colors) {
+            assert_eq!(*label, spec.label);
+            assert_eq!(*colour, spec.value, "{label}");
+        }
+    }
+
     #[test]
     fn every_redaction_style_destroys_inside_and_spares_outside() -> Res {
         let img = fixture();
@@ -6075,9 +6460,15 @@ mod tests {
                     }
                 }
             }
+            let (shape, _) = redaction_shape(area, SPEC.redact.radius * unit_for(64, 48));
+            let outside = (28_u32..32)
+                .rev()
+                .find(|&x| f64::from(x) + 1.0 <= shape.x)
+                .map(|x| usize::try_from(x).unwrap_or(0))
+                .expect("the corner cover stays within a few pixels");
             for y in [0, 20, 47] {
                 assert_eq!(
-                    pixel(&mut out, 31, y),
+                    pixel(&mut out, outside, y),
                     0xffff_0000,
                     "{style:?} outside stays"
                 );
@@ -6126,7 +6517,7 @@ mod tests {
         }
         assert!(TextFont::Display.weight() > TextFont::Sans.weight());
         assert!(TextFont::Mono.family().contains("monospace"));
-        assert_eq!(TextFont::Sans.primary(), "Geist");
+        assert!(TextFont::Sans.primary().starts_with("Geist"));
         let one = measure_text("Ag", TextFont::Sans, 26.0).1;
         let two = measure_text("Ag\nAg", TextFont::Sans, 26.0).1;
         assert!(two > one * 1.8, "Shift+Enter lines stack: {one} vs {two}");
@@ -6136,7 +6527,7 @@ mod tests {
             for pill in [false, true] {
                 let img = blank(320, 140)?;
                 let shape = label((40.0, 30.0), "Ship it", font, pill);
-                let m = mark(shape, SWATCHES[2].1);
+                let m = mark(shape, SWATCHES[3].1);
                 let snap = Snapshot {
                     marks: vec![m.clone()],
                     crop: None,
@@ -6144,7 +6535,7 @@ mod tests {
                 let mut out = flatten(&img, &snap)?;
                 let ink = inked(&mut out).ok_or("nothing drawn")?;
                 let b = m.bounds(unit);
-                let slack = m.size.font() * unit * 0.35;
+                let slack = text_px(m.size, unit) * 0.35;
                 assert!(
                     ink.x >= b.x - slack
                         && ink.y >= b.y - slack
@@ -6153,7 +6544,7 @@ mod tests {
                     "{font:?} pill={pill}: ink {ink:?} escapes {b:?}"
                 );
                 assert!(b.contains((ink.x + ink.w * 0.5, ink.y + ink.h * 0.5), 0.0));
-                let lead = 40.0 - m.size.font() * unit * 0.25;
+                let lead = 40.0 + 2.0;
                 let corner = pixel(&mut out, lead as usize, (b.y + b.h * 0.5) as usize);
                 if pill {
                     assert_eq!(corner >> 24, 0xff, "{font:?}: the pill is opaque");
@@ -6174,7 +6565,7 @@ mod tests {
 
     #[test]
     fn ellipses_and_pen_strokes_paint_where_drawn() -> Res {
-        let blue = SWATCHES[2].1;
+        let blue = SWATCHES[3].1;
         let snap = Snapshot {
             marks: vec![
                 mark(

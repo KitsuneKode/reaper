@@ -2312,6 +2312,7 @@ impl RecorderController {
             frame: FrameStyle::default(),
             annotations: Vec::new(),
             crop: None,
+            baked_redactions: false,
         };
         save_project(&projects_dir(), &ReaperProject::Screenshot(proj.clone()))
             .map_err(|e| e.to_string())?;
