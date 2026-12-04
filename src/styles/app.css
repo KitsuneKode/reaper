@@ -2371,10 +2371,23 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
-    height: calc(236px + var(--tl-vo-row, 0px) + var(--tl-overlay-row, 0px));
+    height: calc(
+      236px + var(--tl-overview-row) + var(--tl-vo-row, 0px) + var(--tl-overlay-row, 0px)
+    );
     overflow: hidden;
     border-radius: var(--r-card);
     background: var(--card);
+    --tl-overview-row: 30px;
+  }
+
+  .ve-tl-overview {
+    flex-shrink: 0;
+    height: var(--tl-overview-row);
+    padding: 0 18px 6px;
+  }
+
+  .ve-tl-overview-wave {
+    fill: color-mix(in oklab, var(--ve-voice) 40%, transparent);
   }
 
   .ve-tl-toolbar {

@@ -15,6 +15,7 @@ import {
   VoiceOverTrackRow,
   ZoomTrackRow,
 } from "./TimelineTracks";
+import { TimelineOverview } from "./TimelineOverview";
 import { TimelineToolbar } from "./TimelineToolbar";
 import { useTimelineHover, useTimelineScrub, useTrackLayout } from "./useTimeline";
 import type { VideoEdits } from "./useVideoEdits";
@@ -214,6 +215,18 @@ export const VideoTimeline = memo(function VideoTimeline({
         mics={mics}
         hasTakes={takes.length > 0}
         track={track}
+      />
+
+      <TimelineOverview
+        durationMs={totalDur}
+        trim={trim}
+        zooms={project.zooms}
+        chapters={project.chapters ?? NO_CHAPTERS}
+        peaks={peaks}
+        scrollRef={player.tlScrollRef}
+        playheadRef={player.playheadRef}
+        playheadElRef={player.overviewPlayheadElRef}
+        onSeek={player.seekTo}
       />
 
       <div className="ve-tl-body">

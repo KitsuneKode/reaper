@@ -278,6 +278,7 @@ export function useVideoPlayer({
   const monitorVideosRef = useRef<MonitorVideos>({});
   const tlScrollRef = useRef<HTMLDivElement>(null);
   const playheadElRef = useRef<HTMLDivElement>(null);
+  const overviewPlayheadElRef = useRef<HTMLDivElement>(null);
   const timecodeElRef = useRef<HTMLSpanElement>(null);
   const chapterElRef = useRef<HTMLSpanElement>(null);
 
@@ -322,6 +323,8 @@ export function useVideoPlayer({
       const x = (ms / Math.max(1, p.duration_ms)) * trackWidthRef.current;
       followPlayhead(x);
       if (playheadElRef.current) playheadElRef.current.style.transform = `translate3d(${x}px,0,0)`;
+      if (overviewPlayheadElRef.current)
+        overviewPlayheadElRef.current.style.left = `${(ms / Math.max(1, p.duration_ms)) * 100}%`;
       if (timecodeElRef.current)
         timecodeElRef.current.textContent = frameClockRef.current
           ? formatFrameTimecode(ms, p.fps)
@@ -875,6 +878,7 @@ export function useVideoPlayer({
       monitorVideosRef,
       tlScrollRef,
       playheadElRef,
+      overviewPlayheadElRef,
       timecodeElRef,
       chapterElRef,
       flashOsd,
