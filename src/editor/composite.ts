@@ -504,17 +504,21 @@ function cameraSource(
   return packed ? { el: packed.source, region: packed.camera } : null;
 }
 
+/** A `w`×`h` picture fitted and centred in `W`×`H`, as `[x, y, w, h]`. */
+export function containedRect(w: number, h: number, W: number, H: number) {
+  const s = Math.min(W / Math.max(1, w), H / Math.max(1, h));
+  return [(W - w * s) / 2, (H - h * s) / 2, w * s, h * s] as [number, number, number, number];
+}
+
 function drawContained(
   ctx: CanvasRenderingContext2D,
   v: HTMLVideoElement,
   W: number,
   H: number,
 ): [number, number, number, number] {
-  const s = Math.min(W / v.videoWidth, H / v.videoHeight);
-  const w = v.videoWidth * s;
-  const h = v.videoHeight * s;
-  ctx.drawImage(v, (W - w) / 2, (H - h) / 2, w, h);
-  return [(W - w) / 2, (H - h) / 2, w, h];
+  const rect = containedRect(v.videoWidth, v.videoHeight, W, H);
+  ctx.drawImage(v, ...rect);
+  return rect;
 }
 
 const wholeVideo = (v: HTMLVideoElement): PictureSource => ({
@@ -817,6 +821,50 @@ export function untiltPoint(t: TiltAffine | null, x: number, y: number): { x: nu
   };
 }
 
+/**
+ * How the recorded picture is placed at `tMs`: the camera, the reframe crop and the tilt
+ * the stage draws with. A point `(x, y)` of the `fullW`×`fullH` picture lands, before the
+ * tilt, at `frame centre + scale × (x − u0·fullW − focusX, y − v0·fullH − focusY)`.
+ */
+export function pictureSceneAt(project: VideoProject, tMs: number, geo: OutputGeometry) {
+  const { frameW: W, frameH: H } = geo;
+  const samples = project.telemetry?.samples ?? [];
+  const keys = project.telemetry?.keystrokes ?? [];
+  const cam = evaluateCamera(tMs, project.zooms, samples, keys, project.smooth_cursor);
+  const tr = evaluateTransitionAt(tMs, project.trim, project.transition);
+  const [u0, v0, vw, vh] =
+    geo.view[0] < 1 || geo.view[1] < 1
+      ? viewRectAt(
+          reframeTrackFor(
+            project.trim.start_ms,
+            project.trim.end_ms,
+            project.zooms,
+            samples,
+            geo.view,
+          ),
+          tMs,
+          geo.view,
+        )
+      : [0, 0, 1, 1];
+  const scale = Math.max(1, cam.scale * tr.zoomBoost);
+  const halfW = W / (2 * scale);
+  const halfH = H / (2 * scale);
+  return {
+    cam,
+    tr,
+    tiltAffine: frameTiltAt(project, geo, cam),
+    scale,
+    u0,
+    v0,
+    fullW: W / vw,
+    fullH: H / vh,
+    focusX: Math.max(halfW, Math.min(W - halfW, ((cam.centerX - u0) / vw) * W)),
+    focusY: Math.max(halfH, Math.min(H - halfH, ((cam.centerY - v0) / vh) * H)),
+  };
+}
+
+export type PictureScene = ReturnType<typeof pictureSceneAt>;
+
 export function drawVideoComposite(
   canvas: HTMLCanvasElement,
   project: VideoProject,
@@ -857,11 +905,9 @@ function paintComposite(
   ctx.imageSmoothingQuality = "high";
 
   const samples = project.telemetry?.samples ?? [];
-  const keys = project.telemetry?.keystrokes ?? [];
-  const cam = evaluateCamera(tMs, project.zooms, samples, keys, project.smooth_cursor);
-  const tr = evaluateTransitionAt(tMs, project.trim, project.transition);
+  const scene = pictureSceneAt(project, tMs, geo);
+  const { cam, tr, tiltAffine, fullW, fullH } = scene;
   const alpha = tr.sceneAlpha;
-  const tiltAffine = frameTiltAt(project, geo, cam);
   const tilt = tiltAffine ? Math.max(0, Math.min(1, project.frame.tilt ?? 0)) : 0;
   const radius = Math.max(0, Math.min(project.frame.radius, W / 2, H / 2));
 
@@ -900,31 +946,9 @@ function paintComposite(
   ctx.roundRect(fx, fy, W, H, barH > 0 ? [0, 0, radius, radius] : radius);
   ctx.clip();
 
-  const [u0, v0, vw, vh] =
-    geo.view[0] < 1 || geo.view[1] < 1
-      ? viewRectAt(
-          reframeTrackFor(
-            project.trim.start_ms,
-            project.trim.end_ms,
-            project.zooms,
-            samples,
-            geo.view,
-          ),
-          tMs,
-          geo.view,
-        )
-      : [0, 0, 1, 1];
-  const s = Math.max(1, cam.scale * tr.zoomBoost);
-  const halfW = W / (2 * s);
-  const halfH = H / (2 * s);
-  const focusX = Math.max(halfW, Math.min(W - halfW, ((cam.centerX - u0) / vw) * W));
-  const focusY = Math.max(halfH, Math.min(H - halfH, ((cam.centerY - v0) / vh) * H));
   ctx.translate(fx + W / 2, fy + H / 2);
-  ctx.scale(s, s);
-  ctx.translate(-focusX, -focusY);
-  const fullW = W / vw;
-  const fullH = H / vh;
-  ctx.translate(-u0 * fullW, -v0 * fullH);
+  ctx.scale(scene.scale, scene.scale);
+  ctx.translate(-scene.focusX - scene.u0 * fullW, -scene.focusY - scene.v0 * fullH);
 
   const vid = media.video;
   const drewMonitors =

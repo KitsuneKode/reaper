@@ -24,9 +24,10 @@ export interface VideoKeyActions {
   addZoomAtPlayhead: () => void;
   addSpeedRampAtPlayhead: () => void;
   addCaptionAtPlayhead: () => void;
+  addMarkAtPlayhead: () => void;
   toggleVoiceOver: () => void;
   jumpMarker: (dir: -1 | 1) => void;
-  deleteSelectedZoom: () => boolean;
+  deleteSelected: () => boolean;
   escape: () => void;
   compare: (on: boolean) => void;
   toggleStats: () => void;
@@ -116,6 +117,12 @@ export const VIDEO_BINDINGS: VideoBinding[] = [
   },
   {
     section: "Editing",
+    keys: ["H"],
+    label: "Hide a region at the playhead",
+    commands: { KeyH: (_e, a) => a.addMarkAtPlayhead() },
+  },
+  {
+    section: "Editing",
     keys: ["V"],
     label: "Record a voice-over; press again to stop",
     commands: { KeyV: (_e, a) => a.toggleVoiceOver() },
@@ -129,7 +136,7 @@ export const VIDEO_BINDINGS: VideoBinding[] = [
       BracketRight: (_e, a) => a.jumpMarker(1),
     },
   },
-  { section: "Editing", keys: ["Delete"], label: "Delete the selected zoom" },
+  { section: "Editing", keys: ["Delete"], label: "Delete the selected zoom or hidden region" },
   { section: "Editing", keys: [MOD, "Z"], label: "Undo" },
   { section: "Editing", keys: [MOD, "Shift", "Z"], label: "Redo" },
   { section: "Editing", keys: ["Esc"], label: "Deselect, or cancel a voice-over" },

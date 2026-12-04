@@ -4,6 +4,7 @@ import type { VideoProject } from "../../../lib/types";
 import type { FormatPreset } from "../constants";
 import type { VideoView } from "../view";
 import type { LiveCamera } from "../useLiveCamera";
+import type { MarkEdits } from "../useMarkEdits";
 import type { VideoEdits } from "../useVideoEdits";
 import type { VideoPlayer } from "../useVideoPlayer";
 import type { VideoTasks } from "../useVideoTasks";
@@ -14,6 +15,7 @@ export interface InspectorContext {
   project: VideoProject;
   view: VideoView;
   edits: VideoEdits;
+  marks: MarkEdits;
   selection: ZoomSelection;
   player: VideoPlayer;
   camera: LiveCamera;

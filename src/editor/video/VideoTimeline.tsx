@@ -1,11 +1,12 @@
 import { memo, type RefObject, useCallback, useEffect, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
 import type { FlushSave } from "../../lib/saveQueue";
-import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
+import type { ChapterMarker, VideoAnnotation, VideoProject, VideoTrimRange } from "../../lib/types";
 import { HOVER_W } from "./constants";
 import { buildWave, detectQuietSpans, pctOf, silenceSummary, snapTargetsOf } from "./timeline";
 import {
   AudioTrackRow,
+  MarksTrackRow,
   OverlayTrackRow,
   type RangeDragConfig,
   TimelineRuler,
@@ -18,6 +19,7 @@ import {
 import { TimelineOverview } from "./TimelineOverview";
 import { TimelineToolbar } from "./TimelineToolbar";
 import { useTimelineHover, useTimelineScrub, useTrackLayout } from "./useTimeline";
+import type { MarkEdits } from "./useMarkEdits";
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
 import type { VideoTasks } from "./useVideoTasks";
@@ -45,6 +47,7 @@ interface VideoTimelineProps {
   player: VideoPlayer;
   selection: ZoomSelection;
   edits: VideoEdits;
+  marks: MarkEdits;
   tasks: VideoTasks;
   peaks: number[] | null;
   filmstrip: FilmSprite | null;
@@ -55,6 +58,7 @@ interface VideoTimelineProps {
 }
 
 const NO_CHAPTERS: ChapterMarker[] = [];
+const NO_MARKS: VideoAnnotation[] = [];
 
 function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(ms % 100 === 0 ? 1 : 2)} s`;
@@ -70,6 +74,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   player,
   selection,
   edits,
+  marks,
   tasks,
   peaks,
   filmstrip,
@@ -209,8 +214,10 @@ export const VideoTimeline = memo(function VideoTimeline({
 
       <TimelineToolbar
         edits={edits}
+        marks={marks}
         tasks={tasks}
         hasSelection={selection.selectedZoom !== null}
+        markSelected={selection.markId !== null}
         summary={silenceSummary(trim, Boolean(project.demo_mode))}
         tlZoom={layout.tlZoom}
         onZoom={layout.setTimelineZoom}
@@ -321,6 +328,16 @@ export const VideoTimeline = memo(function VideoTimeline({
               onUpdateCaptionRange={edits.updateCaptionRange}
               onUpdateWebcamRange={edits.updateWebcamKeyframeRange}
               onSetWebcamMode={edits.setWebcamKeyframeMode}
+            />
+            <MarksTrackRow
+              marks={project.annotations ?? NO_MARKS}
+              trim={trim}
+              geo={geo}
+              selectedId={selection.markId}
+              dragConfig={dragConfig}
+              onSelect={marks.selectMark}
+              onUpdateRange={marks.updateMarkRange}
+              onAddAt={marks.addMarkAt}
             />
             {snapMs !== null && (
               <div

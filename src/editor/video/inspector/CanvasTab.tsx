@@ -24,6 +24,7 @@ import { spriteTileStyle } from "../media";
 import { resetTrim } from "../projectEdits";
 import { isTrimDirty, rulerLabel, silenceSummary } from "../timeline";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+import { HiddenRegionsGroup } from "./HiddenRegionsGroup";
 import { StylePresetsGroup } from "./StylePresetsGroup";
 
 const CLIP_THUMB_W = 76;
@@ -475,6 +476,7 @@ export function CanvasTab(ctx: InspectorContext) {
   return (
     <>
       <ClipGroup {...ctx} />
+      <HiddenRegionsGroup {...ctx} />
       <FormatGroup {...ctx} />
       <BackdropGroup {...ctx} />
       <FrameGroup {...ctx} />

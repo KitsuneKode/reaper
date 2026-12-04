@@ -1,4 +1,14 @@
-import { Captions, Focus, Mic, Music, RotateCcw, Scissors, Video, ZoomIn } from "lucide-react";
+import {
+  Captions,
+  EyeOff,
+  Focus,
+  Mic,
+  Music,
+  RotateCcw,
+  Scissors,
+  Video,
+  ZoomIn,
+} from "lucide-react";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -19,6 +29,7 @@ import type {
   ChapterMarker,
   MonitorSwitch,
   SpeedRamp,
+  VideoAnnotation,
   VideoTrimRange,
   VoiceOverClip,
   WebcamKeyframe,
@@ -40,6 +51,8 @@ import {
 import { TL_ZOOM_MAX, VIDEO_TRACK_H, WAVE_H } from "./constants";
 import { type FilmSprite, spriteTileAt, spriteTileStyle } from "./media";
 import { activeAt, type Redaction } from "./redactions";
+import { markCutAway, MIN_MARK_MS } from "./redactionPlacement";
+import { REDACT_OPTIONS } from "../screenshot/constants";
 import {
   type BlockDragMode,
   buildRuler,
@@ -909,6 +922,88 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
           </RangeBlock>
         </Hint>
       ))}
+    </div>
+  );
+});
+
+const redactLabel = (m: VideoAnnotation) =>
+  REDACT_OPTIONS.find((o) => o.value === (m.redact_style ?? "pixelate"))?.label ?? "Pixelate";
+
+/**
+ * The marks lane: one block per hidden region, the same height empty or full. Drag a block
+ * to retime it, an edge to trim it; Enter or a click selects it.
+ */
+export const MarksTrackRow = memo(function MarksTrackRow({
+  marks,
+  trim,
+  geo,
+  selectedId,
+  dragConfig,
+  onSelect,
+  onUpdateRange,
+  onAddAt,
+}: {
+  marks: readonly VideoAnnotation[];
+  trim: VideoTrimRange;
+  geo: TrackGeometry;
+  selectedId: string | null;
+  dragConfig: RangeDragConfig;
+  onSelect: (id: string | null) => void;
+  onUpdateRange: (id: string, startMs: number, endMs: number) => void;
+  onAddAt: (ms: number) => void;
+}) {
+  const regions = marks.filter((m) => m.kind === "blur");
+  return (
+    <div
+      className="ve-track ve-track-marks"
+      role="group"
+      aria-label="Hidden regions"
+      onPointerDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.detail === 2) {
+          e.stopPropagation();
+          onAddAt(dragConfig.msAtClientX(e.clientX));
+        } else {
+          onSelect(null);
+        }
+      }}
+    >
+      {regions.length === 0 && (
+        <span className="ve-track-hint">Press H or double-click to hide a region</span>
+      )}
+      {regions.map((m) => {
+        const cut = markCutAway(trim, m.start_ms, m.end_ms);
+        const label = redactLabel(m);
+        return (
+          <Hint
+            key={m.id}
+            label={
+              cut
+                ? "Cut from the export"
+                : `${label} (${formatTimecode(m.start_ms)}–${formatTimecode(m.end_ms)}) · drag to retime`
+            }
+          >
+            <RangeBlock
+              data-range-id={m.id}
+              data-cut={cut ? "true" : undefined}
+              className="ve-mark-pill"
+              startMs={m.start_ms}
+              endMs={m.end_ms}
+              minDur={MIN_MARK_MS}
+              totalDur={geo.totalDur}
+              trackWidth={geo.trackWidth}
+              dragConfig={dragConfig}
+              ariaPressed={m.id === selectedId}
+              ariaLabel={`Hidden region, ${label.toLowerCase()}, from ${formatTimecode(m.start_ms)} to ${formatTimecode(m.end_ms)}${cut ? ", cut from the export" : ""}. Drag to move, drag an edge to resize, arrow keys nudge, Enter selects it.`}
+              onActivate={() => onSelect(m.id)}
+              onCommit={(s, e) => onUpdateRange(m.id, s, e)}
+            >
+              <EyeOff strokeWidth={1.75} className="size-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">{label}</span>
+            </RangeBlock>
+          </Hint>
+        );
+      })}
     </div>
   );
 });

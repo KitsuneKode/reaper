@@ -38,7 +38,7 @@ function handleCommandKey(e: KeyboardEvent, a: VideoKeyActions) {
     return;
   }
   if (e.code === "Delete" || e.code === "Backspace") {
-    if (a.deleteSelectedZoom()) e.preventDefault();
+    if (a.deleteSelected()) e.preventDefault();
     return;
   }
   if (e.code === "Escape" && !document.fullscreenElement) a.escape();

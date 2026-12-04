@@ -1,5 +1,6 @@
 import {
   ChevronDown,
+  EyeOff,
   Headphones,
   Mic,
   Scissors,
@@ -28,6 +29,7 @@ import type { AudioMixConfig } from "../../lib/types";
 import { Hint } from "../../components/hint";
 import { TL_ZOOM_MAX, TL_ZOOM_MIN } from "./constants";
 import { steppedTimelineZoom, timelineZoomLabel } from "./timeline";
+import type { MarkEdits } from "./useMarkEdits";
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoTasks } from "./useVideoTasks";
 import type { VoiceOver } from "./useVoiceOver";
@@ -36,8 +38,10 @@ import { PAUSE_CUT_MS } from "./projectEdits";
 
 interface TimelineToolbarProps {
   edits: VideoEdits;
+  marks: MarkEdits;
   tasks: VideoTasks;
   hasSelection: boolean;
+  markSelected: boolean;
   summary: string | null;
   tlZoom: number;
   onZoom: (z: number) => void;
@@ -236,8 +240,10 @@ function ZoomControl({ tlZoom, onZoom }: { tlZoom: number; onZoom: (z: number) =
 
 export function TimelineToolbar({
   edits,
+  marks,
   tasks,
   hasSelection,
+  markSelected,
   summary,
   tlZoom,
   onZoom,
@@ -249,13 +255,16 @@ export function TimelineToolbar({
   return (
     <div className="ve-tl-toolbar">
       <div className="flex min-w-0 items-center gap-0.5">
-        <Hint label="Delete selected zoom" keys={["Del"]}>
+        <Hint
+          label={markSelected ? "Delete selected region" : "Delete selected zoom"}
+          keys={["Del"]}
+        >
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label="Delete selected zoom"
-            disabled={!hasSelection}
-            onClick={edits.deleteSelectedZoom}
+            aria-label={markSelected ? "Delete selected region" : "Delete selected zoom"}
+            disabled={!hasSelection && !markSelected}
+            onClick={markSelected ? marks.deleteSelectedMark : edits.deleteSelectedZoom}
           >
             <Trash2 strokeWidth={1.75} />
           </Button>
@@ -278,6 +287,16 @@ export function TimelineToolbar({
             onClick={edits.addZoomAtPlayhead}
           >
             <ZoomIn strokeWidth={1.75} />
+          </Button>
+        </Hint>
+        <Hint label="Hide a region at the playhead" keys={["H"]}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Hide a region at the playhead"
+            onClick={marks.addMarkAtPlayhead}
+          >
+            <EyeOff strokeWidth={1.75} />
           </Button>
         </Hint>
         <VoiceOverButton voice={voice} mics={mics} />

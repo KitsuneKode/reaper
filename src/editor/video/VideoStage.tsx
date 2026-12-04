@@ -2,12 +2,14 @@ import { Crosshair, FastForward, Rewind } from "lucide-react";
 import { useEffect } from "react";
 import { Spinner } from "@/components/ui/spinner";
 import { useFitBox } from "../../hooks/useFitBox";
-import type { ZoomKeyframe } from "../../lib/types";
+import type { VideoProject, ZoomKeyframe } from "../../lib/types";
 import type { OutputGeometry } from "../composite";
 import { PreviewStats } from "./PreviewStats";
 import { type PreviewQuality, previewCanvasWidth } from "./previewSettings";
+import { RedactionOverlay } from "./RedactionOverlay";
 import { SafeAreaOverlay } from "./SafeAreaOverlay";
 import { aimViewportStyle } from "./timeline";
+import type { MarkEdits } from "./useMarkEdits";
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
 import { useStagePointer } from "./useStagePointer";
@@ -15,6 +17,9 @@ import { useStagePointer } from "./useStagePointer";
 interface VideoStageProps {
   player: VideoPlayer;
   edits: VideoEdits;
+  marks: MarkEdits;
+  project: VideoProject;
+  selectedMarkId: string | null;
   geo: OutputGeometry;
   aimZoom: ZoomKeyframe | null;
   format?: string | null;
@@ -31,6 +36,9 @@ function stageInset(el: HTMLElement, width: number): number {
 export function VideoStage({
   player,
   edits,
+  marks,
+  project,
+  selectedMarkId,
   geo,
   aimZoom,
   format,
@@ -70,6 +78,16 @@ export function VideoStage({
         />
         {aim && <div className="ve-aim" style={aim} />}
         <SafeAreaOverlay geo={geo} format={format} visible={safeArea && geo.safeActive} />
+        {!player.playing && !player.comparing && (project.annotations?.length ?? 0) > 0 && (
+          <RedactionOverlay
+            player={player}
+            project={project}
+            geo={geo}
+            selectedId={selectedMarkId}
+            marks={marks}
+            width={box.w}
+          />
+        )}
       </div>
       {shuttleDir !== 0 && (
         <div className="osd osd-shuttle" role="status">
@@ -91,6 +109,11 @@ export function VideoStage({
         <div className="osd" style={{ top: "auto", bottom: 14, transform: "translateX(-50%)" }}>
           <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} />
           Click where the zoom should land
+        </div>
+      )}
+      {selectedMarkId && player.playing && (
+        <div className="osd" style={{ top: "auto", bottom: 14, transform: "translateX(-50%)" }}>
+          Pause to draw
         </div>
       )}
       {statsOpen && <PreviewStats player={player} />}

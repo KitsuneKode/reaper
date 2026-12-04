@@ -17,6 +17,7 @@ import { initialPlayheadFrom } from "./video/projectEdits";
 import { useInspectorLayout } from "./video/useInspectorLayout";
 import { useLiveCamera } from "./video/useLiveCamera";
 import { useVideoAssets, useVideoSources } from "./video/useVideoAssets";
+import { useMarkEdits } from "./video/useMarkEdits";
 import { useVideoEdits } from "./video/useVideoEdits";
 import { useVideoHistory } from "./video/useVideoHistory";
 import { useVideoKeyboard } from "./video/useVideoKeyboard";
@@ -66,7 +67,8 @@ export function VideoEditor({
   const layout = useInspectorLayout();
   const { setTab } = layout;
   const focusMotion = useCallback(() => setTab("motion"), [setTab]);
-  const selection = useZoomSelection(project.zooms);
+  const focusCanvas = useCallback(() => setTab("canvas"), [setTab]);
+  const selection = useZoomSelection(project.zooms, project.annotations);
   const [quality, setQualityState] = useState<PreviewQuality>(() =>
     readJsonPref(PREVIEW_QUALITY_KEY, isPreviewQuality, "auto"),
   );
@@ -99,6 +101,12 @@ export function VideoEditor({
     selection,
     updateProject: history.updateProject,
     onFocusMotion: focusMotion,
+  });
+  const marks = useMarkEdits({
+    player,
+    selection,
+    updateProject: edits.updateProject,
+    onFocus: focusCanvas,
   });
   const tasks = useVideoTasks({
     projectRef: player.projectRef,
@@ -148,6 +156,7 @@ export function VideoEditor({
       project,
       view,
       edits,
+      marks,
       selection,
       player,
       camera,
@@ -163,6 +172,7 @@ export function VideoEditor({
       project,
       view,
       edits,
+      marks,
       selection,
       player,
       camera,
@@ -200,9 +210,10 @@ export function VideoEditor({
     addZoomAtPlayhead: edits.addZoomAtPlayhead,
     addSpeedRampAtPlayhead: edits.addSpeedRampAtPlayhead,
     addCaptionAtPlayhead: edits.addCaptionAtPlayhead,
+    addMarkAtPlayhead: marks.addMarkAtPlayhead,
     toggleVoiceOver: () => voiceToggle.current?.(),
     jumpMarker: edits.jumpMarker,
-    deleteSelectedZoom: edits.deleteSelectedZoom,
+    deleteSelected: () => marks.deleteSelectedMark() || edits.deleteSelectedZoom(),
     escape: edits.escape,
     compare: player.setCompare,
     toggleStats: () => setStatsOpen((open) => !open),
@@ -234,6 +245,9 @@ export function VideoEditor({
           <VideoStage
             player={player}
             edits={edits}
+            marks={marks}
+            project={project}
+            selectedMarkId={selection.markId}
             geo={view.geo}
             aimZoom={selection.aimActive ? selection.selectedZoom : null}
             format={project.format}
@@ -262,6 +276,7 @@ export function VideoEditor({
           player={player}
           selection={selection}
           edits={edits}
+          marks={marks}
           tasks={tasks}
           peaks={peaks}
           filmstrip={filmstrip}

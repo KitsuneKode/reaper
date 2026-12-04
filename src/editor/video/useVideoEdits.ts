@@ -59,7 +59,7 @@ export function useVideoEdits({
   onFocusMotion,
 }: EditsDeps) {
   const { projectRef, playheadRef, aimRef, flashOsd, seekTo, renderAt } = player;
-  const { selectedIdRef, setSelectedId, setAimMode } = selection;
+  const { selectedIdRef, setSelectedId, setAimMode, clearSelection } = selection;
   const [lastCut, setLastCut] = useState<LastCut | null>(null);
   const lastCutTimer = useRef(0);
   useEffect(() => () => window.clearTimeout(lastCutTimer.current), []);
@@ -436,8 +436,8 @@ export function useVideoEdits({
 
   const escape = useCallback(() => {
     if (aimRef.current) setAimMode(false);
-    else setSelectedId(null);
-  }, [aimRef, setAimMode, setSelectedId]);
+    else clearSelection();
+  }, [aimRef, clearSelection, setAimMode]);
 
   return useMemo(
     () => ({
