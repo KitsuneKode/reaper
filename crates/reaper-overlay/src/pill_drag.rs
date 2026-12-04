@@ -1,6 +1,6 @@
 use super::{
-    clamp_pos, gdk_monitors, monitor_layout, move_pill_to_monitor, pill_monitor, place_pill,
-    save_pill_pos, surface_window, PillPos, PillState, Prefs,
+    gdk_monitors, move_pill_to_monitor, pill_monitor, pill_viewport, place_pill, save_pill_pos,
+    surface_window, PillPos, PillState, PillViewport, Prefs,
 };
 use gtk4::prelude::*;
 use gtk4::{
@@ -18,13 +18,16 @@ use std::time::{Duration, Instant};
 
 const ACTIVATION_DISTANCE: f64 = 4.0;
 const EDGE_GAP: i32 = 8;
+const SNAP_DISTANCE: i32 = 24;
+const THROW_SPEED: f64 = 1400.0;
+const VELOCITY_WINDOW: Duration = Duration::from_millis(90);
 const CURSOR_POLL: Duration = Duration::from_millis(8);
 type DragPointer = Rc<dyn Fn((f64, f64), bool)>;
 
 struct DragSurface {
     window: ApplicationWindow,
     monitor: gdk::Monitor,
-    geometry: gdk::Rectangle,
+    viewport: PillViewport,
     preview: ApplicationWindow,
 }
 
@@ -64,13 +67,26 @@ impl Drag {
             self.content.queue_draw();
         }
         for surface in &self.surfaces {
-            let geometry = surface.geometry;
-            let left = (next.0 - f64::from(geometry.x())).round() as i32;
-            let top = (next.1 - f64::from(geometry.y())).round() as i32;
+            let geometry = surface.viewport.rect;
+            let mut left = (next.0 - f64::from(geometry.x())).round() as i32;
+            let mut top = (next.1 - f64::from(geometry.y())).round() as i32;
             let visible = left < geometry.width()
                 && top < geometry.height()
                 && left + self.size.0 > 0
                 && top + self.size.1 > 0;
+            let [a, b, c, d] = surface.viewport.reserved;
+            if a > 0 {
+                left = left.max(a);
+            }
+            if b > 0 {
+                top = top.max(b);
+            }
+            if c > 0 {
+                left = left.min(geometry.width() - c - self.size.0);
+            }
+            if d > 0 {
+                top = top.min(geometry.height() - d - self.size.1);
+            }
             if visible {
                 let pos = PillPos {
                     left,
@@ -86,44 +102,47 @@ impl Drag {
         }
         let now = Instant::now();
         self.samples
-            .retain(|(time, _, _)| now.duration_since(*time) <= Duration::from_millis(90));
+            .retain(|(time, _, _)| now.duration_since(*time) <= VELOCITY_WINDOW);
         self.samples.push((now, x, y));
     }
 
-    fn momentum(&self, (x, y): (f64, f64)) -> (i32, i32) {
-        let Some(&(at, x0, y0)) = self.samples.first() else {
-            return (0, 0);
+    fn velocity(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let now = Instant::now();
+        let Some(&(at, x0, y0)) = self
+            .samples
+            .iter()
+            .find(|(time, ..)| now.duration_since(*time) <= VELOCITY_WINDOW)
+        else {
+            return (0.0, 0.0);
         };
-        let seconds = at.elapsed().as_secs_f64().max(0.012);
-        let project =
-            |distance: f64| (distance * 0.065 / seconds).clamp(-180.0, 180.0).round() as i32;
-        (project(x - x0), project(y0 - y))
+        let seconds = now.duration_since(at).as_secs_f64().max(0.012);
+        ((x - x0) / seconds, (y0 - y) / seconds)
     }
 
-    fn destination(&self, (x, y): (f64, f64)) -> Option<(&gdk::Monitor, PillPos)> {
+    fn destination(&self, (x, y): (f64, f64)) -> Option<(&gdk::Monitor, PillViewport, PillPos)> {
         let surface = self.surfaces.iter().min_by(|a, b| {
             let distance = |surface: &DragSurface| {
-                let rect = surface.geometry;
+                let rect = surface.viewport.rect;
                 let px = x.clamp(f64::from(rect.x()), f64::from(rect.x() + rect.width() - 1));
                 let py = y.clamp(f64::from(rect.y()), f64::from(rect.y() + rect.height() - 1));
                 (px - x).hypot(py - y)
             };
             distance(a).total_cmp(&distance(b))
         })?;
-        let geometry = surface.geometry;
+        let geometry = surface.viewport.rect;
         let pos = PillPos {
             left: (x - self.grab.0 - f64::from(geometry.x())).round() as i32,
             bottom: (f64::from(geometry.y() + geometry.height() - self.size.1) - y + self.grab.1)
                 .round() as i32,
         };
-        Some((&surface.monitor, pos))
+        Some((&surface.monitor, surface.viewport, pos))
     }
 }
 
 fn drag_surface(
     app: &gtk4::Application,
     monitor: gdk::Monitor,
-    geometry: gdk::Rectangle,
+    viewport: PillViewport,
     paintable: &gdk::Paintable,
     size: (i32, i32),
     pointer: DragPointer,
@@ -154,7 +173,7 @@ fn drag_surface(
     });
 
     let events = EventControllerLegacy::new();
-    let output = geometry;
+    let output = viewport.rect;
     events.connect_event(move |_, event| {
         let release = match event.event_type() {
             gdk::EventType::ButtonRelease => event
@@ -179,31 +198,82 @@ fn drag_surface(
     DragSurface {
         window,
         monitor,
-        geometry,
+        viewport,
         preview,
     }
 }
 
-fn snap(
-    pos: PillPos,
-    (width, height): (i32, i32),
-    size: (i32, i32),
-    (vx, vy): (i32, i32),
-) -> PillPos {
-    let (max_x, max_y) = ((width - size.0).max(0), (height - size.1).max(0));
-    let (edge_x, edge_y) = (EDGE_GAP.min(max_x / 2), EDGE_GAP.min(max_y / 2));
-    let x = (pos.left + vx).clamp(edge_x, max_x - edge_x);
-    let y = (pos.bottom + vy).clamp(edge_y, max_y - edge_y);
-    let (_, left, bottom) = [
-        (x - edge_x, edge_x, y),
-        (max_x - edge_x - x, max_x - edge_x, y),
-        (y - edge_y, x, edge_y),
-        (max_y - edge_y - y, x, max_y - edge_y),
+fn settle(pos: PillPos, viewport: PillViewport, size: (i32, i32), (vx, vy): (f64, f64)) -> PillPos {
+    let pos = viewport.clamp(pos, size);
+    let (min, max) = viewport.bounds(size, 0);
+    let (inner_min, inner_max) = viewport.bounds(size, EDGE_GAP);
+    if vx.hypot(vy) >= THROW_SPEED {
+        let tx = match vx {
+            v if v > 0.0 => f64::from(inner_max.left - pos.left) / v,
+            v if v < 0.0 => f64::from(inner_min.left - pos.left) / v,
+            _ => f64::INFINITY,
+        }
+        .max(0.0);
+        let ty = match vy {
+            v if v > 0.0 => f64::from(inner_max.bottom - pos.bottom) / v,
+            v if v < 0.0 => f64::from(inner_min.bottom - pos.bottom) / v,
+            _ => f64::INFINITY,
+        }
+        .max(0.0);
+        let time = tx.min(ty);
+        let mut target = PillPos {
+            left: pos.left + (vx * time).round() as i32,
+            bottom: pos.bottom + (vy * time).round() as i32,
+        };
+        if tx <= ty {
+            target.left = if vx > 0.0 {
+                inner_max.left
+            } else {
+                inner_min.left
+            };
+        } else {
+            target.bottom = if vy > 0.0 {
+                inner_max.bottom
+            } else {
+                inner_min.bottom
+            };
+        }
+        return viewport.clamp(target, size);
+    }
+    [
+        (
+            pos.left - min.left,
+            PillPos {
+                left: inner_min.left,
+                ..pos
+            },
+        ),
+        (
+            max.left - pos.left,
+            PillPos {
+                left: inner_max.left,
+                ..pos
+            },
+        ),
+        (
+            pos.bottom - min.bottom,
+            PillPos {
+                bottom: inner_min.bottom,
+                ..pos
+            },
+        ),
+        (
+            max.bottom - pos.bottom,
+            PillPos {
+                bottom: inner_max.bottom,
+                ..pos
+            },
+        ),
     ]
     .into_iter()
-    .min_by_key(|&(distance, _, _)| distance)
-    .unwrap_or((0, x, y));
-    PillPos { left, bottom }
+    .min_by_key(|(distance, _)| *distance)
+    .filter(|(distance, _)| *distance <= SNAP_DISTANCE)
+    .map_or(pos, |(_, target)| target)
 }
 
 pub fn spring(
@@ -283,7 +353,11 @@ pub fn connect(
             let Some(mut drag) = active.take() else {
                 return;
             };
-            let momentum = drag.momentum(point);
+            let velocity = if super::glass::reduce_motion() {
+                (0.0, 0.0)
+            } else {
+                drag.velocity(point)
+            };
             drag.update(point);
             if !drag.moved {
                 let now = Instant::now();
@@ -295,13 +369,9 @@ pub fn connect(
                 }
                 return;
             }
-            if let Some((monitor, raw)) = drag.destination(point) {
-                let Some(geometry) = monitor_layout(monitor) else {
-                    return;
-                };
-                let monitor_size = (geometry.width(), geometry.height());
-                let from = clamp_pos(raw, monitor_size, drag.size);
-                let to = snap(from, monitor_size, drag.size, momentum);
+            if let Some((monitor, viewport, raw)) = drag.destination(point) {
+                let from = viewport.clamp(raw, drag.size);
+                let to = settle(from, viewport, drag.size, velocity);
                 win.set_visible(false);
                 pos.set(Some(from));
                 move_pill_to_monitor(&win, &pos, monitor);
@@ -343,11 +413,12 @@ pub fn connect(
                 return;
             };
             let size = (win.width(), win.height());
-            let Some(rect) = monitor_layout(&monitor) else {
+            let Some(viewport) = pill_viewport(&monitor) else {
                 return;
             };
+            let rect = viewport.rect;
             let start = pos.get().unwrap_or(PillPos {
-                left: (rect.width() - size.0) / 2,
+                left: win.margin(Edge::Left),
                 bottom: win.margin(Edge::Bottom),
             });
             let snapshot = Snapshot::new();
@@ -371,11 +442,11 @@ pub fn connect(
             let surfaces: Vec<_> = gdk_monitors()
                 .into_iter()
                 .filter_map(|monitor| {
-                    let geometry = monitor_layout(&monitor)?;
+                    let viewport = pill_viewport(&monitor)?;
                     Some(drag_surface(
                         &app,
                         monitor,
-                        geometry,
+                        viewport,
                         &paintable,
                         size,
                         Rc::clone(&layer_pointer),
@@ -480,13 +551,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn momentum_changes_which_edge_receives_the_pill() {
-        let release = PillPos {
+    fn settles_only_near_an_edge_or_after_a_throw() {
+        let viewport = PillViewport {
+            rect: gdk::Rectangle::new(0, 0, 1000, 700),
+            reserved: [12, 44, 20, 32],
+        };
+        let center = PillPos {
             left: 350,
             bottom: 280,
         };
         let size = (200, 44);
-        assert_eq!(snap(release, (1000, 700), size, (0, 0)).bottom, 8);
-        assert_eq!(snap(release, (1000, 700), size, (-180, 0)).left, 8);
+        assert_eq!(settle(center, viewport, size, (0.0, 0.0)), center);
+        assert_eq!(settle(center, viewport, size, (650.0, 0.0)), center);
+        let near_left = PillPos { left: 35, ..center };
+        assert_eq!(settle(near_left, viewport, size, (0.0, 0.0)).left, 20);
+        assert_eq!(settle(center, viewport, size, (-1500.0, 0.0)).left, 20);
+        assert_eq!(settle(center, viewport, size, (1500.0, 0.0)).left, 772);
+        assert_eq!(settle(center, viewport, size, (0.0, 1500.0)).bottom, 604);
+        assert_eq!(settle(center, viewport, size, (0.0, -1500.0)).bottom, 40);
     }
 }
