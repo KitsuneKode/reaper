@@ -45,7 +45,7 @@ step "Site static build"
   elif install_log=$(bun install --frozen-lockfile --offline 2>&1); then
     printf '%s\n' "$install_log"
     bun run build
-  elif [[ "$install_log" == *"Offline mode"* || "$install_log" == *"not in cache"* || "$install_log" == *"MissingPackageFromCache"* ]]; then
+  elif [[ "$install_log" == *"Offline mode"* || "$install_log" == *"OfflineMode"* || "$install_log" == *"not in cache"* || "$install_log" == *"MissingPackageFromCache"* ]]; then
     printf '%s\n' "$install_log"
     echo "Skipping the site build because Bun's local cache lacks site dependencies. Run bun install --frozen-lockfile in site/ with network access."
   else
