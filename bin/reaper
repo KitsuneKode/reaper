@@ -1014,7 +1014,7 @@ case "$cmd" in
         stop_json=$(api_call POST "/api/record/stop" "{}" stop)
         proj_id=$(printf '%s' "$stop_json" | sed -n 's/.*"id":"\([A-Za-z0-9_-]*\)".*/\1/p')
         if [ -n "$proj_id" ]; then
-            open_studio --project "$proj_id"
+            open_studio --project "$proj_id" >/dev/null &
         fi
         ;;
     studio)
