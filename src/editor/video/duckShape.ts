@@ -59,3 +59,9 @@ export function duckPath(shape: DuckShape, w: number, h: number, floorDb = DUCK_
   );
   return pts.join(" ");
 }
+
+/** A level with a real minus sign, to a tenth unless `digits` says otherwise. */
+export function formatLevel(v: number, unit: string, digits = 1): string {
+  const n = Math.abs(v).toFixed(digits);
+  return `${v < 0 && Number(n) !== 0 ? "−" : ""}${n} ${unit}`;
+}

@@ -33,6 +33,53 @@ function stageInset(el: HTMLElement, width: number): number {
   return width < 520 ? 20 : 48;
 }
 
+const BOTTOM_OSD = { top: "auto", bottom: 14, transform: "translateX(-50%)" } as const;
+
+/** What the stage says over the picture: shuttle speed, the badge, and the hint for a mode. */
+function StageHints({
+  player,
+  aiming,
+  markSelected,
+}: {
+  player: VideoPlayer;
+  aiming: boolean;
+  markSelected: boolean;
+}) {
+  const badge = player.comparing ? "Original recording" : player.holdFast ? "2×" : player.osd;
+  const { dir, rate } = player.shuttleState;
+  return (
+    <>
+      {dir !== 0 && (
+        <div className="osd osd-shuttle" role="status">
+          {dir < 0 ? (
+            <Rewind className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          ) : (
+            <FastForward className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          )}
+          <span className="sr-only">{dir < 0 ? "Reverse" : "Forward"}</span>
+          <span>{rate}×</span>
+        </div>
+      )}
+      {badge && (
+        <div className="osd" style={{ transform: "translateX(-50%)" }}>
+          {badge}
+        </div>
+      )}
+      {aiming && (
+        <div className="osd" style={BOTTOM_OSD}>
+          <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} />
+          Click where the zoom should land
+        </div>
+      )}
+      {markSelected && player.playing && (
+        <div className="osd" style={BOTTOM_OSD}>
+          Pause to draw
+        </div>
+      )}
+    </>
+  );
+}
+
 export function VideoStage({
   player,
   edits,
@@ -50,8 +97,6 @@ export function VideoStage({
   const box = useFitBox(stageRef, geo.outW, geo.outH, stageInset);
   const pointer = useStagePointer(player, edits);
   const aim = aimZoom ? aimViewportStyle(aimZoom, geo) : null;
-  const badge = player.comparing ? "Original recording" : player.holdFast ? "2×" : player.osd;
-  const { dir: shuttleDir, rate: shuttleRate } = player.shuttleState;
 
   useEffect(() => {
     const c = canvasRef.current;
@@ -89,33 +134,7 @@ export function VideoStage({
           />
         )}
       </div>
-      {shuttleDir !== 0 && (
-        <div className="osd osd-shuttle" role="status">
-          {shuttleDir < 0 ? (
-            <Rewind className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-          ) : (
-            <FastForward className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-          )}
-          <span className="sr-only">{shuttleDir < 0 ? "Reverse" : "Forward"}</span>
-          <span>{shuttleRate}×</span>
-        </div>
-      )}
-      {badge && (
-        <div className="osd" style={{ transform: "translateX(-50%)" }}>
-          {badge}
-        </div>
-      )}
-      {aim && (
-        <div className="osd" style={{ top: "auto", bottom: 14, transform: "translateX(-50%)" }}>
-          <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} />
-          Click where the zoom should land
-        </div>
-      )}
-      {selectedMarkId && player.playing && (
-        <div className="osd" style={{ top: "auto", bottom: 14, transform: "translateX(-50%)" }}>
-          Pause to draw
-        </div>
-      )}
+      <StageHints player={player} aiming={aim !== null} markSelected={selectedMarkId !== null} />
       {statsOpen && <PreviewStats player={player} />}
       {player.showSpinner && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">

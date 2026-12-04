@@ -13,7 +13,8 @@ import {
   DEFAULT_CAPTION_STYLE,
 } from "../../../lib/types";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
-import { DuckControls, formatLevel, MixReadout } from "./MixMastering";
+import { formatLevel } from "../duckShape";
+import { DuckControls, MixReadout } from "./MixMastering";
 import { TranscriptPanel } from "./TranscriptPanel";
 import { retimeCueText } from "../../../lib/captionText";
 import type { CaptionCue } from "../../../lib/types";

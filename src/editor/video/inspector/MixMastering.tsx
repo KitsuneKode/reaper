@@ -7,6 +7,7 @@ import {
   DUCK_RELEASE_MS,
   duckPath,
   duckShape,
+  formatLevel,
   SKETCH_MS,
   SPEECH_MS,
 } from "../duckShape";
@@ -15,12 +16,6 @@ import type { MixMonitor } from "./InspectorGroup";
 const SKETCH_W = 240;
 const SKETCH_H = 40;
 const PEAK_CEILING_DBTP = -1;
-
-/** A level with a real minus sign, to a tenth unless `digits` says otherwise. */
-export function formatLevel(v: number, unit: string, digits = 1): string {
-  const n = Math.abs(v).toFixed(digits);
-  return `${v < 0 && Number(n) !== 0 ? "−" : ""}${n} ${unit}`;
-}
 
 const formatMs = (v: number) => `${Math.round(v)} ms`;
 

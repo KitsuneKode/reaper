@@ -537,6 +537,7 @@ function drawMonitorLayers(
   const frame = monitorTransitionAt(project, tMs);
   if (!frame) return false;
   let drew = false;
+  const tracks = new Map((project.monitor_tracks ?? []).map((t) => [t.name, t]));
   for (const layer of frame.layers) {
     const v = monitors[layer.monitor];
     if (!isReady(v) || layer.alpha <= 0.001) continue;
@@ -548,7 +549,7 @@ function drawMonitorLayers(
     const rect = drawContained(ctx, v, W, H);
     const live = activeAt(redactionsOf(project), tMs, layer.monitor);
     if (live.length > 0) {
-      const track = project.monitor_tracks?.find((t) => t.name === layer.monitor);
+      const track = tracks.get(layer.monitor);
       const [recW, recH] = track ? [track.width, track.height] : [v.videoWidth, v.videoHeight];
       drawRedactions(ctx, live, rect, recW, recH, wholeVideo(v));
     }
