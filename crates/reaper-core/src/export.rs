@@ -2570,7 +2570,23 @@ mod tests {
         };
         let assets = prepare_export_assets(&proj, &opts).unwrap();
         let args = build_nvenc_export_args(&proj, &opts, &out_mp4, &assets, true).unwrap();
-        let run = Command::new("ffmpeg").args(&args).output().unwrap();
+        let mut run = Command::new("ffmpeg").args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        let no_nvenc = [
+            "Cannot load libcuda",
+            "No capable devices found",
+            "Error while opening encoder",
+        ]
+        .iter()
+        .any(|sign| stderr.contains(sign));
+        if !run.status.success() && no_nvenc {
+            let _ = fs::remove_file(&out_mp4);
+            let sw_args =
+                build_export_args_with_encoder(&proj, &opts, &out_mp4, &assets, true, None, true)
+                    .unwrap();
+            assert!(sw_args.iter().any(|a| a == "libx264"));
+            run = Command::new("ffmpeg").args(&sw_args).output().unwrap();
+        }
         assert!(
             run.status.success(),
             "ffmpeg wysiwyg export failed: {}",
