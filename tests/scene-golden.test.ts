@@ -43,6 +43,12 @@ describe("scene-golden parity vectors", () => {
     }
   });
 
+  test("an instant zoom cuts in and out like the Rust scene", () => {
+    const instant = golden.instant.zooms as ZoomKeyframe[];
+    expect(instant.every((z) => z.instant)).toBe(true);
+    for (const probe of golden.instant.probes) expectZoom(instant, probe);
+  });
+
   test("quick, smooth and mellow match the mid-ramp probes", () => {
     expect(golden.easing_curves.map((c) => c.easing)).toEqual(["quick", "smooth", "mellow"]);
     for (const curve of golden.easing_curves) {

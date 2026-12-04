@@ -2284,6 +2284,7 @@ mod tests {
                 scale: 1.8,
                 easing: EasingStyle::Smooth,
                 auto: false,
+                instant: false,
             }],
             chapters: vec![],
             transition: "fade".into(),
@@ -2537,6 +2538,7 @@ mod tests {
                 scale: 1.6,
                 easing: EasingStyle::Smooth,
                 auto: false,
+                instant: false,
             }],
             chapters: vec![],
             transition: "fade".into(),
@@ -2697,6 +2699,7 @@ mod tests {
             scale: 1.5,
             easing: EasingStyle::Smooth,
             auto: false,
+            instant: false,
         }];
         let opts = ExportOptions {
             preset: ExportPreset::Share,

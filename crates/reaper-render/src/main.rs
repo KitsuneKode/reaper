@@ -1715,6 +1715,7 @@ mod tests {
             scale: 2.0,
             easing: reaper_core::telemetry::EasingStyle::Smooth,
             auto: false,
+            instant: false,
         }];
         let (gpu, ff) = export_both(&proj, &dir.0, None)?;
         if let Some(keep) = std::env::var_os("REAPER_KEEP_EXPORTS") {

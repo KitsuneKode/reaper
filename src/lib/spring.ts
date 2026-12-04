@@ -53,6 +53,7 @@ const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
 export function zoomWeightAt(tMs: number, z: ZoomKeyframe): number {
   if (tMs < z.start_ms || tMs > z.end_ms) return 0;
+  if (z.instant) return 1;
   const dur = Math.max(ZOOM_MIN_DURATION_MS, z.end_ms - z.start_ms);
   const ramp = Math.min(ZOOM_RAMP_MAX_MS, dur * ZOOM_RAMP_FRACTION);
   if (tMs < z.start_ms + ramp) return springProgress((tMs - z.start_ms) / ramp, z.easing);

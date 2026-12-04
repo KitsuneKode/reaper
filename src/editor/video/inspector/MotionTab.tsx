@@ -16,10 +16,13 @@ const CURSOR_STYLES: { value: CursorStyle; label: string }[] = [
   { value: "dot", label: "Dot" },
 ];
 
-const EASINGS: { value: EasingStyle; label: string }[] = [
+type ZoomEase = EasingStyle | "cut";
+
+const EASINGS: { value: ZoomEase; label: string }[] = [
   { value: "quick", label: "Quick" },
   { value: "smooth", label: "Smooth" },
   { value: "mellow", label: "Mellow" },
+  { value: "cut", label: "Cut" },
 ];
 
 const TRANSITION_OPTIONS = TRANSITIONS.map((v) => ({ value: v, label: TRANSITION_LABEL[v] }));
@@ -112,11 +115,15 @@ function SelectedZoomGroup({ edits, selection }: InspectorContext) {
       />
       <div className="sfield">
         <span className="sfield-label">Ease</span>
-        <SegmentedControl<EasingStyle>
+        <SegmentedControl<ZoomEase>
           label="Ease"
           full
-          value={zoom.easing}
-          onChange={(v) => edits.updateSelectedZoom({ easing: v })}
+          value={zoom.instant ? "cut" : zoom.easing}
+          onChange={(v) =>
+            edits.updateSelectedZoom(
+              v === "cut" ? { instant: true } : { easing: v, instant: false },
+            )
+          }
           options={EASINGS}
         />
       </div>

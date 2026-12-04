@@ -13,6 +13,9 @@ pub struct SceneZoom {
     pub scale: f64,
     #[serde(default = "default_easing")]
     pub easing: String,
+    /// Cut straight to the zoom and back, with no ramp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instant: bool,
 }
 
 fn default_easing() -> String {
@@ -593,6 +596,9 @@ pub fn zoom_weight_at(t_ms: f64, z: &SceneZoom) -> f64 {
     if t_ms < s || t_ms > e {
         return 0.0;
     }
+    if z.instant {
+        return 1.0;
+    }
     let dur = (e - s).max(ZOOM_MIN_DURATION_MS);
     let ramp = ZOOM_RAMP_MAX_MS.min(dur * ZOOM_RAMP_FRACTION);
     let omega = easing_omega(&z.easing);
@@ -732,6 +738,20 @@ impl CameraPath {
         let (s0, x0, y0) = evaluate_zoom_target(t_ms - half, &self.zooms);
         let (s1, x1, y1) = evaluate_zoom_target(t_ms + half, &self.zooms);
         let per_s = 1000.0 / VELOCITY_STEP_MS;
+        if self.instant_edge_near(t_ms, half) {
+            // An instant zoom is a cut: the side of the edge this frame is on gives its
+            // motion, so the shutter never smears the jump across the frame.
+            let back = (cx - x0, cy - y0, s - s0);
+            let ahead = (x1 - cx, y1 - cy, s1 - s);
+            let size = |d: (f64, f64, f64)| d.0.abs() + d.1.abs() + d.2.abs();
+            let (dx, dy, ds) = if size(back) <= size(ahead) {
+                back
+            } else {
+                ahead
+            };
+            let per_half = 1000.0 / half;
+            return (s, cx, cy, dx * per_half, dy * per_half, ds * per_half);
+        }
         (
             s,
             cx,
@@ -740,6 +760,15 @@ impl CameraPath {
             (y1 - y0) * per_s,
             (s1 - s0) * per_s,
         )
+    }
+
+    fn instant_edge_near(&self, t_ms: f64, half: f64) -> bool {
+        self.zooms.iter().any(|z| {
+            z.instant
+                && [z.start_ms, z.end_ms]
+                    .iter()
+                    .any(|&edge| (edge as f64 - t_ms).abs() <= half)
+        })
     }
 }
 
@@ -916,6 +945,7 @@ mod tests {
     #[derive(Deserialize)]
     struct GoldenFixture {
         zooms: Vec<SceneZoom>,
+        instant: InstantCase,
         cuts: Vec<[u64; 2]>,
         probes: Vec<GoldenProbe>,
         easing_curves: Vec<EasingCurve>,
@@ -923,6 +953,12 @@ mod tests {
         cursor: CursorCase,
         speed_ramps: RampCase,
         transitions: Vec<TransitionCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct InstantCase {
+        zooms: Vec<SceneZoom>,
+        probes: Vec<GoldenProbe>,
     }
 
     #[derive(Deserialize)]
@@ -1027,6 +1063,31 @@ mod tests {
                 assert_eq!(EditDecisionList::skip_cut_at(p.t_ms, &fixture.cuts), skip);
             }
         }
+    }
+
+    #[test]
+    fn an_instant_zoom_cuts_in_and_out_with_typescript_parity() {
+        let case = fixture().instant;
+        assert!(case.zooms.iter().all(|z| z.instant));
+        for p in &case.probes {
+            assert_zoom("instant", &case.zooms, p);
+        }
+    }
+
+    #[test]
+    fn an_instant_zoom_has_no_motion_at_its_edges() {
+        let case = fixture().instant;
+        let path = CameraPath::new(&case.zooms);
+        for edge in [case.zooms[0].start_ms, case.zooms[0].end_ms] {
+            for dt in [-2.0, -1.0, -0.25, 0.0, 0.25, 1.0, 2.0] {
+                let (_, _, _, vx, vy, vs) = path.eval_at(edge as f64 + dt);
+                assert_eq!((vx, vy, vs), (0.0, 0.0, 0.0), "motion at {edge}{dt:+}");
+            }
+        }
+        let mut smooth = case.zooms.clone();
+        smooth[0].instant = false;
+        let ramp = CameraPath::new(&smooth).eval_at(smooth[0].start_ms as f64 + 100.0);
+        assert!(ramp.5 > 0.0, "a ramped zoom still moves");
     }
 
     #[test]

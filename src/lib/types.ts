@@ -257,6 +257,8 @@ export interface ZoomKeyframe {
   scale: number;
   easing: EasingStyle;
   auto?: boolean;
+  /** Cut straight to the zoom and back, with no ramp. */
+  instant?: boolean;
 }
 
 export interface TelemetrySidecar {

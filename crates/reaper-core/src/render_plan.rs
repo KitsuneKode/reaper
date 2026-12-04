@@ -88,6 +88,7 @@ pub fn scene_zooms(zooms: &[ZoomKeyframe]) -> Vec<SceneZoom> {
             target_y: z.target_y,
             scale: z.scale,
             easing: format!("{:?}", z.easing).to_lowercase(),
+            instant: z.instant,
         })
         .collect()
 }

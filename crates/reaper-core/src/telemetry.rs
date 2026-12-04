@@ -41,6 +41,9 @@ pub struct ZoomKeyframe {
     pub easing: EasingStyle,
     #[serde(default)]
     pub auto: bool,
+    /// Cut straight to the zoom and back, with no ramp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instant: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +367,7 @@ pub fn generate_auto_zooms(
             scale,
             easing: EasingStyle::Smooth,
             auto: true,
+            instant: false,
         })
         .collect()
 }

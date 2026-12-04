@@ -888,6 +888,7 @@ mod tests {
             target_y: 0.3,
             scale: 1.8,
             easing: "smooth".into(),
+            instant: false,
         }];
         let samples: Vec<SceneCursorSample> = (0..=60u64)
             .map(|i| {

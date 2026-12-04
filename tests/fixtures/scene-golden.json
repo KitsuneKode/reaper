@@ -1567,5 +1567,52 @@
         }
       ]
     }
-  ]
+  ],
+  "instant": {
+    "zooms": [
+      {
+        "id": "z-instant",
+        "start_ms": 1000,
+        "end_ms": 3000,
+        "target_x": 0.72,
+        "target_y": 0.34,
+        "scale": 1.8,
+        "easing": "smooth",
+        "auto": false,
+        "instant": true
+      }
+    ],
+    "probes": [
+      {
+        "t_ms": 999,
+        "expected_scale": 1,
+        "expected_cx": 0.5,
+        "expected_cy": 0.5
+      },
+      {
+        "t_ms": 1000,
+        "expected_scale": 1.8,
+        "expected_cx": 0.72,
+        "expected_cy": 0.34
+      },
+      {
+        "t_ms": 1100,
+        "expected_scale": 1.8,
+        "expected_cx": 0.72,
+        "expected_cy": 0.34
+      },
+      {
+        "t_ms": 3000,
+        "expected_scale": 1.8,
+        "expected_cx": 0.72,
+        "expected_cy": 0.34
+      },
+      {
+        "t_ms": 3001,
+        "expected_scale": 1,
+        "expected_cx": 0.5,
+        "expected_cy": 0.5
+      }
+    ]
+  }
 }
