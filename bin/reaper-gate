@@ -40,7 +40,9 @@ bun run build
 step "Site static build"
 (
   cd site
-  if install_log=$(bun install --frozen-lockfile --offline 2>&1); then
+  if [ -x node_modules/.bin/next ]; then
+    bun run build
+  elif install_log=$(bun install --frozen-lockfile --offline 2>&1); then
     printf '%s\n' "$install_log"
     bun run build
   elif [[ "$install_log" == *"Offline mode"* || "$install_log" == *"not in cache"* || "$install_log" == *"MissingPackageFromCache"* ]]; then
