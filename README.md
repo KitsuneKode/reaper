@@ -1,93 +1,94 @@
-# Reaper — Native Linux & Hyprland Launch-Video Studio
+# Reaper
 
-> **Screen Studio + Non-Destructive Screenshot Annotator + AI Auto-Cut + Hardware-Accelerated Video Engine**, built natively for **Hyprland**, **Arch**, and **Omarchy**.
+Native screen-recording, screenshot annotation, and video-editing studio for Linux and Hyprland.
 
-**[Watch the demo](https://youtu.be/UCUYPITcQ_k)** — narrated as a two-voice dialogue, edited by an agent driving Reaper itself over MCP. Every cut.
+[![Watch the Reaper demo](https://img.youtube.com/vi/UCUYPITcQ_k/hqdefault.jpg)](https://youtu.be/UCUYPITcQ_k)
 
-[![Watch the demo](https://img.youtube.com/vi/UCUYPITcQ_k/hqdefault.jpg)](https://youtu.be/UCUYPITcQ_k)
+**[Watch the demo](https://youtu.be/UCUYPITcQ_k)** — recorded on Hyprland, rendered through Reaper's 10-bit Vulkan compositor, and edited by an agent over MCP.
 
-## Why Reaper Exists
-
-Linux creators and engineers have had to glue together five disconnected tools (`grim`, `slurp`, `satty`, `gpu-screen-recorder`, `kdenlive`/`ffmpeg`) and still didn't get smooth cursor interpolation, automatic click-triggered zooms, concentric launch-video framing, AI silence removal, or a floating capture pill that hides itself during recordings.
-
-Reaper combines screenshot capture, multi-monitor screen recording, and launch-video post-production in a **3-layer architecture** built for Wayland/Hyprland:
-
-1. **Native `gtk4-layer-shell` Floating Pill (`reaper-overlay`)**: lightweight Cairo CPU overlay (Cairo by default through `GSK_RENDERER=cairo`, zero GL/Vulkan GPU context on NVIDIA), floats across workspaces (`Layer.OVERLAY`, `KeyboardMode.NONE`), drags smoothly across multi-monitor setups (long-press or right-click the grip ear for progressive-disclosure controls including **Hide pill**), shows a **live PipeWire mic VU meter** while recording, includes **Quick Annotate** (`G` toggles framed studio backdrops) and an interactive **Scroll Capture HUD** (`reaper scroll-shot`), and automatically hides/parks itself out of screenshots and same-monitor recordings.
-2. **Rust Capture & End-to-End 10-bit GPU Compositor (`reaper-core` + `reaper-scene` + `reaper-render` + `reaper-bridge`)**:
-   - Direct Hyprland `.socket.sock` / `.socket2.sock` IPC cursor & shape tracking at 60 Hz normalized to **logical** monitor geometry (fractional scaling & rotation safe).
-   - Hardware `gpu-screen-recorder` capture (NVENC / VA-API HEVC, AV1, or H.264, 1-second keyframes, up to 240 fps, discrete `system` / `mic` audio tracks, multi-monitor follow capture, and instant replay buffer).
-   - Automatic background 1080p short-GOP H.264 preview proxy (vendor-aware NVENC / Intel `iHD` / AMD `radeonsi` VA-API with CPU fallback) + streaming waveform peak generation on stop.
-   - Vulkan/wgpu 10-bit compositor (`rgba64be` → `Rgb10a2Unorm` → `rgba64le` → 10-bit `p010le` HEVC/AV1, with automatic 8-bit/software fallback) featuring 9-tap Catmull-Rom bicubic zoom/downscale, 16-tap IGN-jittered motion blur, 4 SDF vector cursor shapes + velocity trail blur, resolution-preserving fixed aspects (`16:9`, `21:9`, `4:3`, `1:1`, `4:5`, `9:16`) with cursor-following vertical reframe (`frame.reframe: "follow"`), pre-blurred wallpaper backdrops, subtle 3D zoom tilt, per-segment speed ramps, dynamic webcam layout keyframes (`bubble` / `fullscreen` / `split` / `hidden`), cut transitions (`cut` / `fade` / `dissolve` / `zoom-punch`), multi-line burned-in word-highlighted Geist captions (`pill` / `karaoke` / `bold` / `outline` / `minimal`), live SSE export progress + cancel, and systemd-scoped clipboard copy.
-3. **Minimal Craft Studio UI (`dist/` served directly by `reaper-bridge` or Electron)**:
-   - Concentric geometry, Dark/Light studio modes, live 3D tilt, follow-reframe & transition preview parity.
-   - Pro timeline ergonomics: **draggable & resizable zoom blocks, speed ramps, captions, and webcam keyframes with magnetic snapping**, double-click zoom track to add, quiet-pause waveform highlights (click to cut), hover frame preview, `J/K/L` shuttle, hold `Space` for 2×, `I`/`O` trim, `S` cut, `Z` zoom, `R` speed ramp, `C` caption, `[` / `]` jump between markers, and `Ctrl+Z` / `Ctrl+Y` undo/redo.
-   - Movable/resizable **Webcam Face Bubble** (Circle / Squircle / Rounded) with **Auto-Shrink on Zoom**, dynamic layout keyframes, and **iPhone-as-Camera** support.
-   - **AI Remove Silences** (`silencedetect` with 180ms natural breath margin), **Local AI Auto-Captions** (`voxtype` / `whisper-cli` with word timestamps + `.srt`/`.vtt` export), and **Bridge-Backed MCP Server + Agent HTTP API** (`reaper mcp` / `reaper agent`).
+Linux creators and engineers have had to glue together five disconnected tools (`grim`, `slurp`, `satty`, `gpu-screen-recorder`, `kdenlive`/`ffmpeg`) and still missed smooth cursor rendering, click-triggered auto-zooms, automatic silence removal, local captions, vertical reframing, and a capture pill that hides itself during recordings. Reaper replaces that chain with one native Wayland studio.
 
 ## The Demo, as a Conversation
 
-[The launch video](https://youtu.be/UCUYPITcQ_k) is narrated as a two-voice dialogue — a skeptic who's sat through
-a hundred launch videos, and a builder too tired to hype. It is also exactly what
-happens in the demo:
+[The demo](https://youtu.be/UCUYPITcQ_k) is structured as a two-voice exchange between a skeptic who has sat through a hundred launch videos and a builder letting the footage answer. Everything below happened during the cut:
 
-> **"Wait — you didn't edit this?"** — *"Not by hand."*
+> **"Wait — you didn't edit this?"**\
+> *"Not by hand."*
 >
-> *"That take had fifty-six seconds of dead air."* — **"Had?"** — *"Had. Auto-cut.
-> Nobody scrubbed a timeline."*
+> *"That take had fifty-six seconds of dead air."*\
+> **"Had?"**\
+> *"Had. Auto-cut. Nobody scrubbed a timeline."*
 >
-> **"You keyframed those zooms?"** — *"Click telemetry. Nobody dragged a keyframe."*
+> **"You keyframed those zooms?"**\
+> *"Click telemetry. Nobody dragged a keyframe."*
 >
-> **"Those captions — hitting a cloud API?"** — *"Whisper, running locally.
-> Nothing leaves the machine."*
+> **"Those captions — hitting a cloud API?"**\
+> *"Whisper, running locally. Nothing leaves the machine."*
 >
-> **"Vertical's a whole separate re-edit."** — *"Same take. The crop follows the
-> cursor. Nobody reframed it."*
+> **"Vertical's a whole separate re-edit."**\
+> *"Same take. The crop follows the cursor. Nobody reframed it."*
 >
-> **"Hang on. You keep saying nobody."** — *"Nobody human. An agent cut this
-> footage — through Reaper's own MCP server."*
+> **"Hang on. You keep saying nobody."**\
+> *"Nobody human. An agent cut this footage — through Reaper's own MCP server."*
 >
-> **"So Reaper edited its own demo."** — *"Every cut."*
+> **"So Reaper edited its own demo."**\
+> *"Every cut."*
 
-Wayland capture. Vulkan compositor. Local Whisper. An iPhone for a camera. MCP —
-five parts that were never meant to share a body. The full production script with
-voice directions is in [`docs/submission/FISH-SCRIPT.md`](docs/submission/FISH-SCRIPT.md).
+Wayland capture. Vulkan compositor. Local Whisper. An iPhone for a camera. MCP. Five parts that were never meant to share a body.
 
-## Quick Start (Arch / Omarchy / Hyprland)
+## Features
+
+- **Capture & Screenshots**: Floating Wayland pill with a live PipeWire microphone VU meter that automatically hides out of screenshots and same-monitor recordings. Hardware capture via `gpu-screen-recorder` (NVENC / VA-API HEVC, AV1, or H.264, 1-second keyframes, up to 240 fps, discrete `system` and `mic` tracks, multi-monitor follow capture, and instant replay buffer). Includes Quick Annotate (`G` toggles framed studio backdrops) and an interactive Scroll Capture HUD.
+- **Auto-Zoom, Motion & Reframing**: 60 Hz Hyprland IPC cursor and shape tracking normalized to logical monitor geometry so fractional scaling and rotated displays stay accurate. Click-triggered zooms, 4 SDF vector cursor shapes with velocity trail blur, 9-tap Catmull-Rom bicubic zoom/downscale, 16-tap IGN-jittered motion blur, subtle 3D zoom tilt, and pre-blurred wallpaper backdrops. Resolution-preserving fixed aspect ratios (`16:9`, `21:9`, `4:3`, `1:1`, `4:5`, `9:16`) with cursor-following vertical reframe.
+- **Timeline & Webcam**: Draggable and resizable zoom blocks, speed ramps, captions, and webcam keyframes with magnetic snapping, double-click zoom placement, quiet-pause waveform highlights (click to cut), and hover frame preview. Keyboard controls include `J`/`K`/`L` shuttle, hold `Space` for 2× playback, `I`/`O` trim, `S` cut, `Z` zoom, `R` speed ramp, `C` caption, `[` / `]` marker navigation, and `Ctrl+Z` / `Ctrl+Y` undo/redo. Cut transitions (`cut`, `fade`, `dissolve`, `zoom-punch`) and a movable, resizable webcam face bubble (Circle, Squircle, Rounded) with Auto-Shrink on Zoom, layout keyframes (`bubble`, `fullscreen`, `split`, `hidden`), and iPhone-as-camera support.
+- **Silence Removal, Local Captions & Agent Control**: Automatic silence removal using `silencedetect` with a 180 ms natural breath margin. Local speech-to-text captions via `voxtype` or `whisper-cli` with word-level timestamps, `.srt`/`.vtt` export, and burned-in word-highlighted styles (`pill`, `karaoke`, `bold`, `outline`, `minimal`). Full programmatic control through a bridge-backed MCP server (`reaper mcp`) and local HTTP API (`reaper agent`).
+
+## Architecture
+
+Reaper runs as a three-layer native pipeline built for Wayland and Hyprland:
+
+1. **Floating Wayland Overlay (`reaper-overlay`)**: A `gtk4-layer-shell` surface rendered on CPU via Cairo so it avoids allocating an extra GL or Vulkan GPU context on NVIDIA. It floats across workspaces without stealing keyboard focus, drags across multi-monitor setups (right-click or long-press the handle for controls, including hiding the pill), and parks itself out of captures.
+2. **Rust Capture & 10-bit GPU Compositor (`reaper-core`, `reaper-scene`, `reaper-render`, `reaper-bridge`)**: Reads cursor and shape telemetry directly from Hyprland's `.socket.sock` / `.socket2.sock` IPC, captures video with `gpu-screen-recorder`, and immediately generates a 1080p short-GOP H.264 preview proxy (vendor-aware NVENC, Intel `iHD`, AMD `radeonsi` VA-API, or CPU fallback) plus streaming waveform peaks when recording stops. Final exports run through an end-to-end 10-bit Vulkan/wgpu compositor to 10-bit HEVC or AV1 (with automatic 8-bit and software fallback), live progress with cancellation, and clipboard copy.
+3. **Studio UI (`reaper-bridge` or Electron)**: Served directly by `reaper-bridge` or run as an Electron window, with dark and light themes and live preview parity for 3D tilt, follow-reframe, and cut transitions.
+
+## Quick Start
+
+Tested on Arch Linux, Omarchy, and Hyprland.
+
+### 1. Install Dependencies & Build
 
 ```sh
-# 1. Core runtime tools (Arch / Omarchy)
+# Runtime dependencies (Arch / Omarchy)
 sudo pacman -S --needed gpu-screen-recorder grim slurp wl-clipboard ffmpeg tesseract pipewire gtk4 gtk4-layer-shell
 
-# 2. Build Reaper binaries & Studio UI
+# Build Rust binaries and Studio UI
 cargo build --release --workspace
 bun install && bun run build
 
-# 3. Install into ~/.local (optional)
+# Optional: install into ~/.local
 ./bin/reaper install --prefix "$HOME/.local"
-
-# 4. Launch
-./bin/reaper pill          # Toggle the native Wayland floating capture pill
-./bin/reaper pause         # Pause an active recording
-./bin/reaper resume        # Resume a paused recording
-./bin/reaper studio        # Open Studio (served directly by reaper-bridge, zero dev server)
-./bin/reaper shot annotate # Capture region straight into Quick Annotate (G toggles backdrop)
-./bin/reaper scroll-shot   # Interactive scroll capture HUD (--cli for terminal loop)
-./bin/reaper doctor        # Verify environment, encoders, PipeWire, STT, and bridge health
 ```
 
-The recording commands `pause`, `resume`, `toggle-pause` and `stop`
-exit with status `0` on success, `3` when there is no recording, and `1`
-when the request fails for another reason. Repeating `pause` or `resume`
-while the recording is already in that state succeeds.
+### 2. Run
 
-### Hyprland Integration (kuwai / Omarchy)
+```sh
+./bin/reaper pill          # Toggle the floating Wayland capture pill
+./bin/reaper studio        # Open the Studio UI
+./bin/reaper shot annotate # Capture a region into Quick Annotate (G toggles backdrop)
+./bin/reaper scroll-shot   # Launch the interactive Scroll Capture HUD
+./bin/reaper pause         # Pause an active recording
+./bin/reaper resume        # Resume a paused recording
+./bin/reaper doctor        # Check environment, encoders, PipeWire, STT, and bridge health
+```
 
-Add these rules and binds (already pre-wired in `kuwai`):
+### 3. Hyprland Configuration
+
+Add these rules and keybinds to your Hyprland config:
 
 ```ini
-# Liquid Glass blur for the floating overlay (reaper-overlay hides/parks itself during capture)
+# Blur for floating overlays and default sizing for the Studio window
 layerrule = blur on, blur_popups on, ignore_alpha 0.25, no_anim on, match:namespace ^reaper-(pill|toast|pin|pins-tray|annotate|scroll|glass)$
-windowrule = float on, center on, size (monitor_w*0.84) (monitor_h*0.84), match:class ^(io\.github\.kitsunekode\.Reaper|dev\.kuwai\.reaper)$
+windowrule = float on, center on, size (monitor_w*0.84) (monitor_h*0.84), match:class ^io\.github\.kitsunekode\.Reaper$
 
 # Hotkeys
 bind = SUPER SHIFT, K, exec, reaper pill
@@ -96,7 +97,11 @@ bind = SUPER ALT, K, exec, reaper studio
 
 ## Guides
 
-- [AI Agent CLI & HTTP API](docs/AGENT-API.md) — Let AI agents analyze silences, patch edits, compose, and render NVENC launch videos.
-- [Formats, reframing & the Shot on REAPER mark](docs/FORMATS.md) — Reels/TikTok/Shorts/YouTube/X/LinkedIn presets, follow-reframe for vertical, safe areas, the export mark and its font credit (Knewave, OFL).
-- [iPhone as Camera on Linux](docs/IPHONE-CAMERA.md) — Use your iPhone over USB (`iproxy`) or Wi-Fi (`v4l2loopback` / RTSP) as your Webcam Face Bubble.
-- [Real-World Linux Video Editor Edge Cases & Troubleshooting](docs/TROUBLESHOOTING.md) — Every Wayland, Hyprland, NVIDIA, PipeWire, and FFmpeg pitfall solved in Reaper.
+- [AI Agent CLI & HTTP API](docs/AGENT-API.md) — Analyze silences, patch edits, compose timelines, and trigger hardware-accelerated renders from agents or scripts.
+- [Formats, Reframing & Export Mark](docs/FORMATS.md) — Presets for YouTube, Reels, TikTok, Shorts, X, and LinkedIn, cursor-following vertical reframe, safe areas, and the optional Shot on REAPER mark.
+- [iPhone as Camera on Linux](docs/IPHONE-CAMERA.md) — Use an iPhone over USB (`iproxy`) or Wi-Fi (`v4l2loopback` / RTSP) as a webcam source.
+- [Troubleshooting & Platform Notes](docs/TROUBLESHOOTING.md) — Wayland, Hyprland, NVIDIA, PipeWire, and FFmpeg edge cases and how Reaper handles them.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
