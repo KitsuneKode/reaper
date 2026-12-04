@@ -23,7 +23,10 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
 
   return (
     <Button variant="soft" size="sm" onClick={copy} aria-label={label} className="w-24">
-      {copied ? <CheckIcon aria-hidden="true" /> : <CopyIcon aria-hidden="true" />}
+      <span className="icon-swap" data-copied={copied || undefined}>
+        <CopyIcon aria-hidden="true" className="icon-a" />
+        <CheckIcon aria-hidden="true" className="icon-b" />
+      </span>
       <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
     </Button>
   );
