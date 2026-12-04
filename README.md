@@ -28,7 +28,7 @@ happens in the demo:
 
 > **"Wait — you didn't edit this?"** — *"Not by hand."*
 >
-> **"That take had fifty-six seconds of dead air."** — **"Had?"** — *"Had. Auto-cut.
+> *"That take had fifty-six seconds of dead air."* — **"Had?"** — *"Had. Auto-cut.
 > Nobody scrubbed a timeline."*
 >
 > **"You keyframed those zooms?"** — *"Click telemetry. Nobody dragged a keyframe."*
