@@ -568,6 +568,24 @@ restart_idle_bridge() {
     systemctl --user try-restart reaper-bridge.service >/dev/null 2>&1 || true
 }
 
+regex_escape() {
+    printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'
+}
+
+notify_overlay_update() {
+    if [ -S "$RT_DIR/overlay.sock" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$RT_DIR/overlay.sock" <<'PY_UPDATE' >/dev/null 2>&1 || true
+import socket
+import sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+    connection.settimeout(1)
+    connection.connect(sys.argv[1])
+    connection.sendall(b"update-executable\n")
+    connection.recv(64)
+PY_UPDATE
+    fi
+}
+
 install_cmd() {
     local prefix="${HOME}/.local"
     while [ $# -gt 0 ]; do
@@ -605,8 +623,11 @@ install_cmd() {
             echo "reaper install: missing release binary $b (run: cd $ROOT && cargo build --release -p reaper-bridge -p reaper-overlay -p reaper-render -p reaper-mcp)" >&2
             return 1
         fi
+    done
+    for b in reaper-bridge reaper-overlay reaper-render reaper-mcp; do
         install -m755 "$ROOT/target/release/$b" "$bindir/$b"
     done
+    notify_overlay_update
     install -m755 "$ROOT/bin/reaper" "$bindir/reaper-studio"
     if [ -x "$ROOT/bin/reaper-iphone-cam" ]; then
         install -m755 "$ROOT/bin/reaper-iphone-cam" "$bindir/reaper-iphone-cam"
@@ -682,26 +703,18 @@ install_cmd() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$appdir" >/dev/null 2>&1 || true
     fi
-    if [ -S "$RT_DIR/overlay.sock" ] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$RT_DIR/overlay.sock" <<'PY_UPDATE' >/dev/null 2>&1 || true
-import socket
-import sys
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-    connection.settimeout(1)
-    connection.connect(sys.argv[1])
-    connection.sendall(b"update-executable\n")
-    connection.recv(64)
-PY_UPDATE
-    fi
     restart_idle_bridge
     echo "Installed Reaper into ${bindir} (CLI: ${bindir}/reaper-studio)"
     if [ -L "$bindir/reaper" ] && [ "$(readlink "$bindir/reaper")" = "reaper-studio" ]; then
         echo "  Alias symlink: ${bindir}/reaper -> reaper-studio"
     fi
-    echo "If Hyprland ecosystem:enforce_permissions is enabled, add to hyprland.conf (loaded on compositor start):"
-    echo "  permission = ^${bindir}/reaper-overlay$, screencopy, allow"
-    echo "  permission = ^/usr/bin/gpu-screen-recorder$, screencopy, allow"
-    echo "  (In an already-running Hyprland session, click 'Allow and remember' once.)"
+    local esc_bindir lua_bindir
+    esc_bindir=$(regex_escape "$bindir")
+    lua_bindir=${esc_bindir//\\/\\\\}
+    echo "If Hyprland ecosystem:enforce_permissions is enabled, allowlist these binaries in your Hyprland config (read once at compositor start — log out and back in to activate):"
+    echo "  Lua (Hyprland 0.57+): hl.permission({ binary = \"${lua_bindir}/reaper-overlay\", type = \"screencopy\", mode = \"allow\" })"
+    echo "  Legacy hyprland.conf: permission = ^${esc_bindir}/reaper-overlay$, screencopy, allow"
+    echo "                        permission = ^/usr/bin/gpu-screen-recorder$, screencopy, allow"
 }
 
 json_escape() {
@@ -819,7 +832,9 @@ setup_cmd() {
         local perm_state
         perm_state=$(hyprctl getoption ecosystem:enforce_permissions 2>/dev/null || true)
         if [[ "$perm_state" == *"bool: true"* || "$perm_state" == *"int: 1"* ]]; then
-            perm_block=$'\n# ── Hyprland Screencopy Permissions (least privilege) ──────────────────────\n'"permission = ^${obin}\$, screencopy, allow"$'\n'"permission = ^/usr/bin/gpu-screen-recorder\$, screencopy, allow"$'\n'
+            local esc_obin
+            esc_obin=$(regex_escape "$obin")
+            perm_block=$'\n# ── Hyprland Screencopy Permissions (least privilege) ──────────────────────\n'"permission = ^${esc_obin}\$, screencopy, allow"$'\n'"permission = ^/usr/bin/gpu-screen-recorder\$, screencopy, allow"$'\n'
         fi
     fi
 

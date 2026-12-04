@@ -2377,6 +2377,10 @@ fn replacement_executable() -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
 }
 
+pub(crate) fn executable_is_deleted() -> bool {
+    replacement_executable().is_some()
+}
+
 fn build_ui(
     app: &Application,
     start_visible: bool,
@@ -3322,6 +3326,9 @@ fn build_ui(
                     other != window.upcast_ref::<gtk4::Window>() && other.is_visible()
                 });
             if busy_now {
+                if matches!(action, Some(IpcCommand::Shot(_, _))) {
+                    return true;
+                }
                 if action.is_some() {
                     show_shot_status(&app, "Finish the open Reaper task before capturing");
                 }
