@@ -400,6 +400,61 @@ fn evaluate_monitor_state(
     MonitorFrameState::Single(active_idx)
 }
 
+/// Redactions are drawn into each decoded picture before it is blended, uploaded or sampled
+/// (docs/ANNOTATIONS.md, layer 3a), so no zoom, shutter or crop can read a hidden pixel.
+fn redact_decoded(
+    proj: &VideoProject,
+    redactions: &[reaper_core::redact::Redaction],
+    source_ms: f64,
+    multi_monitor: bool,
+    ten_bit: bool,
+    screen: &mut DecodedFrame,
+    monitors: &mut [DecodedFrame],
+) {
+    use reaper_core::redact::{redact_frame, PixelLayout};
+    if redactions.is_empty() {
+        return;
+    }
+    let active = |monitor: Option<&str>| -> Vec<&reaper_core::redact::Redaction> {
+        redactions
+            .iter()
+            .filter(|r| r.active_at(source_ms) && r.applies_to(monitor))
+            .collect()
+    };
+    if multi_monitor {
+        for (track, frame) in proj.monitor_tracks.iter().zip(monitors.iter_mut()) {
+            let list = active(Some(&track.name));
+            let (w, h) = (frame.width, frame.height);
+            redact_frame(
+                &mut frame.pixels,
+                w,
+                h,
+                PixelLayout::Rgba8,
+                track.width.max(1),
+                track.height.max(1),
+                &list,
+            );
+        }
+    } else {
+        let list = active(None);
+        let layout = if ten_bit {
+            PixelLayout::Rgb10a2
+        } else {
+            PixelLayout::Rgba8
+        };
+        let (w, h) = (screen.width, screen.height);
+        redact_frame(
+            &mut screen.pixels,
+            w,
+            h,
+            layout,
+            proj.width,
+            proj.height,
+            &list,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blend_slide_crossfade(
     from_px: &[u8],
@@ -769,6 +824,7 @@ fn render_video_gpu(
         Vec::new()
     };
     let mut blended_screen = Vec::<u8>::new();
+    let redactions = reaper_core::redact::redactions_of(proj);
     let mut camera = DecodedFrame::default();
     let mut camera_feed = webcam_path.map(|path| CameraFeed::new(path, &plan));
     let mut out_frame_idx = 0u64;
@@ -893,6 +949,15 @@ fn render_video_gpu(
                 webcam_panel,
                 frame_origin: Some([layout.frame.x as f32, layout.frame.y as f32]),
             };
+            redact_decoded(
+                proj,
+                &redactions,
+                ev.source_t_ms,
+                multi_monitor,
+                decode_10bit,
+                &mut screen,
+                &mut monitor_frames,
+            );
             let (frame_pixels, frame_w, frame_h): (&[u8], u32, u32) = if multi_monitor {
                 match evaluate_monitor_state(
                     &proj.monitor_tracks,
@@ -1628,6 +1693,178 @@ mod tests {
                 assert_eq!(stray, 0, "no white pixels outside the mark at {t}s");
             }
         }
+        Ok(())
+    }
+
+    /// Three boxes on the recording, each a fine magenta/green checker found nowhere else.
+    const SECRET_BOXES: [([f64; 4], &str); 3] = [
+        ([0.30, 0.35, 0.42, 0.47], "pixelate"),
+        ([0.50, 0.35, 0.62, 0.47], "blur"),
+        ([0.40, 0.55, 0.52, 0.65], "solid"),
+    ];
+
+    fn secret_recording(dir: &Path, w: u32, h: u32, seconds: f64) -> Result<PathBuf> {
+        let boxes: Vec<[f64; 4]> = SECRET_BOXES.iter().map(|(r, _)| *r).collect();
+        secret_video(&dir.join("secret.mkv"), w, h, seconds, &boxes)
+    }
+
+    fn secret_video(
+        path: &Path,
+        w: u32,
+        h: u32,
+        seconds: f64,
+        boxes: &[[f64; 4]],
+    ) -> Result<PathBuf> {
+        let path = path.to_path_buf();
+        let inside = boxes
+            .iter()
+            .map(|[x0, y0, x1, y1]| {
+                format!("gte(X,{x0}*W)*lt(X,{x1}*W)*gte(Y,{y0}*H)*lt(Y,{y1}*H)")
+            })
+            .collect::<Vec<_>>()
+            .join("+");
+        let check = "mod(floor(X/2)+floor(Y/2),2)";
+        let status = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("color=c=black:s={w}x{h}:r=30:d={seconds}"))
+            .arg("-vf")
+            .arg(format!(
+                "format=gbrp,geq=r='if({inside},255*{check},40+mod(X,60))':g='if({inside},255*(1-{check}),90)':b='if({inside},255*{check},130+mod(Y,40))'"
+            ))
+            .args(["-c:v", "libx264rgb", "-qp", "0", "-pix_fmt", "rgb24"])
+            .arg(&path)
+            .status()?;
+        ensure!(
+            status.success(),
+            "ffmpeg could not make the secret recording"
+        );
+        Ok(path)
+    }
+
+    fn hidden_pixels(path: &Path) -> Result<usize> {
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+            .output()?;
+        ensure!(
+            out.status.success() && !out.stdout.is_empty(),
+            "could not decode {}",
+            path.display()
+        );
+        let near = |p: &[u8], c: [u8; 3]| p.iter().zip(c).all(|(a, b)| a.abs_diff(b) <= 48);
+        Ok(out
+            .stdout
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|p| near(&p[..], [255, 0, 255]) || near(&p[..], [0, 255, 0]))
+            .count())
+    }
+
+    #[test]
+    fn no_hidden_pixel_reaches_an_export_through_zoom_pan_shutter_or_reframe() -> Result<()> {
+        let dir = scratch("redact-leak")?;
+        let source = secret_recording(&dir.0, 1920, 1080, 2.0)?;
+        let zoom = |id: &str, from: u64, to: u64, x: f64, y: f64| {
+            serde_json::json!({"id": id, "start_ms": from, "end_ms": to, "target_x": x,
+                "target_y": y, "scale": 2.5, "easing": "quick"})
+        };
+        let zooms = serde_json::json!([
+            zoom("in", 200, 1000, 0.36, 0.41),
+            zoom("pan", 1000, 1900, 0.56, 0.6),
+        ]);
+        let marks: Vec<_> = SECRET_BOXES
+            .iter()
+            .enumerate()
+            .map(|(i, (r, style))| {
+                serde_json::json!({"id": format!("r{i}"), "kind": "blur", "x1": r[0], "y1": r[1],
+                    "x2": r[2], "y2": r[3], "color": "#000000", "stroke_width": 0.0,
+                    "redact_style": style, "start_ms": 0, "end_ms": 2000, "anchor": "screen"})
+            })
+            .collect();
+        for (aspect, reframe, format) in [("16:9", "", "youtube"), ("9:16", "follow", "reels")] {
+            let mut proj = project(&source, aspect, reframe, format)?;
+            proj.zooms = serde_json::from_value(zooms.clone())?;
+            let open = dir.0.join(format!("open-{format}.mp4"));
+            render_video_gpu(&proj, &open, "share", 30, RenderOptions::default())?;
+            assert!(
+                hidden_pixels(&open)? > 1000,
+                "the secret shows without redactions ({format})"
+            );
+
+            proj.annotations = serde_json::from_value(serde_json::Value::Array(marks.clone()))?;
+            let (gpu, ff) = export_both(&proj, &dir.0, None)?;
+            assert_eq!(hidden_pixels(&gpu)?, 0, "GPU export leaks ({format})");
+            assert_eq!(hidden_pixels(&ff)?, 0, "fallback export leaks ({format})");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_screen_keeps_its_redactions_through_a_monitor_switch() -> Result<()> {
+        let dir = scratch("redact-monitors")?;
+        let (a_box, b_box) = ([0.1, 0.1, 0.4, 0.45], [0.55, 0.5, 0.9, 0.85]);
+        let first = secret_video(&dir.0.join("a.mkv"), 640, 360, 2.0, &[a_box])?;
+        let second = secret_video(&dir.0.join("b.mkv"), 640, 360, 2.0, &[b_box])?;
+        let mut proj = project(&first, "16:9", "", "youtube")?;
+        (proj.width, proj.height) = (640, 360);
+        proj.telemetry = None;
+        let track = |name: &str, x: i32, path: &Path| MonitorTrack {
+            name: name.into(),
+            x,
+            y: 0,
+            width: 640,
+            height: 360,
+            logical_width: None,
+            logical_height: None,
+            video_path: path.to_string_lossy().into_owned(),
+            proxy_path: None,
+            first_frame_offset_ms: None,
+            lost_at_ms: None,
+        };
+        proj.monitor_tracks = vec![track("eDP-1", 0, &first), track("DP-3", 640, &second)];
+        proj.monitor_switches = vec![MonitorSwitch {
+            t_ms: 900,
+            from_monitor: "eDP-1".into(),
+            to_monitor: "DP-3".into(),
+        }];
+        proj.monitor_transition_ms = 400;
+        let mark = |id: &str, r: [f64; 4], style: &str, monitor: &str| {
+            serde_json::json!({"id": id, "kind": "blur", "x1": r[0], "y1": r[1], "x2": r[2],
+                "y2": r[3], "color": "#000000", "stroke_width": 0.0, "redact_style": style,
+                "start_ms": 0, "end_ms": 2000, "anchor": "screen", "monitor": monitor})
+        };
+        let open = dir.0.join("open.mp4");
+        render_video_gpu(&proj, &open, "share", 30, RenderOptions::default())?;
+        assert!(
+            hidden_pixels(&open)? > 1000,
+            "both screens show their secrets unredacted"
+        );
+        proj.annotations = serde_json::from_value(serde_json::json!([
+            mark("a", a_box, "pixelate", "eDP-1"),
+            mark("b", b_box, "blur", "DP-3"),
+        ]))?;
+        let gpu = dir.0.join("gpu.mp4");
+        render_video_gpu(&proj, &gpu, "share", 30, RenderOptions::default())?;
+        assert_eq!(hidden_pixels(&gpu)?, 0, "a screen leaks during the switch");
+        let opts = reaper_core::ExportOptions {
+            preset: reaper_core::ExportPreset::Share,
+            fps: 30,
+            max_height: None,
+            max_size_mb: None,
+            output_name: None,
+            canvas_height: None,
+            video_bitrate: None,
+            watermark: None,
+        };
+        let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refused =
+            reaper_core::export::render_with_ffmpeg(&proj, &opts, &dir.0.join("ff.mp4"), &never);
+        assert_eq!(
+            refused.err().as_deref(),
+            Some(reaper_core::export::REDACTIONS_NEED_GPU)
+        );
         Ok(())
     }
 

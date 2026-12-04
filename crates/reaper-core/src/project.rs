@@ -255,6 +255,27 @@ pub struct AnnotationItem {
     pub pill: Option<bool>,
 }
 
+/// A mark on a take (docs/ANNOTATIONS.md): the screenshot mark, shown from `start_ms` to
+/// `end_ms` on the source clock. Only redactions (`kind: "blur"`) are drawn so far.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoAnnotation {
+    #[serde(flatten)]
+    pub mark: AnnotationItem,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// `"screen"`: points are fractions of the recorded screen and move with zoom and
+    /// reframe. Redactions are always on the screen.
+    #[serde(default = "default_anchor")]
+    pub anchor: String,
+    /// Which monitor's picture the points belong to, on a take with several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+}
+
+fn default_anchor() -> String {
+    "screen".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenshotProject {
     pub id: String,
@@ -555,6 +576,9 @@ pub struct VideoProject {
     /// older than that may show it but never saves or exports it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_reader: u32,
+    /// Marks on the take. Redactions replace the recording's pixels in every renderer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<VideoAnnotation>,
     /// Fields this build doesn't know, kept as they were so a save never drops what a
     /// newer build wrote.
     #[serde(flatten)]
@@ -563,13 +587,25 @@ pub struct VideoProject {
 
 /// What this build understands of a take. A take whose `min_reader` is higher was written by
 /// a newer build, with something this one can't honour (a redaction it wouldn't draw).
-pub const READER_VERSION: u32 = 1;
+pub const READER_VERSION: u32 = 2;
+
+/// The reader a take with annotations needs: older builds would export it unredacted.
+pub const ANNOTATIONS_READER: u32 = 2;
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
 impl VideoProject {
+    /// The `min_reader` this take needs for what it holds.
+    pub fn required_reader(&self) -> u32 {
+        if self.annotations.is_empty() {
+            self.min_reader
+        } else {
+            self.min_reader.max(ANNOTATIONS_READER)
+        }
+    }
+
     /// Refuses a take written by a newer build, before it is saved or exported.
     pub fn check_reader(&self) -> Result<(), String> {
         if self.min_reader > READER_VERSION {
@@ -1039,6 +1075,7 @@ fn save_project_unlocked(
         if v.telemetry_path.is_some() {
             v.telemetry = None;
         }
+        v.min_reader = v.required_reader();
     }
     let path = dir.join(format!("{safe}.reaper.json"));
     let body = serde_json::to_string_pretty(&stored)
@@ -1806,7 +1843,23 @@ mod tests {
         let stored: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("vid-x.reaper.json")).unwrap()).unwrap();
         assert_eq!(stored["title"], "renamed");
-        assert_eq!(stored["annotations"], future["annotations"]);
+        let (got, want) = (&stored["annotations"][0], &future["annotations"][0]);
+        for key in [
+            "id",
+            "kind",
+            "x1",
+            "y2",
+            "start_ms",
+            "end_ms",
+            "anchor",
+            "redact_style",
+        ] {
+            assert_eq!(got[key], want[key], "annotation {key}");
+        }
+        assert_eq!(
+            stored["min_reader"], ANNOTATIONS_READER,
+            "a take with marks needs this build"
+        );
         assert_eq!(stored["a_field_from_2030"], future["a_field_from_2030"]);
         assert_eq!(stored["kind"], "video");
         let text = fs::read_to_string(root.join("vid-x.reaper.json")).unwrap();

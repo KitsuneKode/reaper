@@ -962,6 +962,7 @@ mod tests {
             format: None,
             watermark: None,
             min_reader: 0,
+            annotations: Vec::new(),
             extra: serde_json::Map::new(),
         };
         apply_agent_patch(

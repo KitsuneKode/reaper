@@ -88,10 +88,10 @@ All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/e
 | `POST` | `/api/screenshot/scroll-stitch`  | Stitches 2–32 confined PNG/JPEG/WebP scroll frames into a screenshot project                                    |
 | `POST` | `/api/clipboard/copy-file`       | Copies a confined file as `text/uri-list` (`file://...`) to Wayland clipboard                                   |
 | `GET`  | `/api/projects/:id/peaks`        | Returns 600-bucket normalized audio waveform peaks (generates on demand if missing)                             |
-| `GET`  | `/api/projects/:id/filmstrip`    | Timeline filmstrip grid `{cols,rows,count,tile_w,tile_h,interval_ms,path}` for one JPEG sprite (tile k = frame at k × interval_ms); made on first ask in one ffmpeg pass, 503 while making |
+| `GET`  | `/api/projects/:id/filmstrip`    | Timeline filmstrip grid `{cols,rows,count,tile_w,tile_h,interval_ms,path}` for one JPEG sprite (tile k = frame at k × interval_ms); made on first ask in one ffmpeg pass, 503 while making. Raw recording pixels: a take's redactions are **not** applied |
 | `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS; `{"draft": true}` returns them unsaved |
 | `POST` | `/api/projects/:id/auto-zoom`    | Regenerates non-overlapping auto-zoom keyframes from recorded click telemetry                                   |
-| `POST` | `/api/projects/:id/render-frame` | Extracts a frame PNG at `t_ms` for visual inspection                                                            |
+| `POST` | `/api/projects/:id/render-frame` | Extracts a frame PNG at `t_ms` for visual inspection. Raw recording pixels: a take's redactions are **not** applied (exports always apply them) |
 | `POST` | `/api/projects/:id/demo-script`  | Writes scripted cursor/keystroke telemetry and regenerates auto-zooms                                           |
 | `GET`  | `/api/projects/:id/captions.srt` | Downloads EDL-synced SubRip (`.srt`) captions honoring trims, cuts, and speed ramps                             |
 | `GET`  | `/api/projects/:id/captions.vtt` | Downloads EDL-synced WebVTT (`.vtt`) captions                                                                   |

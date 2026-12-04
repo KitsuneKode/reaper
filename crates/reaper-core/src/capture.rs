@@ -1962,6 +1962,7 @@ fn recover_take(
         format: None,
         watermark: None,
         min_reader: 0,
+        annotations: Vec::new(),
         extra: serde_json::Map::new(),
     };
     match crate::project::create_project(pdir, &ReaperProject::Video(proj.clone())) {
@@ -3160,6 +3161,7 @@ impl RecorderController {
             format: None,
             watermark: None,
             min_reader: 0,
+            annotations: Vec::new(),
             extra: serde_json::Map::new(),
         };
         save_project(&projects_dir(), &ReaperProject::Video(proj.clone()))

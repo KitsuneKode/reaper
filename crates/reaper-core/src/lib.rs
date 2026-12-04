@@ -11,6 +11,7 @@ pub mod keystroke_privacy;
 pub mod presets;
 pub mod preview;
 pub mod project;
+pub mod redact;
 pub mod render_plan;
 pub mod scroll;
 pub mod telemetry;

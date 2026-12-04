@@ -875,6 +875,20 @@ impl PlannedRead {
         fps: u32,
         label: &str,
     ) -> String {
+        self.filter_redacted(args, next_input, path, fps, label, None)
+    }
+
+    /// [`Self::filter`] with the take's redactions drawn into the source frames while their
+    /// timestamps are still the source clock, before `fps` picks frames or anything scales.
+    pub(crate) fn filter_redacted(
+        &self,
+        args: &mut Vec<String>,
+        next_input: &mut usize,
+        path: &str,
+        fps: u32,
+        label: &str,
+        redact: Option<(&[crate::redact::Redaction], u32, u32)>,
+    ) -> String {
         let seek = (self.at_s - READ_PREROLL_S).max(0.0);
         args.extend([
             "-ss".into(),
@@ -895,9 +909,37 @@ impl PlannedRead {
         } else {
             String::new()
         };
-        format!(
-            "[{input}:v]setpts=PTS-{offset:.6}/TB,tpad=stop_mode=clone:stop=-1,fps={rate:.9}:start_time=0:round=up,trim=end_frame={take},setpts=N/{fps}/TB{tail}[{label}]"
-        )
+        let rest = format!(
+            "tpad=stop_mode=clone:stop=-1,fps={rate:.9}:start_time=0:round=up,trim=end_frame={take},setpts=N/{fps}/TB{tail}[{label}]"
+        );
+        let span_s = self.frames as f64 / f64::from(fps) * self.speed.max(0.01);
+        let overlapping: Vec<crate::redact::Redaction> = redact
+            .map(|(list, _, _)| {
+                list.iter()
+                    .filter(|r| {
+                        r.from_ms / 1000.0 < self.at_s + span_s + 1.0
+                            && r.to_ms / 1000.0 > self.at_s - 1.0
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        match redact {
+            Some((_, w, h)) if !overlapping.is_empty() => {
+                let chain = crate::redact::ffmpeg_chain(
+                    &overlapping,
+                    w,
+                    h,
+                    self.at_s,
+                    &format!("{label}src"),
+                    &format!("{label}red"),
+                );
+                format!(
+                    "[{input}:v]setpts=PTS-{offset:.6}/TB[{label}src];{chain};[{label}red]{rest}"
+                )
+            }
+            _ => format!("[{input}:v]setpts=PTS-{offset:.6}/TB,{rest}"),
+        }
     }
 }
 
@@ -948,6 +990,7 @@ fn build_export_args_with_encoder(
     }
     let target_fps = target_fps(opts);
     let plan = reaper_scene::FramePlan::new(&edl, target_fps);
+    let redactions = crate::redact::redactions_of(project);
 
     let out_duration_s = (edl.output_duration_ms as f64 / 1000.0).max(0.1);
     let mut args = vec![
@@ -971,12 +1014,13 @@ fn build_export_args_with_encoder(
             frames: seg.end_frame - seg.first_frame,
             live: true,
         };
-        fc.push(read.filter(
+        fc.push(read.filter_redacted(
             &mut args,
             &mut next_input,
             &project.video_path,
             target_fps,
             &format!("vs{i}"),
+            Some((&redactions, project.width, project.height)),
         ));
         concat_in.push_str(&format!("[vs{i}]"));
     }
@@ -1869,6 +1913,9 @@ fn fallback_progress(
 }
 
 /// [`render_with_ffmpeg`], reporting the audio stage and then each frame ffmpeg writes.
+/// Why the fallback refuses a take: it can't redact each screen before following them.
+pub const REDACTIONS_NEED_GPU: &str = "Redactions on a take with several screens need the GPU renderer, which isn't available. Nothing was exported.";
+
 pub fn render_with_ffmpeg_progress(
     project: &VideoProject,
     opts: &ExportOptions,
@@ -1877,6 +1924,11 @@ pub fn render_with_ffmpeg_progress(
     on_progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    project.check_reader()?;
+    let follows_monitors = project.monitor_tracks.len() > 1 && !project.monitor_switches.is_empty();
+    if follows_monitors && !crate::redact::redactions_of(project).is_empty() {
+        return Err(REDACTIONS_NEED_GPU.into());
+    }
     let started = std::time::Instant::now();
     let assets = prepare_export_assets(project, opts)?;
     let total = assets.plan.total_frames();
@@ -2307,6 +2359,7 @@ mod tests {
             format: None,
             watermark: None,
             min_reader: 0,
+            annotations: Vec::new(),
             extra: serde_json::Map::new(),
         };
         let opts = ExportOptions {
@@ -2427,6 +2480,7 @@ mod tests {
             format: None,
             watermark: None,
             min_reader: 0,
+            annotations: Vec::new(),
             extra: serde_json::Map::new(),
         };
         let opts = ExportOptions {
@@ -2565,6 +2619,7 @@ mod tests {
             format: None,
             watermark: None,
             min_reader: 0,
+            annotations: Vec::new(),
             extra: serde_json::Map::new(),
         };
         let opts = ExportOptions {
@@ -2664,6 +2719,7 @@ mod tests {
             format: None,
             watermark: None,
             min_reader: 0,
+            annotations: Vec::new(),
             extra: serde_json::Map::new(),
         }
     }
