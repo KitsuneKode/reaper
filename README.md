@@ -2,6 +2,10 @@
 
 > **Screen Studio + Non-Destructive Screenshot Annotator + AI Auto-Cut + Hardware-Accelerated Video Engine**, built natively for **Hyprland**, **Arch**, and **Omarchy**.
 
+**[Watch the demo](https://youtu.be/UCUYPITcQ_k)** — narrated as a two-voice dialogue, edited by an agent driving Reaper itself over MCP. Every cut.
+
+[![Watch the demo](https://img.youtube.com/vi/UCUYPITcQ_k/hqdefault.jpg)](https://youtu.be/UCUYPITcQ_k)
+
 ## Why Reaper Exists
 
 Linux creators and engineers have had to glue together five disconnected tools (`grim`, `slurp`, `satty`, `gpu-screen-recorder`, `kdenlive`/`ffmpeg`) and still didn't get smooth cursor interpolation, automatic click-triggered zooms, concentric launch-video framing, AI silence removal, or a floating capture pill that hides itself during recordings.
@@ -22,7 +26,7 @@ Reaper combines screenshot capture, multi-monitor screen recording, and launch-v
 
 ## The Demo, as a Conversation
 
-The launch video is narrated as a two-voice dialogue — a skeptic who's sat through
+[The launch video](https://youtu.be/UCUYPITcQ_k) is narrated as a two-voice dialogue — a skeptic who's sat through
 a hundred launch videos, and a builder too tired to hype. It is also exactly what
 happens in the demo:
 
