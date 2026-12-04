@@ -47,9 +47,13 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Rust tests (software Vulkan lane)
-        env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-        run: cargo test --workspace
+        run: |
+          ls /usr/share/vulkan/icd.d/
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)
+          test -n "$icd" || { echo "lavapipe ICD not found"; exit 1; }
+          export VK_ICD_FILENAMES="$icd"
+          vulkaninfo --summary | grep -E "deviceName|driverName" || true
+          cargo test --workspace
 
       - name: Frontend lint, tokens, React Doctor, tests & build
         run: |
