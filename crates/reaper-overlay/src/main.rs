@@ -11,6 +11,7 @@ mod pins_tray;
 mod provenance;
 mod quick_annotate;
 mod sfx;
+mod text_scale;
 mod toast;
 #[allow(dead_code)] // The generator emits the full shared palette for native painting.
 mod tokens_gen;
@@ -26,10 +27,10 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio};
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, CssProvider,
-    DrawingArea, EventControllerKey, EventSequenceState, GestureClick, Label, Orientation,
-    Overflow, Overlay, Picture, Popover, PositionType, Stack, StackTransitionType, StateFlags,
-    Switch, Widget, STYLE_PROVIDER_PRIORITY_USER,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, DrawingArea,
+    EventControllerKey, EventSequenceState, GestureClick, Label, Orientation, Overflow, Overlay,
+    Picture, Popover, PositionType, Stack, StackTransitionType, StateFlags, Switch, Widget,
+    STYLE_PROVIDER_PRIORITY_USER,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use icons::{Icon, IconView};
@@ -841,6 +842,7 @@ struct Ui {
     tray: Rc<PinsTray>,
     settings: Option<gio::Settings>,
     look_monitors: RefCell<Vec<gio::FileMonitor>>,
+    _text_scale: Option<Rc<text_scale::TextScale>>,
     captures_changed: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -2405,19 +2407,6 @@ impl Slide {
     }
 }
 
-fn install_css() {
-    glass::read_motion_setting();
-    let provider = CssProvider::new();
-    provider.load_from_string(OVERLAY_CSS);
-    if let Some(display) = gdk::Display::default() {
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            STYLE_PROVIDER_PRIORITY_USER + 10,
-        );
-    }
-}
-
 fn replacement_executable() -> Option<PathBuf> {
     let executable = fs::read_link("/proc/self/exe").ok()?;
     let path = executable
@@ -2433,7 +2422,8 @@ fn build_ui(
     idle_exit_secs: u64,
     initial: Option<IpcCommand>,
 ) {
-    install_css();
+    glass::read_motion_setting();
+    let text_scale = text_scale::TextScale::install(OVERLAY_CSS, STYLE_PROVIDER_PRIORITY_USER + 10);
     match quick_annotate::recover_pending_save() {
         Ok(true) => {
             thread::spawn(|| BridgeClient::from_env().signal_catalog_change());
@@ -2548,6 +2538,7 @@ fn build_ui(
         tray: Rc::clone(&tray),
         settings,
         look_monitors: RefCell::new(Vec::new()),
+        _text_scale: text_scale,
         captures_changed: RefCell::new(None),
     });
     UI.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&shared)));

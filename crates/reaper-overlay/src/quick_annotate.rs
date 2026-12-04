@@ -4898,6 +4898,9 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
     )));
     add_resize_handles(&win, &frame);
     win.set_child(Some(&frame));
+    let (width, height) = win.default_size();
+    let (minimum_width, _, _, _) = body.measure(Orientation::Horizontal, -1);
+    win.set_default_size(width.max(minimum_width), height);
     ed.say_dims();
     ed.say_hint();
     ed.sync();
