@@ -320,6 +320,51 @@ export interface AudioMixConfig {
   duck_release_ms?: number;
 }
 
+/** The camera's look in a style preset: no keyframes, crop, or whether the take has one. */
+export type WebcamLook = Pick<
+  WebcamConfig,
+  "shape" | "x" | "y" | "size" | "mirror" | "auto_shrink_on_zoom" | "border" | "bg_blur" | "layout"
+>;
+
+/** How the mix is processed in a style preset: no narration, no music file. */
+export type MixLook = Pick<
+  AudioMixConfig,
+  | "denoise_mic"
+  | "highpass_mic"
+  | "normalize_lufs"
+  | "target_lufs"
+  | "mic_gain"
+  | "system_gain"
+  | "music_gain"
+  | "auto_duck_music"
+  | "duck_depth_db"
+  | "duck_attack_ms"
+  | "duck_release_ms"
+>;
+
+/** What a style preset carries from one take to another. */
+export interface StudioLook {
+  backdrop: BackdropConfig;
+  frame: FrameStyle;
+  format: string | null;
+  transition: TransitionStyle;
+  smooth_cursor: boolean;
+  click_ripples: boolean;
+  show_keystrokes: boolean;
+  cursor_scale: number;
+  cursor_style: CursorStyle;
+  caption_style: CaptionStyle;
+  webcam: WebcamLook;
+  audio: MixLook;
+}
+
+export interface StudioPreset {
+  id: string;
+  name: string;
+  created_at: string;
+  look: StudioLook;
+}
+
 /** What a rendered mix measured: EBU R128 integrated loudness and true peak. */
 export interface MixLoudness {
   integrated_lufs: number;

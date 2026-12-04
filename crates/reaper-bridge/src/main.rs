@@ -12,6 +12,7 @@ use reaper_core::export::{
     export_video_checked, export_video_with_progress, ExportFailure, ExportOptions, ExportPreset,
     ExportProgress, EXPORT_CANCELLED,
 };
+use reaper_core::presets;
 use reaper_core::project::{
     data_dir, delete_project, export_captions_srt, export_captions_vtt, exports_dir,
     list_projects_full, load_project, load_project_telemetry, media_dir, new_id, now_iso,
@@ -3114,6 +3115,21 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             origin_ref,
         ),
         (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
+        (Method::Get, "/api/presets") => json_ok(&presets::list_presets(&presets::presets_dir()), origin_ref),
+        (Method::Post, "/api/presets") => match serde_json::from_str::<presets::NewPreset>(&body) {
+            Ok(new) => match presets::save_preset(&presets::presets_dir(), new) {
+                Ok(saved) => json_ok(&saved, origin_ref),
+                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+            },
+            Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+        },
+        (Method::Delete, p) if p.starts_with("/api/presets/") => {
+            let id = p.trim_start_matches("/api/presets/");
+            match presets::delete_preset(&presets::presets_dir(), id) {
+                Ok(deleted) => json_ok(&serde_json::json!({"deleted": deleted}), origin_ref),
+                Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+            }
+        }
         (Method::Get, p)
             if p.starts_with("/api/projects/")
                 && (p.ends_with("/captions.srt") || p.ends_with("/captions.vtt")) =>

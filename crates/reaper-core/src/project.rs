@@ -669,7 +669,7 @@ pub fn data_dir() -> PathBuf {
     base.join("reaper")
 }
 
-fn ensure_private_dir(dir: &Path) {
+pub(crate) fn ensure_private_dir(dir: &Path) {
     let _ = fs::create_dir_all(dir);
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
 }

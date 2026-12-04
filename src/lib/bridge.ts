@@ -231,6 +231,23 @@ export async function renderAudioMixRemote(
   });
 }
 
+/** Saved style presets, by name. */
+export async function listStudioPresets(): Promise<import("./types").StudioPreset[]> {
+  return httpJson("/api/presets");
+}
+
+/** Saves a look under `name`; the bridge gives it its id. */
+export async function saveStudioPreset(
+  name: string,
+  look: import("./types").StudioLook,
+): Promise<import("./types").StudioPreset> {
+  return httpJson("/api/presets", { method: "POST", body: JSON.stringify({ name, look }) });
+}
+
+export async function deleteStudioPreset(id: string): Promise<{ deleted: boolean }> {
+  return httpJson(`/api/presets/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
 /** Asks the bridge to build the packed camera preview of an older take. */
 export async function requestPreviewVideo(projectId: string): Promise<{ started: boolean }> {
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/preview`, { method: "POST" });
