@@ -17,7 +17,7 @@ export function Agents() {
           {SITE.docs.agents && (
             <a
               href={SITE.docs.agents}
-              className="self-start text-sm text-ink-2 underline decoration-line-strong underline-offset-4 hover:text-ink-1"
+              className="self-start text-sm text-ink-2 underline decoration-line-strong underline-offset-4 transition-ink hover:text-ink-1"
             >
               Read the agent API guide
             </a>

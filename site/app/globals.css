@@ -131,18 +131,21 @@
   }
 }
 
-
 @utility icon-swap {
   position: relative;
   display: inline-flex;
   width: 1rem;
   height: 1rem;
-  & .icon-a, & .icon-b {
+  & .icon-a,
+  & .icon-b {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
-    transition: opacity 250ms var(--ease-out), scale 250ms var(--ease-out), filter 250ms var(--ease-out);
+    transition:
+      opacity 250ms var(--ease-out),
+      scale 250ms var(--ease-out),
+      filter 250ms var(--ease-out);
   }
   & .icon-b {
     opacity: 0;
@@ -160,7 +163,8 @@
     filter: blur(0);
   }
   @media (prefers-reduced-motion: reduce) {
-    & .icon-a, & .icon-b {
+    & .icon-a,
+    & .icon-b {
       transition: none;
     }
   }
@@ -193,16 +197,20 @@
 }
 
 @utility accordion-panel {
+  height: var(--accordion-panel-height);
+  overflow: hidden;
   transition:
+    height var(--dur-slow) var(--ease-out),
     opacity var(--dur-base) var(--ease-out),
     transform var(--dur-base) var(--ease-out);
   &[data-starting-style],
   &[data-ending-style] {
+    height: 0;
     opacity: 0;
     transform: translateY(-4px);
   }
   &[data-ending-style] {
-    transition-duration: var(--dur-fast);
+    transition-duration: var(--dur-base), var(--dur-fast), var(--dur-fast);
   }
   @media (prefers-reduced-motion: reduce) {
     transition: opacity var(--dur-fast) linear;
@@ -251,6 +259,18 @@
   transition: translate var(--dur-base) var(--ease-out);
   @media (prefers-reduced-motion: reduce) {
     transition: none;
+  }
+}
+
+@utility tab-panel {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: tab-fade var(--dur-base) var(--ease-out);
+  }
+}
+
+@keyframes tab-fade {
+  from {
+    opacity: 0;
   }
 }
 

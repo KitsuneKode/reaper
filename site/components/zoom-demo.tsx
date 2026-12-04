@@ -24,10 +24,10 @@ export function ZoomDemo() {
   const play = useCallback(async () => {
     if (running.current || !scope.current) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    running.current = true;
     const stage = scope.current.querySelector("[data-stage]");
     const ring = scope.current.querySelector("[data-ring]");
     if (!stage || !ring) return;
+    running.current = true;
     try {
       await animate(
         ring,

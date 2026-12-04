@@ -141,7 +141,7 @@ export function Formats() {
         {SITE.docs.formats && (
           <a
             href={SITE.docs.formats}
-            className="text-ink-2 underline decoration-line-strong underline-offset-4 hover:text-ink-1"
+            className="text-ink-2 underline decoration-line-strong underline-offset-4 transition-ink hover:text-ink-1"
           >
             Read how framing and safe areas work
           </a>

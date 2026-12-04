@@ -7,8 +7,8 @@ import { join } from "node:path";
  * link to it would be a 404. Flip `PUBLISHED` to `true` on the day the repo
  * opens; nothing else needs to change.
  */
-const REPO_URL = "https://github.com/kitsunekode/reaper";
-export const PUBLISHED = false;
+const REPO_URL = "https://github.com/KitsuneKode/reaper";
+export const PUBLISHED = true;
 
 /** A link into the repository, or null while the repository is private. */
 const repoLink = (path = ""): string | null => (PUBLISHED ? `${REPO_URL}${path}` : null);
@@ -18,7 +18,9 @@ function releaseVersion(): string {
   const file = join(process.cwd(), "..", "package.json");
   const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
   const version =
-    typeof parsed === "object" && parsed !== null && "version" in parsed ? parsed.version : undefined;
+    typeof parsed === "object" && parsed !== null && "version" in parsed
+      ? parsed.version
+      : undefined;
   if (typeof version !== "string" || version === "") {
     throw new Error(`${file} has no version string`);
   }
@@ -30,7 +32,7 @@ export const SITE = {
   title: "Reaper: screen recorder and launch-video studio for Linux",
   description:
     "Record your screen, camera and voice on Hyprland. Reaper zooms where you click, smooths the cursor and exports Reels, Shorts and YouTube cuts on your GPU. Local, open source, no account.",
-  url: process.env.NEXT_PUBLIC_SITE_URL ?? "https://reaper.kitsunekode.in",
+  url: process.env.NEXT_PUBLIC_SITE_URL ?? "https://reaper-studio.vercel.app",
   version: releaseVersion(),
   licence: "MIT",
   licenceId: "https://spdx.org/licenses/MIT.html",
