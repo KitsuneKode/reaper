@@ -119,22 +119,37 @@ ensure_bridge() {
 }
 
 api_call() {
-    local method=$1 path=$2 body=${3:-}
-    ensure_bridge
-    local tok payload
-    tok="$(cat "$TOKEN_FILE")"
-    if [ "$method" = "GET" ]; then
-        printf 'header = "X-Reaper-Token: %s"\n' "$tok" \
-            | curl -fsS -K - "http://127.0.0.1:${PORT}${path}"
-    else
-        payload='{}'
-        if [ -n "$body" ]; then
-            payload="$body"
-        fi
-        printf 'header = "X-Reaper-Token: %s"\nheader = "Content-Type: application/json"\n' "$tok" \
-            | curl -fsS -K - -X "$method" "http://127.0.0.1:${PORT}${path}" \
-                -d "$payload"
+    local method=$1 path=$2 body=${3:-} idle_action=${4:-}
+    ensure_bridge || return 1
+    local tok response status reason
+    tok="$(cat "$TOKEN_FILE" 2>/dev/null)" || {
+        echo "Couldn't read the Reaper bridge token." >&2
+        return 1
+    }
+    local -a args=(--silent --write-out $'\n%{http_code}' -K - -X "$method")
+    if [ "$method" != "GET" ]; then
+        [ -n "$body" ] || body='{}'
+        args+=(-d "$body")
     fi
+    if ! response=$(printf 'header = "X-Reaper-Token: %s"\nheader = "Content-Type: application/json"\n' "$tok" \
+        | curl "${args[@]}" "http://127.0.0.1:${PORT}${path}" 2>/dev/null); then
+        echo "Couldn't reach the Reaper bridge." >&2
+        return 1
+    fi
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    if [[ "$status" == 2?? ]]; then
+        printf '%s\n' "$response"
+        return 0
+    fi
+    if [[ -n "$idle_action" && "$response" == '{"error":"no active recording"}' ]]; then
+        printf 'No recording to %s.\n' "$idle_action" >&2
+        return 3
+    fi
+    reason=$(jq -r '.error | select(type == "string")' <<< "$response" 2>/dev/null || true)
+    [ -n "$reason" ] || reason="Couldn't complete the Reaper request."
+    printf '%s\n' "$reason" >&2
+    return 1
 }
 
 overlay_bin() {
@@ -984,23 +999,19 @@ case "$cmd" in
         last_cmd "$@"
         ;;
     pause)
-        api_call POST "/api/record/pause" '{"paused":true}'
+        api_call POST "/api/record/pause" '{"paused":true}' pause
         ;;
     resume)
-        api_call POST "/api/record/pause" '{"paused":false}'
+        api_call POST "/api/record/pause" '{"paused":false}' resume
         ;;
     toggle-record)
         toggle_pill --toggle-record
         ;;
     toggle-pause)
-        api_call POST "/api/record/pause" "{}"
+        api_call POST "/api/record/pause" "{}" "pause or resume"
         ;;
     stop)
-        if [ -S "$RT_DIR/overlay.sock" ] && obin=$(overlay_bin); then
-            exec_overlay "$obin" --stop
-        fi
-        ensure_bridge
-        stop_json=$(api_call POST "/api/record/stop" "{}")
+        stop_json=$(api_call POST "/api/record/stop" "{}" stop)
         proj_id=$(printf '%s' "$stop_json" | sed -n 's/.*"id":"\([A-Za-z0-9_-]*\)".*/\1/p')
         if [ -n "$proj_id" ]; then
             open_studio --project "$proj_id"

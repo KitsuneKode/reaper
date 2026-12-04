@@ -35,12 +35,18 @@ bun install && bun run build
 
 # 4. Launch
 ./bin/reaper pill          # Toggle the native Wayland floating capture pill
-./bin/reaper pause         # Pause or resume an active recording
+./bin/reaper pause         # Pause an active recording
+./bin/reaper resume        # Resume a paused recording
 ./bin/reaper studio        # Open Studio (served directly by reaper-bridge, zero dev server)
 ./bin/reaper shot annotate # Capture region straight into Quick Annotate (G toggles backdrop)
 ./bin/reaper scroll-shot   # Interactive scroll capture HUD (--cli for terminal loop)
 ./bin/reaper doctor        # Verify environment, encoders, PipeWire, STT, and bridge health
 ```
+
+The recording commands `pause`, `resume`, `toggle-pause` and `stop`
+exit with status `0` on success, `3` when there is no recording, and `1`
+when the request fails for another reason. Repeating `pause` or `resume`
+while the recording is already in that state succeeds.
 
 ### Hyprland Integration (kuwai / Omarchy)
 
