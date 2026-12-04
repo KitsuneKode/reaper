@@ -20,6 +20,34 @@ Reaper combines screenshot capture, multi-monitor screen recording, and launch-v
    - Movable/resizable **Webcam Face Bubble** (Circle / Squircle / Rounded) with **Auto-Shrink on Zoom**, dynamic layout keyframes, and **iPhone-as-Camera** support.
    - **AI Remove Silences** (`silencedetect` with 180ms natural breath margin), **Local AI Auto-Captions** (`voxtype` / `whisper-cli` with word timestamps + `.srt`/`.vtt` export), and **Bridge-Backed MCP Server + Agent HTTP API** (`reaper mcp` / `reaper agent`).
 
+## The Demo, as a Conversation
+
+The launch video is narrated as a two-voice dialogue — a skeptic who's sat through
+a hundred launch videos, and a builder too tired to hype. It is also exactly what
+happens in the demo:
+
+> **"Wait — you didn't edit this?"** — *"Not by hand."*
+>
+> **"That take had fifty-six seconds of dead air."** — **"Had?"** — *"Had. Auto-cut.
+> Nobody scrubbed a timeline."*
+>
+> **"You keyframed those zooms?"** — *"Click telemetry. Nobody dragged a keyframe."*
+>
+> **"Those captions — hitting a cloud API?"** — *"Whisper, running locally.
+> Nothing leaves the machine."*
+>
+> **"Vertical's a whole separate re-edit."** — *"Same take. The crop follows the
+> cursor. Nobody reframed it."*
+>
+> **"Hang on. You keep saying nobody."** — *"Nobody human. An agent cut this
+> footage — through Reaper's own MCP server."*
+>
+> **"So Reaper edited its own demo."** — *"Every cut."*
+
+Wayland capture. Vulkan compositor. Local Whisper. An iPhone for a camera. MCP —
+five parts that were never meant to share a body. The full production script with
+voice directions is in [`docs/submission/FISH-SCRIPT.md`](docs/submission/FISH-SCRIPT.md).
+
 ## Quick Start (Arch / Omarchy / Hyprland)
 
 ```sh
